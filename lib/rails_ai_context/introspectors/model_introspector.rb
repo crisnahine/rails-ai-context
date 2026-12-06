@@ -645,10 +645,10 @@ module RailsAiContext
         # and the superclasses are merged here too, or the static tier
         # out-answers this one.
         own_path = model_source_path(model)
-        data, unread, bases_unread, hidden, = class_declarations(model.name, own_path, booted_declaring_bases(model),
-                                                                 read: ->(path, _source, _name) { path == own_path ? introspect_source(model) : cached_walk(path) },
-                                                                 commits_in_order: booted_commits_in_order, chains: model.__callbacks.keys.map(&:to_s))
-        facts = record_facts(data, unread, bases_unread, hidden, own_path, relative_to_root(own_path))
+        data, unread, bases_unread, hidden, _, calls_unread = class_declarations(model.name, own_path, booted_declaring_bases(model),
+                                                                                 read: ->(path, _source, _name) { path == own_path ? introspect_source(model) : cached_walk(path) },
+                                                                                 commits_in_order: booted_commits_in_order, chains: model.__callbacks.keys.map(&:to_s))
+        facts = record_facts(data, unread, bases_unread, hidden, own_path, relative_to_root(own_path), calls_unread)
         concerns = booted_concerns(model, data[:mixins])
         ModelRecord.build(facts, ModelRecord::Reflection.new(
                                    table: TableName::Answer.new(table: model.table_name, primary_key: model_primary_key(model)),
@@ -673,8 +673,9 @@ module RailsAiContext
       end
 
       # What both tiers read off the walked source the same way.
-      def record_facts(data, unread, bases_unread, hidden, path, file)
+      def record_facts(data, unread, bases_unread, hidden, path, file, calls_unread)
         ModelRecord::Facts.new(data: data, unread: unread, bases_unread: bases_unread, hidden: hidden, file: file, rails_version: rails_version,
+                               calls_unread: calls_unread,
                                macros: extract_macros_from_ast(data, path).merge(extract_detailed_macros_from_ast(data)))
       end
 
@@ -1619,9 +1620,9 @@ module RailsAiContext
 
       def static_model_details(path, class_name, file: relative_to_root(path), table: TableName::Answer.new, inherited_from: [],
                                sti: nil, parent_model: nil)
-        data, unread, bases_unread, hidden, own = class_declarations(class_name, path, inherited_from, read: ->(file, _source, _name) { cached_walk(file) },
-                                                                                                   commits_in_order: static_commits_in_order)
-        facts = record_facts(data, unread, bases_unread, hidden, path, file)
+        data, unread, bases_unread, hidden, own, calls_unread = class_declarations(class_name, path, inherited_from, read: ->(file, _source, _name) { cached_walk(file) },
+                                                                                                                 commits_in_order: static_commits_in_order)
+        facts = record_facts(data, unread, bases_unread, hidden, path, file, calls_unread)
         own_methods = ActionResolver.own_methods(own[:methods], class_name)
         scope_names = Array(data[:scopes]).filter_map { |scope| scope[:name]&.to_s }.to_set
         # The source's own public methods: the booted counts add reflection's.
@@ -1671,7 +1672,7 @@ module RailsAiContext
       REFLECTED_CONCERN_KEYS = %i[associations validations enums].freeze
 
       # The class's declarations through its concerns and its bases, as ClassDeclarations walks them,
-      # merged the way a model reads them: [data, unread concerns, unread bases, hidden concerns, own body].
+      # merged the way a model reads them: [data, unread concerns, unread bases, hidden concerns, own body, unread class-body calls].
       # `chains` are the callback chains the booted model holds; nil keeps only the callbacks the source shows a chain for.
       def class_declarations(class_name, file, bases, read:, commits_in_order:, chains: nil)
         found = ClassDeclarations.for(class_name, lookup: ->(_name) { }, keys: [ *WALKED_KEYS, :expanded ], listeners: LISTENERS, root: app.root.to_s,
@@ -1682,7 +1683,7 @@ module RailsAiContext
         unread = found.unread.reject { |entry| entry.reason == :base }.map(&:name)
         bases_unread = found.unread.select { |entry| entry.reason == :base }.map(&:name)
         data = data.merge(declared_associations: data[:associations], associations: reflected(data[:associations]), callbacks: chain_order(on_known_chains(data[:callbacks], chains), commits_in_order))
-        [ data, unread, bases_unread, found.hidden, own ]
+        [ data, unread, bases_unread, found.hidden, own, found.unread_calls ]
       end
 
       def on_known_chains(callbacks, chains)

@@ -11,7 +11,8 @@ module RailsAiContext
     # What the walk could not read, and why: `:concern`, `:base`, or `:method` for a method a call reaches.
     Unread = Struct.new(:name, :reason)
     # `declarations` per key in run order, a base's naming it in `declared_in`; `files` by module name.
-    Result = Struct.new(:declarations, :unread, :hidden, :chain, :files, :class_methods, :origins) do
+    # `unread_calls`: each class-body call no reader expanded, { name:, line:, file:, text: }, `file` set for a base's.
+    Result = Struct.new(:declarations, :unread, :hidden, :chain, :files, :class_methods, :origins, :unread_calls) do
       def origin(entry) = origins[entry]
     end
     # How a class method's declaration reached the class: by a class body's call, via a concern's block, from a file, inherited or not.
@@ -20,6 +21,16 @@ module RailsAiContext
     # Where an entry runs, kept while the walk places it; never in a result.
     CHAIN_KEYS = %i[rank chain_at hook owner].freeze
     ORIGIN = :class_declarations_origin
+    # Class-body calls that declare nothing a reader could miss.
+    PLAIN_CALLS = %i[private protected public private_class_method public_class_method module_function private_constant
+                     primary_abstract_class require require_relative using].to_set.freeze
+    # Blocks the class body runs at once, so their calls are the class body's.
+    BODY_BLOCKS = %i[included prepended concerning with_options].to_set.freeze
+    # Gem macros a reader lists but does not expand into what they add.
+    LISTED_MACROS = (Introspectors::Listeners::MacrosListener::GEM_MACROS | [ :aasm ]).freeze
+    # Blocks whose bodies the listeners read.
+    READ_BLOCKS = (Introspectors::Listeners::MethodsListener::OWN_BLOCKS | Introspectors::Listeners::WithOptionsScope::OWN_BLOCKS).freeze
+
     # Two runs of one line are two callbacks; any other entry placed twice is one declaration.
     EACH_RUN = %i[callbacks associations filters].freeze
 
@@ -103,8 +114,9 @@ module RailsAiContext
         walks = [ mine, *walked ]
         settled = walks.map { |walk| walk && settle(walk, calls, expanded[walk.rank]) }
         origins = {}.compare_by_identity
+        defined = calls.defined_names
         Result.new(declarations(settled, declared, chain, origins), unread(walks, chain), walks.compact.flat_map(&:hidden).uniq, chain, files(walks),
-                   calls.defined_names, origins)
+                   defined, origins, unread_calls(chain, defined))
       end
 
       private
@@ -294,6 +306,47 @@ module RailsAiContext
         concerns = walks.compact.flat_map(&:unread).uniq.map { |name| Unread.new(name, name.include?("#") ? :method : :concern) }
         bases = chain.drop(1).reject(&:own).map { |link| Unread.new(link.name, :base) }
         concerns + bases
+      end
+
+      def unread_calls(chain, defined)
+        chain.each_with_index.flat_map do |link, rank|
+          tree = link.own && class_tree(link, rank)
+          next [] unless tree
+
+          file = PortablePath.relativize_marked(link.file, @root) if rank.positive? && link.file
+          read_lines = link.own.values.grep(Array).flatten.grep(Hash).filter_map { |entry| entry[:location] }.to_set
+          body_calls(tree, link.name).filter_map do |node|
+            next unless unread_call?(node, read_lines, defined)
+
+            { name: node.name.to_s, line: node.location.start_line, file: file, text: call_text(node) }
+          end
+        rescue StandardError, ScriptError => e
+          RailsAiContext.debug_fail(e, [], label: "unread calls of #{link.file}")
+        end
+      end
+
+      def body_calls(tree, class_name)
+        Introspectors::DeclaredConstant.class_bodies(tree, class_name).flat_map { |body| statement_calls(body) }
+      end
+
+      def statement_calls(body)
+        return [] unless body.is_a?(Prism::StatementsNode)
+
+        body.body.grep(Prism::CallNode).select { |node| node.receiver.nil? }.flat_map do |node|
+          BODY_BLOCKS.include?(node.name) && node.block.is_a?(Prism::BlockNode) ? statement_calls(node.block.body) : [ node ]
+        end
+      end
+
+      def unread_call?(node, read_lines, defined)
+        return true if LISTED_MACROS.include?(node.name)
+        return false if PLAIN_CALLS.include?(node.name) || read_lines.include?(node.location.start_line) || defined.include?(node.name.to_s)
+
+        !(node.block.is_a?(Prism::BlockNode) && READ_BLOCKS.include?(node.name))
+      end
+
+      def call_text(node)
+        text = node.block ? node.slice.byteslice(0, node.block.location.start_offset - node.location.start_offset) : node.slice
+        Redaction.source_slice(text).gsub(/\s+/, " ").strip
       end
 
       def files(walks)

@@ -7597,4 +7597,20 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
   end
+
+  describe "macros_unread" do
+    it "is absent from every booted fixture model, none of which calls an unread macro" do
+      expect(introspector.call.values.filter_map { |model| model[:macros_unread] if model.is_a?(Hash) }).to eq([])
+    end
+
+    it "names only the static fixture models that call a gem macro" do
+      root = File.expand_path("../../../fixtures/static_app", __dir__)
+      models = described_class.new(RailsAiContext::StaticApp.new(root)).static_call
+
+      unread = models.select { |_, model| model.is_a?(Hash) && model[:macros_unread] }
+      expect(unread.transform_values { |model| model[:macros_unread].map { |call| call.slice(:name, :line, :file) } })
+        .to eq("User" => [ { name: "devise", line: 4, file: nil } ], "Admin::User" => [ { name: "devise", line: 4, file: nil } ])
+      expect(unread["User"][:macros_unread].first[:text]).to eq("devise :database_authenticatable, :registerable")
+    end
+  end
 end

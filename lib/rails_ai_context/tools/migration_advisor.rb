@@ -154,7 +154,7 @@ module RailsAiContext
         lines.concat(show_affected_models(table, models, action: action, column: column))
         # A column change breaks the code that reads the column, which no
         # association names: that code is what the reader has to update.
-        lines.concat(column_mention_lines(column)) if %w[remove_column rename_column change_type].include?(action) && column
+        lines.concat(column_mention_lines(column, table, models)) if %w[remove_column rename_column change_type].include?(action) && column
 
         # Strong Migrations warnings (only when the gem is present in the project).
         lines.concat(strong_migrations_warnings(action, table, column, options)) if strong_migrations_gem_present?
@@ -982,7 +982,7 @@ module RailsAiContext
         # for word: the code a rename or a drop breaks. A name the code also
         # uses for something else shows up too, which is why each is listed
         # rather than counted.
-        def column_mention_lines(column)
+        def column_mention_lines(column, table, models)
           root = rails_app.root.to_s
           pattern = /\b#{Regexp.escape(column)}\b/
           found = []
@@ -1001,7 +1001,11 @@ module RailsAiContext
               end
             end
           end
-          return [ "", "## Code that names `#{column}`", "", "_No line in app/, lib/ or config/ names it._" ] if found.empty?
+          if found.empty?
+            owners = models_for_table(table, models)
+            macros = models.select { |name, _| owners.include?(name.to_s) }.flat_map { |name, data| NegativeClaim.macros(data).map { |macro| "#{name} #{macro}" } }
+            return [ "", "## Code that names `#{column}`", "", "_No line in app/, lib/ or config/ names it#{NegativeClaim.clause(macros, "a macro may need the column")}._" ]
+          end
 
           search = pointer("rails_search_code", %(pattern:"#{column}", exact_match:true), "lists them all")
           more = found.size > MENTION_CAP ? [ "- _...and #{found.size - MENTION_CAP} more#{"; #{search}" if search}_" ] : []

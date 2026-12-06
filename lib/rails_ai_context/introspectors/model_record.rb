@@ -10,8 +10,8 @@ module RailsAiContext
       module_function
 
       # What ModelIntrospector#class_declarations walked for one class, plus the macro keys read off it
-      # (`ModelIntrospector#extract_macros_from_ast`) and the app's locked Rails version.
-      Facts = Struct.new(:data, :unread, :bases_unread, :hidden, :file, :macros, :rails_version, keyword_init: true)
+      # (`ModelIntrospector#extract_macros_from_ast`), the app's locked Rails version and the class-body calls no reader expanded.
+      Facts = Struct.new(:data, :unread, :bases_unread, :hidden, :file, :macros, :rails_version, :calls_unread, keyword_init: true)
 
       # The keys a tier answers. `table` is a TableName::Answer; each method list is uncapped.
       TIER_KEYS = %i[confidence table associations validations enums concerns concern_sources class_methods instance_methods
@@ -67,6 +67,7 @@ module RailsAiContext
           concern_callbacks: concern_callbacks(data[:callbacks]),
           concerns_unread: (facts.unread if facts.unread.any?),
           bases_unread: (facts.bases_unread if facts.bases_unread.any?),
+          macros_unread: Array(facts.calls_unread).presence,
           patches_unread: adapter.patches_unread,
           commit_order_unread: adapter.commit_order_unread,
           conditional_declarations: declarations(data[:conditional]),

@@ -184,6 +184,9 @@ module RailsAiContext
         # all, so this stands outside that section.
         bases_unread = data[:bases_unread]
         lines << unread_bases_line(bases_unread) if bases_unread&.any?
+        if (macros = NegativeClaim.macros(data)).any?
+          lines << "#{Confidence::UNAVAILABLE} #{count_phrase(macros.size, "class macro")} not read#{unread_gap_label}: #{macros.join(', ')}"
+        end
         if (patches = data[:patches_unread])&.any?
           lines << "#{Confidence::UNAVAILABLE} #{count_phrase(patches.size, "patch module")} not read, so what " \
                    "#{patches.one? ? "it adds" : "they add"} to #{name} is missing here: #{patches.join(', ')}"
@@ -285,7 +288,8 @@ module RailsAiContext
           end
           lines << "" << STATIC_ASSOCIATIONS if RailsAiContext.static_tier?
         elsif RailsAiContext.static_tier?
-          lines << "" << "## Associations" << "_None declared in the source. A gem that adds associations at boot is not listed._"
+          unread = NegativeClaim.clause(NegativeClaim.macros(data), "a macro may add associations")
+          lines << "" << "## Associations" << (unread.empty? ? "_None declared in the source. A gem that adds associations at boot is not listed._" : "_None declared in the source#{unread}._")
         end
 
         # Validations - compress repeated inclusion lists, deduplicate same kind+attribute

@@ -396,18 +396,20 @@ module RailsAiContext
       FRAMEWORK_ROUTE_HELPER = /\A(?:(?:new|edit|update)_)?rails_\w+_(?:path|url)\z/
 
       # Shared by the AST and regex passes: the route names this app defines,
-      # and the helper-shaped names that are methods rather than routes - a
-      # column's reader, or a helper the app writes itself.
+      # the helper-shaped names that are methods rather than routes - a
+      # column's reader, or a helper the app writes itself - and what the static read of the routes left out.
       private_class_method def self.route_helper_scope(file, context)
         routes = Payload.section(context, :routes)
         return nil unless routes && routes[:by_controller]
         valid_names = build_route_name_set(RouteCoverage.all_by_controller(routes))
         return nil if valid_names.empty?
 
-        [ valid_names.merge(direct_route_names), helper_shaped_columns(file, context) | app_helper_methods ]
+        dynamic = RailsAiContext.static_tier? ? routes[:dynamic_routes].to_i : 0
+        unread = NegativeClaim.clause([ CountPhrase.call(dynamic, "dynamic route construct") ], "it may draw the route", count: dynamic) if dynamic.positive?
+        [ valid_names.merge(direct_route_names), helper_shaped_columns(file, context) | app_helper_methods, unread.to_s ]
       end
 
-      private_class_method def self.route_helper_warning(helper, valid_names, methods)
+      private_class_method def self.route_helper_warning(helper, valid_names, methods, unread)
         return nil if methods.include?(helper)
 
         name = helper.sub(/_(path|url)\z/, "")
@@ -416,7 +418,7 @@ module RailsAiContext
         return nil if %w[edit new polymorphic].include?(name)
         return nil if valid_names.include?(name) || url_helper?(helper)
 
-        "#{helper} - route helper not found"
+        "#{helper} - route helper not found#{unread}"
       end
 
       # Booted, the app's url_helpers answer for every helper its routes
@@ -475,7 +477,7 @@ module RailsAiContext
       end
 
       private_class_method def self.check_route_helpers_ast(file, visitor, context)
-        valid_names, methods = route_helper_scope(file, context)
+        valid_names, methods, unread = route_helper_scope(file, context)
         return [] unless valid_names
 
         seen = Set.new
@@ -485,13 +487,13 @@ module RailsAiContext
           seen << helper
           next if visitor.local_route_method_defined?(helper, call[:scope], call[:method_kind])
 
-          route_helper_warning(helper, valid_names, methods)
+          route_helper_warning(helper, valid_names, methods, unread)
         end
       end
 
       # Regex fallback
       private_class_method def self.check_route_helpers_regex(file, content, context)
-        valid_names, methods = route_helper_scope(file, context)
+        valid_names, methods, unread = route_helper_scope(file, context)
         return [] unless valid_names
 
         seen = Set.new
@@ -502,7 +504,7 @@ module RailsAiContext
           seen << helper
           next if local_method_names.include?(helper)
 
-          route_helper_warning(helper, valid_names, methods)
+          route_helper_warning(helper, valid_names, methods, unread)
         end
       end
 
@@ -547,12 +549,16 @@ module RailsAiContext
         valid = model_valid_columns(file, context)
         return warnings unless valid
 
+        unread = NegativeClaim.clause(NegativeClaim.macros(valid[:model_data]), "a macro may add the column")
         visitor.validates_calls.each do |vc|
           vc[:columns].each do |col|
-            next if visitor.virtual_attributes.include?(col) || methods.include?(col)
+            next if visitor.virtual_attributes.include?(col) || methods.include?(col) || valid[:columns].include?(col)
 
-            unless valid[:columns].include?(col)
-              warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table. Fix: add migration `rails g migration Add#{col.camelize}To#{valid[:table].camelize} #{col}:string` or check concerns"
+            missing = "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table"
+            warnings << if unread.empty?
+              "#{missing}. Fix: add migration `rails g migration Add#{col.camelize}To#{valid[:table].camelize} #{col}:string` or check concerns"
+            else
+              missing + unread
             end
           end
         end
@@ -567,6 +573,7 @@ module RailsAiContext
         valid = model_valid_columns(file, context)
         return warnings unless valid
 
+        unread = NegativeClaim.clause(NegativeClaim.macros(valid[:model_data]), "a macro may add the column")
         content.each_line do |line|
           next unless line.match?(/\A\s*validates\s+:/)
           after = line.sub(/\A\s*validates\s+/, "")
@@ -576,7 +583,7 @@ module RailsAiContext
             break if after.include?("#{col}:")
             next if col == col.capitalize || methods.include?(col)
 
-            warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table" unless valid[:columns].include?(col)
+            warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table#{unread}" unless valid[:columns].include?(col)
           end
         end
         warnings
@@ -694,7 +701,8 @@ module RailsAiContext
             # Unread on the static tier, a parent the walk could not follow may define it.
             next if live || (live.nil? && (truncated || !reaches_base))
 
-            warnings << "#{reg[:type]} :#{method_name} - method not found in #{model_name}"
+            unread = live.nil? ? NegativeClaim.clause(NegativeClaim.macros(model_data), "a macro may define the method") : ""
+            warnings << "#{reg[:type]} :#{method_name} - method not found in #{model_name}#{unread}"
           end
         end
         warnings
@@ -756,8 +764,7 @@ module RailsAiContext
         if unread.any?
           names = missing.map { |route| route[:action].to_s }.uniq
           return warnings << "routes to #{names.join(', ')} have no method in #{ctrl_class}'s own sources or ancestors and no " \
-                             "template, but #{unread.uniq.join(', ')} #{unread.uniq.size == 1 ? 'is' : 'are'} not read here " \
-                             "(a gem or unread ancestor may define them)"
+                             "template#{NegativeClaim.clause(unread.uniq, 'a gem or unread ancestor may define them')}"
         end
 
         missing.each do |route|

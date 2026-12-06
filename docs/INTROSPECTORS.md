@@ -85,7 +85,7 @@ end
 | Introspector | Key | What it extracts |
 |:-------------|:----|:-----------------|
 | SchemaIntrospector | `:schema` | Database tables, columns, types, indexes, defaults, check constraints, enum types, extensions |
-| ModelIntrospector | `:models` | Associations, validations, scopes, enums, concerns (AST-based). Both tiers merge what the included concerns declare, tagged `from_concern:`; a concern whose file could not be read is listed in `concerns_unread`, a base class whose file could not be read in `bases_unread`, and the number of concerns `excluded_concerns` hid in `concerns_hidden` |
+| ModelIntrospector | `:models` | Associations, validations, scopes, enums, concerns (AST-based). Both tiers merge what the included concerns declare, tagged `from_concern:`; a concern whose file could not be read is listed in `concerns_unread`, a base class whose file could not be read in `bases_unread`, each class-body call no reader expands (a gem macro, a `class_eval` string, an unknown call) in `macros_unread` as `{ name:, line:, file:, text: }` with its source redacted, and the number of concerns `excluded_concerns` hid in `concerns_hidden` |
 | RouteIntrospector | `:routes` | Routes with helpers, HTTP methods, constraints |
 | ControllerIntrospector | `:controllers` | Actions, filters, strong params, concerns, `rescue_from` handlers, rate limits |
 | ViewIntrospector | `:views` | View files, layouts, partials |

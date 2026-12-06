@@ -194,6 +194,22 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       end
     end
 
+    it "names a class macro of the table's model where no line names a column it drops" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "models"))
+        File.write(File.join(dir, "app", "models", "user.rb"), "class User < ApplicationRecord\n  devise :database_authenticatable\nend\n")
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(dir))
+        models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
+        allow(described_class).to receive(:cached_context).and_return(
+          schema: { tables: { "users" => { columns: [ { name: "encrypted_password", type: "string" } ] } } }, models: models
+        )
+
+        text = described_class.call(action: "remove_column", table: "users", column: "encrypted_password").content.first[:text]
+
+        expect(text).to include("_No line in app/, lib/ or config/ names it, but User `devise` (line 2) is not read here (a macro may need the column)._")
+      end
+    end
+
     it "names the column's rename parameter by its name" do
       text = described_class.call(action: "rename_column", table: "users", column: "name").content.first[:text]
       expect(text).to include("`column` (the old name) and `new_name` are required")

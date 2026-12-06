@@ -595,6 +595,8 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, nil, label: "extract_method_with_lines")
       end
 
+      STATIC_FILTERS = "_Static tier: only the filters the source declares; a filter a gem or an on_load hook adds is read only with the app booted._"
+
       private_class_method def self.format_controller(name, info, ctx)
         lines = [ "# #{name}", "" ]
         lines << "**Alias of:** `#{info[:alias_of]}`, the same class under a second name" if info[:alias_of]
@@ -618,6 +620,7 @@ module RailsAiContext
           chain[:chain].each { |f| lines << filter_line(f) }
           chain[:skipped].each { |skipped| lines << "- ~~#{skipped}~~ _(skipped)_" }
         end
+        lines << "" << STATIC_FILTERS if RailsAiContext.static_tier?
         if info[:concerns_unread]&.any?
           lines << "" << "_#{RailsAiContext::Confidence::UNAVAILABLE} " \
                          "#{CountPhrase.call(info[:concerns_unread].size, "included module")} not read, " \

@@ -87,14 +87,15 @@ module RailsAiContext
         cycles = show_cycles ? detect_cycles(graph) : nil
         sti_groups = show_sti ? extract_sti_groups(models_data) : []
         skipped = models_data.select { |_, data| data.is_a?(Hash) && data[:error] }.keys.map(&:to_s)
+        macros = RailsAiContext.static_tier? ? subgraph.keys.to_h { |name| [ name, NegativeClaim.macros(models_data[name]) ] }.select { |_, found| found.any? } : {}
 
         case format
         when "mermaid"
           text_response(render_mermaid(subgraph, model, cycles: cycles, sti_groups: sti_groups,
-            total_nodes: total_nodes, total_edges: total_edges, skipped: skipped, unresolved: unresolved))
+            total_nodes: total_nodes, total_edges: total_edges, skipped: skipped, unresolved: unresolved, macros: macros))
         else
           text_response(render_text(subgraph, model, cycles: cycles, sti_groups: sti_groups,
-            total_nodes: total_nodes, total_edges: total_edges, skipped: skipped, unresolved: unresolved))
+            total_nodes: total_nodes, total_edges: total_edges, skipped: skipped, unresolved: unresolved, macros: macros))
         end
       end
 
@@ -335,7 +336,7 @@ module RailsAiContext
           [ "## Circular Dependencies", CYCLES_NOTE, *cycles.map { |c| "- #{c.join(" → ")} → #{c.first}" } ]
         end
 
-        def render_mermaid(graph, center, cycles: nil, sti_groups: [], total_nodes: nil, total_edges: nil, skipped: [], unresolved: {})
+        def render_mermaid(graph, center, cycles: nil, sti_groups: [], total_nodes: nil, total_edges: nil, skipped: [], unresolved: {}, macros: {})
           lines = [ "# Dependency Graph", "" ]
           lines << "```mermaid"
           lines << "graph LR"
@@ -415,7 +416,7 @@ module RailsAiContext
           stats << "**Cycles:** #{cycles.size}" if cycles
           stats << "**STI hierarchies:** #{sti_groups.size}" if sti_groups.any?
           lines << stats.join(" | ")
-          lines.concat(truncation_notes(graph, total_nodes, skipped, total_edges, unresolved, drawn: arrows, focused: !center.nil?))
+          lines.concat(truncation_notes(graph, total_nodes, skipped, total_edges, unresolved, drawn: arrows, focused: !center.nil?, macros: macros))
 
           # Cycles section
           lines.push("", *cycle_lines(cycles)) if cycles
@@ -428,7 +429,7 @@ module RailsAiContext
                .group_by { |e| [ e[:type].to_s, e[:target] ] }.select { |_, list| list.size > 1 }.keys
         end
 
-        def render_text(graph, center, cycles: nil, sti_groups: [], total_nodes: nil, total_edges: nil, skipped: [], unresolved: {})
+        def render_text(graph, center, cycles: nil, sti_groups: [], total_nodes: nil, total_edges: nil, skipped: [], unresolved: {}, macros: {})
           lines = [ "# Dependency Graph", "" ]
           rows = 0
 
@@ -480,7 +481,7 @@ module RailsAiContext
           stats << "**Cycles:** #{cycles.size}" if cycles
           stats << "**STI hierarchies:** #{sti_groups.size}" if sti_groups.any?
           lines << stats.join(" | ")
-          lines.concat(truncation_notes(graph, total_nodes, skipped, total_edges, unresolved, drawn: rows, focused: !center.nil?))
+          lines.concat(truncation_notes(graph, total_nodes, skipped, total_edges, unresolved, drawn: rows, focused: !center.nil?, macros: macros))
 
           lines.join("\n")
         end
@@ -492,8 +493,12 @@ module RailsAiContext
           listed.size > shown.size ? "#{shown.join(', ')} and #{listed.size - shown.size} more" : shown.join(", ")
         end
 
-        def truncation_notes(graph, total_nodes, skipped, total_edges = nil, unresolved = {}, drawn: nil, focused: false)
+        def truncation_notes(graph, total_nodes, skipped, total_edges = nil, unresolved = {}, drawn: nil, focused: false, macros: {})
           notes = []
+          if macros.any?
+            notes << ""
+            notes << "_Associations a class macro adds are not read here: #{named_list(macros.map { |model, found| "#{model} (#{found.join(', ')})" })}._"
+          end
           computed = unresolved.flat_map { |model, names| names.grep(String).map { |n| "#{model}##{n}" } }.sort
           if computed.any?
             notes << ""

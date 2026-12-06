@@ -1041,5 +1041,21 @@ RSpec.describe RailsAiContext::Tools::DependencyGraph do
       expect(text).not_to include("Buyer")
       expect(text).to include("which no file read for Listing declares; Searchable::Model unread")
     end
+
+    it "names, statically, a class macro whose associations it did not read, and adds nothing once booted" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/models"))
+        File.write(File.join(dir, "app/models/pt_rec.rb"), "class PtRec < ApplicationRecord\n  has_paper_trail\nend\n")
+        models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
+        allow(described_class).to receive(:cached_context).and_return(models: models)
+        note = "_Associations a class macro adds are not read here: PtRec (`has_paper_trail` (line 2))._"
+
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        %w[text mermaid].each { |format| expect(described_class.call(model: "PtRec", format: format).content.first[:text]).to include(note) }
+
+        allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+        expect(described_class.call(model: "PtRec", format: "text").content.first[:text]).not_to include("class macro")
+      end
+    end
   end
 end

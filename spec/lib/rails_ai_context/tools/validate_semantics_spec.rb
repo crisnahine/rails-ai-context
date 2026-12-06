@@ -62,6 +62,24 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
     end
   end
 
+  it "names what it could not read beside routes whose action it cannot find" do
+    with_app_file("app/controllers/posts_controller.rb", "class PostsController < ApplicationController\n  include Pundit::Authorization\nend\n") do |file, path|
+      root = path.delete_suffix(file)
+      File.write(File.join(root, "app/controllers/application_controller.rb"), "class ApplicationController < ActionController::Base\nend\n")
+      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+      allow(described_class).to receive(:cached_context).and_return({
+        routes: { by_controller: { "posts" => [ { verb: "POST", path: "/posts", action: "create" } ] } },
+        controllers: { controllers: { "PostsController" => { actions: [] } } },
+        schema: { tables: {} }, models: {}
+      })
+
+      expect(described_class.check_rails_semantics(file, path)).to include(
+        "routes to create have no method in PostsController's own sources or ancestors and no template, " \
+        "but Pundit::Authorization is not read here (a gem or unread ancestor may define them)"
+      )
+    end
+  end
+
   # A view calls its helpers bare, and three kinds read as missing routes: a
   # helper the app writes itself, a `direct` route, and the routes Rails'
   # own engines draw (Active Storage's rails_blob_url).
@@ -77,7 +95,7 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       ERB
     end
 
-    def warnings_for(app: nil, files: {})
+    def warnings_for(app: nil, files: {}, routes: {})
       Dir.mktmpdir do |root|
         {
           "app/helpers/application_helper.rb" => "module ApplicationHelper\n  def avatar_url(user) = user.to_s\n  private def back_path = \"/\"\nend\n",
@@ -91,7 +109,7 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         allow(described_class).to receive(:rails_app).and_return(app || double(root: Pathname.new(root)))
         allow(app).to receive(:root).and_return(Pathname.new(root)) if app
         allow(described_class).to receive(:cached_context).and_return({
-          routes: { by_controller: { "posts" => [ { verb: "GET", action: "show", name: "post" } ] } },
+          routes: { by_controller: { "posts" => [ { verb: "GET", action: "show", name: "post" } ] } }.merge(routes),
           schema: { tables: {} }, models: {}
         })
         file = "app/views/posts/show.html.erb"
@@ -123,6 +141,18 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
 
       expect(text).not_to include("rails_blob_url")
       expect(text).to include("bogus_things_path - route helper not found")
+    end
+
+    it "says statically how many dynamic route constructs it could not read, and nothing more once booted" do
+      files = { "app/views/posts/show.html.erb" => "<%= link_to 'Sign in', new_devise_user_session_path %>\n" }
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      expect(warnings_for(files: files, routes: { dynamic_routes: 1 }))
+        .to eq("new_devise_user_session_path - route helper not found, but 1 dynamic route construct is not read here (it may draw the route)")
+      expect(warnings_for(files: files)).to eq("new_devise_user_session_path - route helper not found")
+
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+      expect(warnings_for(files: files, routes: { dynamic_routes: 1 })).to eq("new_devise_user_session_path - route helper not found")
     end
 
     it "still flags a rails_* helper the booted app does not define" do
@@ -913,6 +943,61 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
 
       it "makes no claim on the static tier when the chain reaches a class it cannot read" do
         expect(warnings_for("app/models/import.rb")).to eq([])
+      end
+    end
+
+    context "a model calling a class macro the static tier does not expand" do
+      around do |example|
+        Dir.mktmpdir do |root|
+          @root = root
+          FileUtils.mkdir_p(File.join(root, "app/models"))
+          File.write(File.join(root, "app/models/application_record.rb"), "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+          example.run
+        end
+      end
+
+      before do
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(@root))
+      end
+
+      def warnings_for(source)
+        File.write(File.join(@root, "app/models/product.rb"), source)
+        models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(@root)).static_call
+        allow(described_class).to receive(:cached_context).and_return({
+          routes: { by_controller: {} },
+          schema: { tables: { "products" => { columns: [ { name: "id" }, { name: "price_cents" } ] } } },
+          models: models
+        })
+        described_class.check_rails_semantics("app/models/product.rb", File.join(@root, "app/models/product.rb"))
+      end
+
+      it "reports a validated column it cannot find, naming the macro, with no migration to write" do
+        warnings = warnings_for("class Product < ApplicationRecord\n  monetize :price_cents\n  validates :price, presence: true\nend\n")
+
+        expect(warnings).to eq([ "validates :price - column \"price\" not found in products table, but `monetize` (line 2) is not read here (a macro may add the column)" ])
+      end
+
+      it "keeps the migration fix for a model that calls no such macro" do
+        warnings = warnings_for("class Product < ApplicationRecord\n  validates :ghost, presence: true\nend\n")
+
+        expect(warnings).to eq([ "validates :ghost - column \"ghost\" not found in products table. Fix: add migration `rails g migration AddGhostToProducts ghost:string` or check concerns" ])
+      end
+
+      it "names the macro when the file is read without its tree" do
+        allow(described_class).to receive(:parse_and_visit).and_return(nil)
+        warnings = warnings_for("class Product < ApplicationRecord\n  monetize :price_cents\n  validates :price, presence: true\nend\n")
+
+        expect(warnings.grep(/validates/)).to eq([ "validates :price - column \"price\" not found in products table, but `monetize` (line 2) is not read here (a macro may add the column)" ])
+      end
+
+      it "names the macro beside a callback method it cannot find, and stays plain once the loaded class answers" do
+        source = "class Product < ApplicationRecord\n  acts_as_list\n  before_save :check_top_position\nend\n"
+
+        expect(warnings_for(source)).to eq([ "before_save :check_top_position - method not found in Product, but `acts_as_list` (line 2) is not read here (a macro may define the method)" ])
+
+        allow(described_class).to receive(:live_method_defined?).and_return(false)
+        expect(warnings_for(source)).to eq([ "before_save :check_top_position - method not found in Product" ])
       end
     end
 

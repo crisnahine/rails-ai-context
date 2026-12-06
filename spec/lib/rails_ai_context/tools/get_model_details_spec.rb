@@ -1550,6 +1550,48 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
   end
 
+  describe "class-body calls the static tier did not expand" do
+    around do |example|
+      Dir.mktmpdir do |root|
+        {
+          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+          "app/models/bare.rb" => "class Bare < ApplicationRecord\nend\n",
+          "app/models/pt_rec.rb" => "class PtRec < ApplicationRecord\n  has_paper_trail\nend\n",
+          "app/models/meta_eval_rec.rb" => "class MetaEvalRec < ApplicationRecord\n  class_eval <<~RUBY, __FILE__, __LINE__ + 1\n    has_many :notes\n  RUBY\nend\n"
+        }.each do |relative, body|
+          FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
+          File.write(File.join(root, relative), body)
+        end
+        @models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call
+        example.run
+      end
+    end
+
+    before do
+      described_class.reset_cache!
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      allow(described_class).to receive(:cached_context).and_return(models: @models)
+    end
+
+    def text_for(model) = described_class.call(model: model).content.first[:text]
+
+    it "says a string eval in the model's own file is not read, naming no gem" do
+      text = text_for("MetaEvalRec")
+
+      expect(text).to include("_None declared in the source, but `class_eval` (line 2) is not read here (a macro may add associations)._")
+      expect(text).not_to include("A gem that adds associations")
+    end
+
+    it "keeps the gem note for a model that calls nothing unread" do
+      expect(text_for("Bare")).to include("_None declared in the source. A gem that adds associations at boot is not listed._")
+      expect(text_for("Bare")).not_to include("class macro")
+    end
+
+    it "names a gem macro it did not expand" do
+      expect(text_for("PtRec")).to include("[UNAVAILABLE] 1 class macro not read: `has_paper_trail` (line 2)")
+    end
+  end
+
   # The key hides a concern's declarations along with its name, so a reader
   # comparing the model file against this answer would otherwise call the
   # difference a bug.

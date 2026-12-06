@@ -181,6 +181,18 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
     end
   end
 
+  describe "filters on the static tier" do
+    let(:note) { "_Static tier: only the filters the source declares; a filter a gem or an on_load hook adds is read only with the app booted._" }
+
+    it "says a gem's filters are not read, and says nothing once booted" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      expect(described_class.call(controller: "PostsController").content.first[:text]).to include(note)
+
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+      expect(described_class.call(controller: "PostsController").content.first[:text]).not_to include("Static tier")
+    end
+  end
+
   describe ".call with controller not found" do
     it "returns a not-found response with suggestions" do
       result = described_class.call(controller: "NonexistentController")

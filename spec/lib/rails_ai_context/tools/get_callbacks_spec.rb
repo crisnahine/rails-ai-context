@@ -50,6 +50,37 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
     end
   end
 
+  describe "a model calling a class macro the static tier does not expand" do
+    around do |example|
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "models"))
+        File.write(File.join(dir, "app", "models", "pt_rec.rb"), "class PtRec < ApplicationRecord\n  has_paper_trail\nend\n")
+        File.write(File.join(dir, "app", "models", "plain.rb"), "class Plain < ApplicationRecord\nend\n")
+        File.write(File.join(dir, "app", "models", "saver.rb"), "class Saver < ApplicationRecord\n  before_save :stamp\nend\n")
+        @models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
+        example.run
+      end
+    end
+
+    before do
+      described_class.reset_cache!
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      allow(described_class).to receive(:cached_context).and_return(models: @models)
+    end
+
+    def text_for(**args) = described_class.call(**args).content.first[:text]
+
+    it "names the macro where it would say the model has none" do
+      expect(text_for(model: "PtRec")).to include("No callbacks defined, but `has_paper_trail` (line 2) is not read here (a macro may add callbacks).")
+      expect(text_for(model: "Plain")).to include("No callbacks defined.\n")
+    end
+
+    it "lists the models with such a macro under the listing" do
+      expect(text_for(detail: "standard")).to include("## Saver")
+      expect(text_for(detail: "standard")).to include("_Not read here, so their callbacks may be missing: PtRec (`has_paper_trail` (line 2))._")
+    end
+  end
+
   # Paperclip's has_attached_file defines file_validate and post_process with define_model_callbacks.
   describe "callbacks on a library's chains" do
     it "lists them with the model's own" do

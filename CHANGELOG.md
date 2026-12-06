@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A "none" or "not found" names the class macros it could not read.** On
+  the static tier a model that calls a macro no reader expands
+  (`has_paper_trail`, `monetize`, `acts_as_list`, a `class_eval` string) got
+  answers that denied what the macro adds. The model record now carries
+  `macros_unread`, and the tools say what they did not read.
+  `rails_validate` keeps a missing column, callback method or route helper as
+  a warning, but drops `Fix: add migration` when such a macro may add the
+  column, names the macro beside a callback method it cannot find, and says
+  how many dynamic route constructs the static read left out.
+  `rails_get_callbacks` names the macro where it said "No callbacks defined",
+  and its listing names the models that have one. `rails_get_model_details`
+  names the calls, and a `class_eval` string in the model's own file no
+  longer reads as a gem. `rails_dependency_graph` and
+  `rails_migration_advisor` name them too, and `rails_get_controllers` says
+  that a gem's or an `on_load` hook's filters are read only with the app
+  booted.
+
 ## [5.39.1] - 2026-10-31
 
 ### Fixed

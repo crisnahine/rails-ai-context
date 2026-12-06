@@ -91,7 +91,8 @@ module RailsAiContext
         association_lines = association_callback_lines(data)
         if callbacks.empty? && association_lines.empty?
           hint = next_hint(pointer("rails_get_model_details", %(model:"#{name}"), "for full model detail."))
-          return [ "# #{name}", "No callbacks defined.", hint ].compact.join("\n\n")
+          unread = RailsAiContext.static_tier? ? NegativeClaim.clause(NegativeClaim.macros(data), "a macro may add callbacks") : ""
+          return [ "# #{name}", "No callbacks defined#{unread}.", hint ].compact.join("\n\n")
         end
 
         lines = [ "# #{name} - Callbacks", "" ]
@@ -191,8 +192,9 @@ module RailsAiContext
           [ name, data ] if data[:callbacks].any? || hooked_associations(data).any?
         end.to_h
 
+        unread_note = unread_macros_note(models)
         if models_with_callbacks.empty?
-          return text_response("No models with callbacks found.")
+          return text_response([ "No models with callbacks found.", unread_note ].compact.join("\n\n"))
         end
 
         lines = [ "# Model Callbacks (#{count_phrase(models_with_callbacks.size, "model")})", "" ]
@@ -245,7 +247,18 @@ module RailsAiContext
         unread = models_with_callbacks.select { |_, data| data[:commit_order_unread] }.keys
         note = commit_order_note(unread) unless detail == "summary"
         lines << "" << note if note
+        lines << "" << unread_note if unread_note
         text_response(lines.join("\n"))
+      end
+
+      private_class_method def self.unread_macros_note(models)
+        return unless RailsAiContext.static_tier?
+
+        named = models.filter_map do |name, data|
+          macros = data.is_a?(Hash) ? NegativeClaim.macros(data) : []
+          "#{name} (#{macros.join(', ')})" if macros.any?
+        end
+        "_Not read here, so their callbacks may be missing: #{named.join(', ')}._" if named.any?
       end
 
       private_class_method def self.order_callbacks(callbacks)

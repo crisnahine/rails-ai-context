@@ -220,7 +220,12 @@ AST-parsed model internals. The model heading and each scope carry a confidence 
 Returns: associations, validations, scopes, enums, callbacks, macros, methods, concerns.
 What the included concerns declare is merged in, so the answer does not stop
 at the model file. A concern whose file could not be read is named under
-Concerns as `[UNAVAILABLE]` rather than dropped.
+Concerns as `[UNAVAILABLE]` rather than dropped. A class-body call no reader
+expands, such as a gem macro (`has_paper_trail`, `monetize`) or a
+`class_eval` string, is named as `[UNAVAILABLE]` with its line, since what it
+adds is missing here. On the static tier a model with no declared
+associations says that such a call may add some, in place of the general
+note about gems.
 
 ### `rails_get_callbacks`
 
@@ -244,7 +249,10 @@ the method each one runs. The order is read from source in both tiers,
 and dynamic dispatch is not evaluated: a callback registered through
 `send(:before_save, ...)`, through a method called with `send` or defined with
 `define_singleton_method`, or through a module included in `class << self` is
-not read, so the list can miss it or show the definition it replaces.
+not read, so the list can miss it or show the definition it replaces. On the
+static tier, "No callbacks defined" names any class-body call no reader
+expanded (`has_paper_trail` (line 2)), and the listing ends with the models
+that have one, since their callbacks may be missing.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -282,7 +290,7 @@ defined, so was never mixed in.
 
 ### `rails_get_controllers`
 
-Controller actions with inherited filters, render map, strong params. Includes schema hints for referenced models.
+Controller actions with inherited filters, render map, strong params. Includes schema hints for referenced models. On the static tier the filters are the ones the source declares, and the answer says that a filter a gem or an `on_load` hook adds is read only with the app booted.
 
 Strong params are the methods that return permitted params. A method named `*_params` counts when it calls `permit`, `permit!` or `expect` on params (directly, through a local or an ivar, on each item a block walks, or on `ActionController::Parameters.new`), or when what it returns comes from `super` (`super.merge(...)`), another strong params method (a call runs the nearest class's method of that name, so one the controller or a parent class defines counts whatever its name, such as `params_slice(:min_id)`; any other named `*_params` or `permitted_*`, such as a concern's or Pundit's `permitted_attributes(@post)`; and Devise's `devise_parameter_sanitizer`), or a call given the whole params (`Filter.new(params).call`), so a `before_action` that writes into another one's params is not one; a method of another name counts only when it returns the permitted params themselves. A parent controller's strong params are listed with the parent named unless the controller defines an instance method of that name itself, `permit!` is marked, and an action that permits inline is not one. A file that names another controller (`GoogleController = OAuth2Controller`) is listed as its alias, with that controller's actions. [ADR-0006](adr/0006-strong-params-resolve-as-ruby-runs.md) records why a call is read as the nearest class's method.
 
@@ -427,6 +435,14 @@ When the subject's test file exists already, the cases come anyway, addressed to
 Syntax + semantic + Brakeman security validation in one call.
 
 An ERB template is parsed as the method body Rails compiles it into, with the trim tags `<%-` and `-%>` read as tags, as Rails reads them.
+
+A missing column, callback method or route helper is still reported when the
+tool could not read everything that may define it, and the warning says what
+it did not read. A `validates` on a column the table lacks drops its
+`Fix: add migration` line when the model calls a macro no reader expands
+(`monetize :price_cents`), and names that call. On the static tier a callback
+method not found names such calls too, and a route helper not found says how
+many dynamic route constructs the static read of the routes did not expand.
 
 JavaScript (`.js`, `.mjs`, `.cjs`) is parsed by `node --check` as the module system Node would load it with: the extension, else the nearest `package.json`'s `type`, else a module when CommonJS rejects only its `import`/`export` (a Stimulus controller). A failure names the line and column node reports. A file node cannot judge is listed as skipped with the reason, not as passed, so the pre-commit hook never stops a commit for syntax the app's own toolchain compiles: JSX or a decorator (`@observable`, `export @controller class`), named by the line node stopped at; a file that declares Flow (`// @flow`), or one Babel compiles - a `babel.config.*` or `.babelrc*` file, or a `"babel"` key in `package.json`, in its folder or one above it, up to the top of the app's repository - where node's error is named beside the skip, since it may be the toolchain's syntax or the file's own mistake; or no `node` on the PATH, where only an unmatched bracket still fails. Type annotations in a `.js` file nothing compiles still fail, as TypeScript and esbuild refuse them there too.
 
@@ -697,7 +713,7 @@ Model association graph in Mermaid or text format.
 | `show_cycles` | boolean | `false` | List circular dependencies: chains of foreign keys that lead back to the model they start from, through another |
 | `show_sti` | boolean | `false` | Show Single Table Inheritance hierarchies |
 
-The graph is capped at 50 nodes, with or without `model`, and says so when it cuts.
+The graph is capped at 50 nodes, with or without `model`, and says so when it cuts. On the static tier it names the models in the graph that call a class macro no reader expands, since the associations such a macro adds are not drawn.
 
 A polymorphic `belongs_to` lists the models that implement it, the ones that declare `as:` for it. A cycle follows foreign keys, one edge per key from the table that holds it: a `belongs_to` and the `has_many` or `has_one` at its other end are one key, so two models joined both ways are not a cycle, and neither is a key to the model's own table. With `show_cycles` and no cycle, the answer says none.
 
@@ -723,6 +739,8 @@ does, and `options` go on the `create_table` line. The `down` of
 and default. For
 `remove_column`, `rename_column` and `change_type` it lists the lines in
 `app/`, `lib/` and `config/` that name the column, the code the change breaks.
+When no line names it, it names the class macros of the table's models that no
+reader expands (Devise's `devise` needs `encrypted_password`).
 Index and lock advice follows the database family of the database that holds
 the table.
 

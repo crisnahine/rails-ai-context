@@ -170,4 +170,80 @@ RSpec.describe RailsAiContext::ClassDeclarations do
     found = walk("Tracker::Item")
     expect(found.unread.map { |entry| [ entry.name, entry.reason ] }).to eq([ [ "Lost", :concern ], [ "Tracker::Record", :base ] ])
   end
+
+  describe "class-body calls it did not read" do
+    def written(files)
+      @files = {}
+      files.each do |relative, source|
+        path = File.join(@dir, relative)
+        FileUtils.mkdir_p(File.dirname(path))
+        File.write(path, source)
+        RailsAiContext::Introspectors::DeclaredConstant.declarations(source, all: true).each { |d| @files[d.name] ||= path }
+      end
+    end
+
+    def unread_calls(source)
+      written("app/models/tracker/item.rb" => source)
+      walk("Tracker::Item", keys: %i[callbacks associations validations scopes macros]).unread_calls
+    end
+
+    it "lists a gem macro the walk does not expand" do
+      found = unread_calls("class Tracker::Item < ActiveRecord::Base\n  has_paper_trail\nend\n")
+
+      expect(found.map { |call| call.slice(:name, :line) }).to eq([ { name: "has_paper_trail", line: 2 } ])
+    end
+
+    it "leaves out what a reader recorded, what the app defines and calls that declare nothing" do
+      written("app/models/concerns/tracker/stamped.rb" => <<~RUBY)
+        module Tracker
+          module Stamped
+            extend ActiveSupport::Concern
+            class_methods do
+              def stamps(*names) = names
+            end
+          end
+        end
+      RUBY
+      found = unread_calls(<<~RUBY)
+        class Tracker::Item < ActiveRecord::Base
+          include Tracker::Stamped
+          self.table_name = "items"
+          belongs_to :owner
+          scope :recent, -> {
+            where(created_at: 1.day.ago..)
+          }
+          with_options presence: true do
+            validates :title
+          end
+          attr_accessor :draft
+          stamps :title
+          private
+          def secret = 1
+        end
+      RUBY
+
+      expect(found).to eq([])
+    end
+
+    it "lists a gem macro, a string eval and an unknown call, with secrets filtered, but no eval block" do
+      found = unread_calls(<<~RUBY)
+        class Tracker::Item < ActiveRecord::Base
+          monetize :price_cents
+          class_eval <<~CODE, __FILE__, __LINE__ + 1
+            def extra = 1
+          CODE
+          class_eval do
+            def other = 2
+          end
+          connect_vault api_key: "#{%w[sk_ live_].join}0123456789abcdefghijklmn"
+          include ImageUploader::Attachment(:image)
+        end
+      RUBY
+
+      expect(found.map { |call| call.slice(:name, :line) })
+        .to eq([ { name: "monetize", line: 2 }, { name: "class_eval", line: 3 }, { name: "connect_vault", line: 9 }, { name: "include", line: 10 } ])
+      expect(found[2][:text]).to start_with("connect_vault api_key:")
+      expect(found[2][:text]).not_to include(%w[sk_ live_].join + "0123456789")
+    end
+  end
 end
