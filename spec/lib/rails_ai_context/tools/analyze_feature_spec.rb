@@ -132,6 +132,17 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
       expect(text).to include("active, admins")
     end
 
+    it "names the class macros of a model that has any" do
+      mock_context[:models]["User"][:gem_macros] = [ { text: "devise :database_authenticatable" } ]
+      mock_context[:models]["User"][:macros_unread] = [ { name: "devise", line: 2, text: "devise :database_authenticatable" },
+                                                        { name: "acts_as_list", line: 3, text: "acts_as_list scope: :team" } ]
+
+      text = described_class.call(feature: "user").content.first[:text]
+
+      expect(text).to include("**Macros:** `devise :database_authenticatable`, `acts_as_list scope: :team`")
+      expect(text.scan("**Macros:**").size).to eq(1)
+    end
+
     it "returns matching controllers with actions and filters" do
       result = described_class.call(feature: "user")
       text = result.content.first[:text]

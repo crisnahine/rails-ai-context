@@ -395,6 +395,85 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
           "- **Disabled index**: `db/migrate/20260101000001_add_refs_to_orders.rb` adds reference `coupon` with `index: false`"
         ])
       end
+
+      describe "a removed class macro" do
+        def warnings_after(old_body, new_body, path: "app/models/post.rb", new_path: path)
+          write(path, old_body)
+          git("add", "-A")
+          git("commit", "-q", "-m", "before")
+          File.delete(File.join(@dir, path)) unless new_path == path && new_body
+          write(new_path, new_body) if new_body
+          git("add", "-A")
+          described_class.call(ref: "HEAD").content.first[:text].lines.grep(/Removed (class macro|validation)/).map(&:strip)
+        end
+
+        let(:old_body) do
+          <<~RUBY
+            class Post < ApplicationRecord
+              devise :database_authenticatable, :validatable
+              has_paper_trail
+              include Searchable
+              attr_accessor :draft
+              validates :title, presence: true
+
+              def publish
+                touch_later
+              end
+            end
+          RUBY
+        end
+
+        it "warns on a macro whose arguments the new side drops, and on one it drops whole" do
+          new_body = old_body.sub(", :validatable", "").sub("  has_paper_trail\n", "")
+
+          expect(warnings_after(old_body, new_body)).to eq([
+            "- **Removed class macro**: `app/models/post.rb` - `devise :database_authenticatable, :validatable`",
+            "- **Removed class macro**: `app/models/post.rb` - `has_paper_trail`"
+          ])
+        end
+
+        it "warns on every macro a class emptied to its bare line drops" do
+          warnings = warnings_after(old_body, "class Post < ApplicationRecord\nend\n").grep(/class macro/)
+
+          expect(warnings).to eq([
+            "- **Removed class macro**: `app/models/post.rb` - `devise :database_authenticatable, :validatable`",
+            "- **Removed class macro**: `app/models/post.rb` - `has_paper_trail`"
+          ])
+        end
+
+        it "reads added options, a moved line and plain Ruby calls as nothing removed" do
+          new_body = <<~RUBY
+            class Post < ApplicationRecord
+              has_paper_trail ignore: [:updated_at]
+              validates :title, presence: true
+              devise :database_authenticatable, :validatable
+
+              def publish
+              end
+            end
+          RUBY
+
+          expect(warnings_after(old_body, new_body)).to eq([])
+        end
+
+        it "reads a deleted file as nothing removed" do
+          expect(warnings_after(old_body, nil).grep(/class macro/)).to eq([])
+        end
+
+        it "reads a class renamed in place as nothing removed" do
+          expect(warnings_after(old_body, "class Article < ApplicationRecord\nend\n").grep(/class macro/)).to eq([])
+        end
+
+        it "reports a removed validation once, as a validation" do
+          expect(warnings_after(old_body, old_body.sub("  validates :title, presence: true\n", ""))).to eq([
+            "- **Removed validation**: `app/models/post.rb` - `validates :title, presence: true`"
+          ])
+        end
+
+        it "reads a side that does not parse as nothing removed" do
+          expect(warnings_after(old_body, "class Post < ApplicationRecord\n  def broken(\nend\n").grep(/class macro/)).to eq([])
+        end
+      end
     end
 
     # `git diff --name-only` names paths from the top of the repository and

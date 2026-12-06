@@ -203,6 +203,8 @@ module RailsAiContext
                 end
                 lines << "**Enums:** #{enum_strs.join('; ')}"
               end
+              macros = Serializers::SectionFacts.model_macros(data)
+              lines << "**Macros:** #{macros.map { |text| "`#{text}`" }.join(', ')}" if macros.any?
             end
             # Only after a section: an empty one left a blank line per layer,
             # four in a row under the heading of a feature with no models.

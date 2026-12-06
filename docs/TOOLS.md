@@ -122,6 +122,8 @@ Full-stack feature analysis: models + controllers + routes + services (with the 
 |:----------|:-----|:--------|:------------|
 | `feature` | string | *required* | Feature name (e.g., `billing`, `auth`, `subscription`) |
 
+A model that calls class macros no reader expands (`devise`, `acts_as_paranoid`, `aasm`) gets a `**Macros:**` line naming them as written, so the answer does not read as the model's whole behaviour.
+
 ### `rails_get_context`
 
 Composite context: schema + model + controller + routes + views for a resource. Views come from the directory Rails resolves for the controller; a flat-directory fallback is labelled.
@@ -422,6 +424,8 @@ Test fixtures, relationships, and template matching your project's patterns.
 | `controller` | string | - | Controller to find tests for: its controller or request spec, then the system, feature, request and integration tests named for it or reaching its routes, each labelled by type |
 | `detail` | enum | `standard` | `summary`, `standard`, `full` |
 
+At `standard` and `full` detail it names the shared examples and shared contexts the suite's `support/` files define.
+
 ### `rails_generate_test`
 
 Test scaffolding that matches your project's patterns (fixtures vs factories, RSpec vs Minitest).
@@ -434,6 +438,8 @@ Test scaffolding that matches your project's patterns (fixtures vs factories, RS
 | `type` | enum | `unit` | `unit`, `request`, `system`. With `model` or `controller`, `system` writes a system test that visits the subject's index and show pages |
 
 When the subject's test file exists already, the cases come anyway, addressed to that file, to add the ones it lacks. A controller behind a login filter gets a test that signs in with the app's own sign-in helper and a users fixture or factory where that helper answers the filter: Rails 8's `sign_in_as` for its `require_authentication`, or a `sign_in` for Devise's `authenticate_<scope>!`. Any other filter (a token check, a hand-written one) and any `ActionController::API` controller gets a TODO instead, naming the filter and saying the requests are redirected or refused until the test signs in. Devise and Doorkeeper keep their own sign-in lines.
+
+A length rule gets a shoulda matcher only when every bound is an integer or a literal integer range. A bound that is a proc or a constant gets an example that skips with a TODO naming the rule, so no display string such as `(proc)` lands in code. A rule that runs under `if:` or `unless:` skips the same way; Devise's `:validatable` rules carry the conditions Devise declares, on both tiers. A model that calls class macros no reader expands ends with a comment naming them and saying that what they add is not covered by the generated cases.
 
 ### `rails_validate`
 
@@ -747,7 +753,9 @@ and default. For
 `remove_column`, `rename_column` and `change_type` it lists the lines in
 `app/`, `lib/` and `config/` that name the column, the code the change breaks.
 When no line names it, it names the class macros of the table's models that no
-reader expands (Devise's `devise` needs `encrypted_password`).
+reader expands (Devise's `devise` needs `encrypted_password`). When lines do
+name it, a note under them names those macros as written, since a macro may
+need the column too.
 Index and lock advice follows the database family of the database that holds
 the table.
 
@@ -849,6 +857,8 @@ Log correlation reads the last megabyte of the current environment's log, the wi
 PR/commit review with per-file context and warnings.
 
 A removed validation is a `validates` line the diff takes out, or moves into a comment, a heredoc or an `=begin` block, when no line it adds validates the same attribute; an edited `validates` line is not one.
+
+A removed class macro is a call with no receiver that a class body makes on the old side and the same class no longer makes on the new side with at least the same positional arguments: `devise :a, :validatable` cut to `devise :a` is one, and options added to `has_paper_trail` or a moved line are not. Validation lines, plain Ruby calls (`private`, `require`, `attr_accessor`, `include` of a constant), calls inside a method, a class gone from the new side and a side that does not parse report nothing.
 
 A changed migration lists the tables it affects: the table each schema method takes first (`add_column`, `remove_columns`, `rename_index`, `add_foreign_key`, ...), every table `drop_table` drops, a renamed table's new name, and for `create_join_table` and `drop_join_table` the join table, named as Rails names it, and the two tables it joins. The first two are shown with the columns the schema has now.
 

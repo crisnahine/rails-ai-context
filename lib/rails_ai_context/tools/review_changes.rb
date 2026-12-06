@@ -8,7 +8,7 @@ module RailsAiContext
     class ReviewChanges < BaseTool
       tool_name "rails_review_changes"
       description "PR/commit review context: shows changed files with relevant schema/model/route context per file, " \
-        "detects warnings (missing indexes, removed validations, changed associations, new routes without tests). " \
+        "detects warnings (missing indexes, removed validations, removed class macros, changed associations, new routes without tests). " \
         "Use when: reviewing changes before merging, understanding what a commit changed and its impact. " \
         "Key params: ref (default 'HEAD' for uncommitted, or 'main', 'HEAD~3', commit SHA)."
 
@@ -30,7 +30,7 @@ module RailsAiContext
         order: 31,
         mcp: "rails_review_changes(ref:\"main\")",
         cli_args: "ref=main",
-        summary: "PR/commit review: file context + warnings (missing indexes, removed validations)"
+        summary: "PR/commit review: file context + warnings (missing indexes, removed validations and class macros)"
       )
 
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: false, open_world_hint: true)
@@ -492,6 +492,9 @@ module RailsAiContext
             removed_validations(diff).each do |line|
               warnings << "**Removed validation**: `#{entry[:file]}` - `#{RailsAiContext::Redaction.redact_source_line(line, path: entry[:file])}`"
             end
+            removed_macros(diff).each do |line|
+              warnings << "**Removed class macro**: `#{entry[:file]}` - `#{RailsAiContext::Redaction.redact_source_line(line, path: entry[:file])}`"
+            end
           end
 
           # Check for controller changes without test changes
@@ -537,6 +540,48 @@ module RailsAiContext
             names = validated_names(code)
             names.any? ? names.all? { |name| kept.include?(name) } : added.include?(code)
           end
+        end
+
+        # Class-body calls that are plain Ruby, not a macro adding behaviour; validations are reported on their own.
+        PLAIN_BODY_CALLS = (RailsAiContext::ClassDeclarations::PLAIN_CALLS | %i[attr_reader attr_writer attr_accessor]).freeze
+        MIXIN_CALLS = %i[include extend prepend].freeze
+
+        # The old side's first line of each class-body call its class no longer makes with at least the same positional arguments.
+        def removed_macros(diff)
+          old_side, new_side = diff_sides(diff)
+          old_calls, new_calls = [ old_side, new_side ].map { |side| body_calls(side.join("\n")) }
+          return [] unless old_calls && new_calls
+
+          old_calls.flat_map do |class_name, calls|
+            kept = new_calls[class_name] or next []
+            calls.reject { |name, args, _| kept.any? { |other, other_args, _| other == name && (args - other_args).empty? } }
+                 .map { |_, _, line| old_side[line - 1].strip }
+          end
+        end
+
+        # { class name => [[call name, positional argument sources, line]] }, nil when the source does not parse.
+        def body_calls(source)
+          result = RailsAiContext::AstCache.parse_string(source)
+          return nil unless result.success?
+
+          Introspectors::DeclaredConstant.constants(result.value).each_with_object({}) do |(name, node), found|
+            next unless node.is_a?(Prism::ClassNode)
+
+            statements = node.body.is_a?(Prism::StatementsNode) ? node.body.body : []
+            (found[name] ||= []).concat(statements.grep(Prism::CallNode).filter_map do |call|
+              next if call.receiver || macro_skipped?(call)
+
+              args = Array(call.arguments&.arguments).reject { |arg| arg.is_a?(Prism::KeywordHashNode) }.map(&:slice)
+              [ call.name, args, call.location.start_line ]
+            end)
+          end
+        end
+
+        def macro_skipped?(call)
+          return true if PLAIN_BODY_CALLS.include?(call.name) || call.slice.match?(VALIDATION_LINE)
+
+          MIXIN_CALLS.include?(call.name) &&
+            Array(call.arguments&.arguments).all? { |arg| arg.is_a?(Prism::ConstantReadNode) || arg.is_a?(Prism::ConstantPathNode) }
         end
 
         # The attributes `validates :a, :b, ...` or `validates_presence_of :a` names, or the method of `validate :check`.

@@ -3853,6 +3853,24 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    # A plain uniqueness matcher fails on Devise's, which runs only when the email changes.
+    it "reads the options devise :validatable declares" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "models"))
+        File.write(File.join(dir, "app", "models", "member.rb"),
+                   "class Member < ApplicationRecord\n  devise :database_authenticatable, :validatable\nend\n")
+
+        static = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Member"][:validations]
+        options = static.to_h { |v| [ "#{v[:kind]} #{v[:attributes].first}", v[:options] ] }
+
+        expect(options["uniqueness email"]).to eq(allow_blank: true, case_sensitive: true, if: :devise_will_save_change_to_email?)
+        expect(options["presence email"]).to eq(if: :email_required?)
+        expect(options["presence password"]).to eq(if: :password_required?)
+        expect(options["length password"]).to include(allow_blank: true)
+        expect(options["length password"].values_at(:minimum, :maximum)).to all(be_a(String))
+      end
+    end
+
     # The concern names `DateValidator`; Ruby resolves it in the module first,
     # so the one validator is `SpecDateValidation::DateValidator`.
     it "matches a validates_with class the concern nests by the name Ruby resolves" do

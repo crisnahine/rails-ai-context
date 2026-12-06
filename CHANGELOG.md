@@ -42,6 +42,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listed. `rails_validate` drops its list of Devise route names: booted, the
   app's `url_helpers` answer, and statically the warning says `devise_for` was
   not expanded.
+- **Derived tools no longer turn partial facts into conclusions.**
+  `rails_generate_test` writes a skipping example for a length rule whose
+  bound is a proc or a constant, where it wrote `.is_at_most((proc))`, which
+  raised when the spec ran; integer bounds and a literal `in:` range keep the
+  matcher. Devise's `:validatable` read statically now carries the options
+  Devise declares, so its email uniqueness is a conditional `skip` and no
+  longer a plain `validate_uniqueness_of(:email)` that fails. Both model test
+  generators end with a comment naming the class macros whose behaviour the
+  cases do not cover. `rails_migration_advisor` names the table's class
+  macros under the lines that name a dropped column, as it already did when
+  no line names it. `rails_review_changes` warns on a removed class macro,
+  such as `:validatable` cut from `devise` or a dropped `has_paper_trail`.
+  `rails_analyze_feature` and `rails_get_context` print a model's macros, and
+  `rails_get_test_info` names the suite's shared examples.
 
 ## [5.39.1] - 2026-10-31
 

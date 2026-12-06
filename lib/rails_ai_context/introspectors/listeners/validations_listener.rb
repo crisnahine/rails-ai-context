@@ -117,14 +117,19 @@ module RailsAiContext
           added(node, "has_secure_password", [ [ :length, attribute, { maximum: 72 }, "7.1" ], [ :confirmation, attribute, {} ] ])
         end
 
-        # Devise's :validatable module; its options come from the Devise
-        # config, which only the booted tier reads.
+        # Devise's :validatable module, with the options Devise::Models::Validatable
+        # declares; the regexp and length range come from the Devise config.
         def extract_devise(node)
           return if node.receiver || !extract_symbol_args(node).include?(:validatable)
 
+          email_changed = { allow_blank: true, if: :devise_will_save_change_to_email? }
+          password = { if: :password_required? }
           added(node, "devise :validatable", [
-                  [ :presence, :email, {} ], [ :uniqueness, :email, {} ], [ :format, :email, {} ],
-                  [ :presence, :password, {} ], [ :confirmation, :password, {} ], [ :length, :password, {} ]
+                  [ :presence, :email, { if: :email_required? } ],
+                  [ :uniqueness, :email, { case_sensitive: true, **email_changed } ],
+                  [ :format, :email, { with: "email_regexp", **email_changed } ],
+                  [ :presence, :password, password ], [ :confirmation, :password, password ],
+                  [ :length, :password, { minimum: "proc { password_length.min }", maximum: "proc { password_length.max }", allow_blank: true } ]
                 ])
         end
 

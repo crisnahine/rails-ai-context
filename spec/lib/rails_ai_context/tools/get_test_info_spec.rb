@@ -53,6 +53,19 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
   end
 
+  describe "shared examples" do
+    it "names each one in standard and full detail" do
+      test_data[:shared_examples] = [ { name: "a soft-deleted record", file: "spec/support/soft_delete.rb" },
+                                      { name: "sortable", file: "spec/support/sortable.rb" } ]
+
+      %w[standard full].each do |detail|
+        text = described_class.call(detail: detail).content.first[:text]
+
+        expect(text).to include("- **Shared examples:** a soft-deleted record, sortable")
+      end
+    end
+  end
+
   describe "a fixtures directory with other files in it" do
     it "says what it counted" do
       test_data[:fixtures] = { location: "spec/fixtures", count: 1, other_files: 485 }

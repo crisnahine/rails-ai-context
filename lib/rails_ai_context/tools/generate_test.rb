@@ -262,11 +262,12 @@ module RailsAiContext
                   matcher = uniqueness_matcher(attr, v)
                   matcher ? lines << "    it { is_expected.to #{matcher} }" : lines.concat(plain_validation_example(v, attr))
                 when "length"
-                  opts = v[:options] || {}
-                  matcher = "validate_length_of(:#{attr})"
-                  matcher += ".is_at_most(#{opts[:maximum]})" if opts[:maximum]
-                  matcher += ".is_at_least(#{opts[:minimum]})" if opts[:minimum]
-                  lines << "    it { is_expected.to #{matcher} }"
+                  matcher = length_matcher(attr, v[:options] || {})
+                  if matcher
+                    lines << "    it { is_expected.to #{matcher} }"
+                  else
+                    lines.push("    it \"validates length of #{attr}\" do", "      skip #{"TODO: #{rule_assertion_hint(v, attr)}".inspect}", "    end")
+                  end
                 when "numericality"
                   lines << "    it { is_expected.to validate_numericality_of(:#{attr}) }"
                 when "inclusion"
@@ -356,6 +357,7 @@ module RailsAiContext
             lines << "  end"
           end
 
+          lines.concat(macro_note(data))
           lines << "end"
           lines << "```"
 
@@ -512,6 +514,7 @@ module RailsAiContext
           end
 
           lines.pop if lines.last == ""
+          lines.concat(macro_note(data))
           lines << "end"
           lines << "```"
 
@@ -2677,10 +2680,7 @@ module RailsAiContext
         # has no value that fails, so nil.
         def length_breaking_value(options)
           count = ->(value) { value.is_a?(Integer) ? value : (value.to_i if value.to_s.match?(/\A\d+\z/)) }
-          range = options[:in] || options[:within]
-          bounds = if range.is_a?(Range) then [ range.min, range.max ]
-          elsif (m = range.to_s.match(/\A(\d+)\.\.(\.?)(\d+)\z/)) then [ m[1].to_i, m[3].to_i - (m[2].empty? ? 0 : 1) ]
-          end
+          bounds = length_range(options)
           max = count.call(options[:maximum] || options[:is] || bounds&.last)
           min = count.call(options[:minimum] || options[:is] || bounds&.first)
           return "\"a\" * #{max + 1}" if max
@@ -2688,6 +2688,35 @@ module RailsAiContext
           return "\"\"" if min == 1 && !options[:allow_blank]
 
           nil
+        end
+
+        # [min, max] of an in:/within: integer range, written as a literal.
+        def length_range(options)
+          range = options[:in] || options[:within]
+          if range.is_a?(Range) then [ range.min, range.max ]
+          elsif (m = range.to_s.match(/\A(\d+)\.\.(\.?)(\d+)\z/)) then [ m[1].to_i, m[3].to_i - (m[2].empty? ? 0 : 1) ]
+          end
+        end
+
+        # nil when a bound is no integer: a proc reaches the payload as "(proc)" and a constant as its name.
+        def length_matcher(attr, options)
+          bounds = options.slice(:maximum, :minimum, :is)
+          if options[:in] || options[:within]
+            range = length_range(options) or return nil
+            bounds = bounds.merge(maximum: range.last, minimum: range.first)
+          end
+          return nil unless bounds.values.all?(Integer)
+
+          matcher = "validate_length_of(:#{attr})"
+          matcher += ".is_equal_to(#{bounds[:is]})" if bounds[:is]
+          matcher += ".is_at_most(#{bounds[:maximum]})" if bounds[:maximum]
+          matcher += ".is_at_least(#{bounds[:minimum]})" if bounds[:minimum]
+          matcher
+        end
+
+        def macro_note(data)
+          macros = Serializers::SectionFacts.model_macros(data)
+          macros.any? ? [ "", "  # Not covered by these cases: what #{macros.join(', ')} #{macros.one? ? "adds" : "add"}." ] : []
         end
 
         def plain_validation_example(validation, attr)

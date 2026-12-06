@@ -1001,15 +1001,18 @@ module RailsAiContext
               end
             end
           end
+          owners = models_for_table(table, models)
+          owned = models.select { |name, data| owners.include?(name.to_s) && data.is_a?(Hash) }
           if found.empty?
-            owners = models_for_table(table, models)
-            macros = models.select { |name, _| owners.include?(name.to_s) }.flat_map { |name, data| NegativeClaim.macros(data).map { |macro| "#{name} #{macro}" } }
+            macros = owned.flat_map { |name, data| NegativeClaim.macros(data).map { |macro| "#{name} #{macro}" } }
             return [ "", "## Code that names `#{column}`", "", "_No line in app/, lib/ or config/ names it#{NegativeClaim.clause(macros, "a macro may need the column")}._" ]
           end
 
           search = pointer("rails_search_code", %(pattern:"#{column}", exact_match:true), "lists them all")
           more = found.size > MENTION_CAP ? [ "- _...and #{found.size - MENTION_CAP} more#{"; #{search}" if search}_" ] : []
-          [ "", "## Code that names `#{column}` (#{count_phrase(found.size, "line")})", "" ] + found.first(MENTION_CAP) + more
+          macros = owned.flat_map { |name, data| Serializers::SectionFacts.model_macros(data).map { |text| "#{name} `#{text}`" } }
+          macro_note = macros.any? ? [ "", "_Class macros not read here may also need the column: #{macros.join(', ')}._" ] : []
+          [ "", "## Code that names `#{column}` (#{count_phrase(found.size, "line")})", "" ] + found.first(MENTION_CAP) + more + macro_note
         rescue => e
           RailsAiContext.debug_fail(e, [], label: "column_mention_lines")
         end

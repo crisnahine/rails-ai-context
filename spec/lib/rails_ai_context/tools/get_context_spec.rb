@@ -691,3 +691,22 @@ RSpec.describe RailsAiContext::Tools::GetContext do
     end
   end
 end
+
+RSpec.describe RailsAiContext::Tools::GetContext, "on a model with class macros" do
+  before do
+    cache = RailsAiContext::Tools::BaseTool::SHARED_CACHE
+    cache[:context] = {
+      models: { "Ledger" => { table_name: "ledgers", gem_macros: [ { text: "acts_as_paranoid" } ],
+                              macros_unread: [ { name: "acts_as_paranoid", line: 2, text: "acts_as_paranoid" } ] } },
+      schema: { tables: { "ledgers" => { columns: [ { name: "deleted_at", type: "datetime" } ] } } }
+    }
+    cache[:timestamp] = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  after { RailsAiContext::Tools::BaseTool.reset_cache! }
+
+  it "names them for the model and for a feature" do
+    expect(described_class.call(model: "Ledger").content.first[:text]).to include("`acts_as_paranoid`")
+    expect(described_class.call(feature: "ledger").content.first[:text]).to include("**Macros:** `acts_as_paranoid`")
+  end
+end

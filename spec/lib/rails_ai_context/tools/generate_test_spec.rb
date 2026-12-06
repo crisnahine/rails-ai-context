@@ -1460,6 +1460,101 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       end
     end
 
+    # A Proc option reaches the payload as "(proc)", and a constant as its name: neither is a bound a matcher can take.
+    describe "a validation option the generator cannot read as a value" do
+      def account_test(framework, validations)
+        allow(described_class).to receive(:cached_context).and_return({
+          tests: { framework: framework, factories: { count: 0 }, factory_names: {} },
+          models: { "Account" => { validations: validations, associations: [], scopes: [], enums: {}, callbacks: {} } }
+        })
+        described_class.call(model: "Account").content.first[:text]
+      end
+
+      def code_outside_strings(text)
+        text.scan(/```ruby\n(.*?)```/m).flatten.join.gsub(/"(?:[^"\\]|\\.)*"/, '""')
+      end
+
+      before { bundling_shoulda }
+
+      it "skips a length rule whose bounds are a proc or a constant" do
+        text = account_test("rspec", [
+          { kind: "length", attributes: %w[password], options: { maximum: "(proc)", minimum: "(proc)", allow_blank: true } },
+          { kind: "length", attributes: %w[name], options: { maximum: "MAX" } }
+        ])
+
+        expect(text).to include('it "validates length of password" do', 'it "validates length of name" do')
+        expect(text).to include('skip "TODO: assert that a record breaking length on password (maximum: (proc), minimum: (proc)')
+        expect(text).not_to include("is_at_most(", "is_at_least(")
+        expect(code_outside_strings(text)).not_to include("(proc)", "MAX")
+      end
+
+      it "keeps the matcher for integer bounds and a literal range" do
+        text = account_test("rspec", [
+          { kind: "length", attributes: %w[title], options: { maximum: 10, minimum: 2 } },
+          { kind: "length", attributes: %w[code], options: { is: 4 } },
+          { kind: "length", attributes: %w[slug], options: { in: "3..20" } }
+        ])
+
+        expect(text).to include("validate_length_of(:title).is_at_most(10).is_at_least(2)")
+        expect(text).to include("validate_length_of(:code).is_equal_to(4)")
+        expect(text).to include("validate_length_of(:slug).is_at_most(20).is_at_least(3)")
+      end
+
+      it "keeps a proc out of the numericality and inclusion matchers" do
+        text = account_test("rspec", [
+          { kind: "numericality", attributes: %w[age], options: { less_than: "(proc)" } },
+          { kind: "inclusion", attributes: %w[role], options: { in: "(proc)" } }
+        ])
+
+        expect(text).to include("validate_numericality_of(:age)", 'it "validates inclusion of role" do')
+        expect(code_outside_strings(text)).not_to include("(proc)")
+      end
+
+      it "skips each devise :validatable rule the static tier reads" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "app", "models"))
+          File.write(File.join(dir, "app", "models", "account.rb"),
+                     "class Account < ApplicationRecord\n  devise :database_authenticatable, :validatable\nend\n")
+          validations = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call["Account"][:validations]
+
+          rspec = account_test("rspec", validations)
+          minitest = account_test("minitest", validations)
+
+          expect(rspec).to include("it \"validates uniqueness of email\" do\n      skip \"TODO: this validation runs only if: :devise_will_save_change_to_email?\"")
+          expect(rspec).not_to include("validate_uniqueness_of(:email)", "validate_length_of(")
+          expect(code_outside_strings(rspec)).not_to include("password_length", "email_regexp")
+          expect(code_outside_strings(minitest)).not_to include("password_length", "email_regexp")
+        end
+      end
+
+      it "names the class macros whose behaviour no generated case covers" do
+        macros = { gem_macros: [ { text: "acts_as_paranoid" } ], macros_unread: [ { name: "acts_as_paranoid", line: 2, text: "acts_as_paranoid" } ] }
+        note = "  # Not covered by these cases: what acts_as_paranoid adds."
+
+        %w[rspec minitest].each do |framework|
+          allow(described_class).to receive(:cached_context).and_return({
+            tests: { framework: framework, factories: { count: 0 }, factory_names: {} },
+            models: { "Account" => { validations: [], associations: [], scopes: [], enums: {}, callbacks: {}, **macros } }
+          })
+
+          text = described_class.call(model: "Account").content.first[:text]
+
+          expect(text).to include("#{note}\nend\n```")
+          expect(text.scan("acts_as_paranoid").size).to eq(1)
+        end
+      end
+
+      it "writes no proc or constant into minitest code" do
+        text = account_test("minitest", [
+          { kind: "length", attributes: %w[password], options: { maximum: "(proc)", minimum: "(proc)", allow_blank: true } },
+          { kind: "length", attributes: %w[name], options: { maximum: "MAX" } }
+        ])
+
+        expect(text.scan("skip ").size).to eq(2)
+        expect(code_outside_strings(text)).not_to include("(proc)", "MAX")
+      end
+    end
+
     # Rails needs a glob segment to build the URL, as it needs any other one.
     it "does not request a route without its glob segment" do
       Dir.mktmpdir do |root|

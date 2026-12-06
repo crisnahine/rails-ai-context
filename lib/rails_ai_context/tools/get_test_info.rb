@@ -74,6 +74,7 @@ module RailsAiContext
             lines << "- **System tests:** #{data[:system_tests][:location]}" if data[:system_tests]
             lines << "- **CI:** #{data[:ci_config].join(', ')}" if data[:ci_config]&.any?
             lines << "- **Coverage:** #{data[:coverage]}" if data[:coverage]
+            lines.concat(shared_example_lines(data[:shared_examples]))
             lines.concat(ci_step_lines(data[:ci_steps], data[:ci_steps_dir]))
 
             if data[:test_files]&.any?
@@ -103,6 +104,7 @@ module RailsAiContext
             lines << "- **CI:** #{data[:ci_config].join(', ')}" if data[:ci_config]&.any?
             lines << "- **Coverage:** #{data[:coverage]}" if data[:coverage]
             lines << cucumber_line(data[:cucumber]) if data[:cucumber]
+            lines.concat(shared_example_lines(data[:shared_examples]))
             lines.concat(ci_step_lines(data[:ci_steps], data[:ci_steps_dir]))
 
             lines.concat(trait_lines(data[:factory_traits], 20))
@@ -384,6 +386,11 @@ module RailsAiContext
 
         [ "", "## CI Steps (`#{dir}config/ci.rb`, run by `#{dir}bin/ci`)" ] +
           steps.map { |step| "- #{step[:name]}: `#{step[:command]}`" }
+      end
+
+      private_class_method def self.shared_example_lines(shared)
+        names = Array(shared).filter_map { |entry| entry[:name] if entry.is_a?(Hash) }.uniq
+        names.any? ? [ "- **Shared examples:** #{names.join(', ')}" ] : []
       end
 
       private_class_method def self.trait_lines(traits, limit)
