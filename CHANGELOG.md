@@ -98,7 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scope methods, `nested_attributes_options`, `encrypted_attributes`,
   `stored_attributes`, attribute aliases, non-column attributes, serialized
   columns, `readonly_attributes` and `normalized_attributes` with what the
-  source declared, and lists each extra. A counter cache column Rails 7.0
+  source declared, and lists each extra. Non-column attributes and serialized
+  columns are compared only on a model that has connected, since their types
+  load the schema. A counter cache column Rails 7.0
   marks read-only for a child's `belongs_to` is left out, and a column runtime
   code makes read-only is listed whatever its name. A callback or default scope is
   tagged with the gem that added it, or as read from the running app. A

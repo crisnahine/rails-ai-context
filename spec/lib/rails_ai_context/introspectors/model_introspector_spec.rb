@@ -7934,6 +7934,20 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    it "reads no column types of a model that has not connected, so no database is opened or created" do
+      db = File.join(Dir.mktmpdir, "unopened.sqlite3")
+      model = Class.new(ActiveRecord::Base) { self.table_name = "unopened_items" }
+      stub_const("UnopenedItem", model)
+      UnopenedItem.establish_connection(adapter: "sqlite3", database: db)
+      UnopenedItem.attribute :draft_note, :string
+
+      expect(RailsAiContext::Introspectors::RuntimeRegistries.macros(UnopenedItem, nil)).to be_nil
+      expect(UnopenedItem.connected?).to be(false)
+      expect(File.exist?(db)).to be(false)
+    ensure
+      UnopenedItem.remove_connection if defined?(UnopenedItem)
+    end
+
     it "lists a read-only attribute that runtime code declares" do
       Dir.mktmpdir do |dir|
         expect(reflected_macros(dir, "Frozen", "", "attr_readonly :canonical_url"))

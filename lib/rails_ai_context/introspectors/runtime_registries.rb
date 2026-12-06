@@ -186,14 +186,21 @@ module RailsAiContext
         ->(m) { m.respond_to?(:encrypted_attributes) ? Array(m.encrypted_attributes).map { |name| "encrypts :#{name}" } : [] },
         ->(m) { m.stored_attributes.flat_map { |column, keys| keys.map { |key| "store_accessor :#{column}, :#{key}" } } },
         ->(m) { (m.attribute_aliases.to_a - ActiveRecord::Base.attribute_aliases.to_a).map { |name, target| "alias_attribute :#{name}, :#{target}" } },
-        ->(m) { (m.attribute_types.keys - m.column_names).map { |name| "attribute :#{name}" } },
+        ->(m) { schema_loadable?(m) ? (m.attribute_types.keys - m.column_names).map { |name| "attribute :#{name}" } : [] },
         lambda do |m|
+          next [] unless schema_loadable?(m)
+
           serialized = m.attribute_types.select { |name, type| type.is_a?(ActiveRecord::Type::Serialized) && !m.stored_attributes.key?(name.to_sym) }
           serialized.keys.map { |name| "serialize :#{name}" }
         end,
         ->(m) { (m.readonly_attributes.to_a - ActiveRecord::Base.readonly_attributes.to_a - rails_readonly_counters(m)).map { |name| "attr_readonly :#{name}" } },
         ->(m) { m.respond_to?(:normalized_attributes) ? Array(m.normalized_attributes).map { |name| "normalizes :#{name}" } : [] }
       ].freeze
+
+      # Column types load the schema, which on an unconnected model opens a connection and can create a SQLite file.
+      def schema_loadable?(model)
+        model.connected? && model.table_exists?
+      end
 
       # Before Rails kept counter caches apart (7.1's _counter_cache_columns), a child's `belongs_to counter_cache:`
       # marked the parent's column read-only, on the class its class_name names.
