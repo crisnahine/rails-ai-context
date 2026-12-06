@@ -231,6 +231,103 @@ module RailsAiContext
         model.method_defined?(query) && model.instance_method(query).source_location&.first.to_s.end_with?("active_record/enum.rb")
       end
 
+      # @param named [Array<String>] the actions the source and the resolver found
+      # @return [Array<Hash>] `{ name:, **origin }` for each action the class itself holds that they did not name:
+      #   a `define_method` loop, a gem's `class_eval`, a parent's `inherited` hook
+      def actions(ctrl, named, filters, root)
+        names = ctrl.action_methods.map(&:to_s).reject { |name| name.start_with?("_") || named.include?(name) }
+        names = ActionResolver.deliverable_actions(names, filters).reject { |name| ActionResolver.needs_argument?(ctrl, name) }
+        names.sort.filter_map do |name|
+          method = ctrl.instance_method(name)
+          next unless method.owner == ctrl
+
+          origin = RuntimeOrigin.of(method.source_location, root)
+          next if origin == :framework
+
+          { name: name, **(origin || { reflection_only: true }) }
+        end
+      end
+
+      # @param declared [Array<Hash>] the walked `{ exception:, handler: }` records
+      # @return [Array<Hash>] the records, then each handler the class holds that neither they nor the parent name,
+      #   a symbol by its name and a block by its `file:line`
+      def rescue_handlers(ctrl, declared, root)
+        declared = Array(declared)
+        inherited = app_parent(ctrl)&.rescue_handlers || []
+        extras = ctrl.rescue_handlers.filter_map do |entry|
+          exception, handler = entry
+          next if inherited.include?(entry)
+
+          name = handler.to_s unless handler.is_a?(Proc)
+          next if declared.any? { |d| declares_handler?(d, exception, name) }
+
+          location = handler.is_a?(Proc) ? handler.source_location : method_location(ctrl, handler)
+          origin = RuntimeOrigin.of(location, root)
+          next if origin == :framework
+
+          origin ||= { reflection_only: true }
+          { exception: exception.to_s, handler: name || origin[:label], **origin }.compact
+        end
+        declared + extras
+      end
+
+      # @param named [Array<String>] the `helper_method` names the source declares
+      # @return [Array<Hash>] `{ name:, **origin }` for each name the class's `_helper_methods` holds that neither the
+      #   source nor an app parent names; Rails' own are left out
+      def helper_methods(ctrl, named, root)
+        return [] unless ctrl.respond_to?(:_helper_methods)
+
+        inherited = app_parent(ctrl)&._helper_methods || []
+        (ctrl._helper_methods - inherited).map(&:to_s).uniq.reject { |name| named.include?(name) }.sort.filter_map do |name|
+          origin = RuntimeOrigin.of(method_location(ctrl, name), root)
+          next if origin == :framework
+
+          { name: name, **(origin || { reflection_only: true }) }
+        end
+      end
+
+      # @param declared [Array<String>] the filter names the source declares
+      # @param own_file [String, nil] the class's app-relative file, whose blocks the source declares
+      # @return [Array<Hash>] the origin of each filter in the chain the source does not declare; Rails' own left out
+      def undeclared_filters(ctrl, declared, own_file, root)
+        ctrl._process_action_callbacks.filter_map do |cb|
+          filter = cb.filter
+          symbol = filter.is_a?(Symbol) || filter.is_a?(String)
+          next if symbol && declared.include?(filter.to_s)
+
+          location = if symbol then method_location(ctrl, filter)
+          elsif filter.is_a?(Proc) then filter.source_location
+          else filter.method(cb.kind).source_location
+          end
+          origin = RuntimeOrigin.of(location, root)
+          next unless origin.is_a?(Hash)
+          next if origin[:reflection_only] && own_file && origin[:label].start_with?("#{own_file}:")
+
+          origin
+        rescue NameError
+          nil
+        end
+      end
+
+      # What a gem's on_load hook gives the framework base reaches the app's base as the app's own.
+      def app_parent(ctrl)
+        parent = ctrl.superclass
+        parent unless parent.nil? || ActionResolver.framework?(parent, kind: :controller)
+      end
+
+      # The source writes the class as the file spells it (`NotFound` inside a namespace) and a block or lambda without a name.
+      def declares_handler?(record, exception, name)
+        return false unless record[:exception].to_s.split("::").last == exception.to_s.split("::").last
+
+        name ? record[:handler] == name : !record[:handler].to_s.match?(SYMBOL)
+      end
+
+      def method_location(klass, name)
+        klass.instance_method(name).source_location
+      rescue NameError
+        nil
+      end
+
       # The source list, a loop's names in place of its line, each extra after the record Rails runs
       # just before it; an extra with none in front goes before its kind's first record, or at the end.
       def placed(records, state)

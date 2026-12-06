@@ -935,7 +935,7 @@ read from the running app; Rails' own callbacks are left out.
 
 ### rails_get_helper_methods
 
-Get the app's Rails helper modules: method signatures, the view helpers controllers declare with `helper_method`, and which views call each helper. Helpers that gems or `on_load` hooks add are not listed. Specify a helper for full detail, or omit to list all helpers with method counts.
+Get the app's Rails helper modules: method signatures, the view helpers controllers declare with `helper_method`, and which views call each helper. Helper modules that gems or `on_load` hooks add are not listed; on a booted app the `helper_method` names they declare are. Specify a helper for full detail, or omit to list all helpers with method counts.
 
 **Parameters:**
 

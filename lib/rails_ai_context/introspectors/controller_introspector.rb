@@ -455,6 +455,9 @@ module RailsAiContext
         # What the file does not define itself is inherited or mixed in, for
         # the routes to settle as they do for a statically read entry.
         own = source ? ActionResolver.actions_from_source(source, class_name: ctrl.name, filters: filter_names(filters)) : actions
+        runtime = runtime_actions(ctrl, actions, filters)
+        actions |= runtime.map { |a| a[:name] }
+        own |= runtime.map { |a| a[:name] }
         walked = class_body_walk(source)
         declared = own_class_declarations(ctrl.name, source, walked)
 
@@ -463,17 +466,39 @@ module RailsAiContext
           parent_nesting: booted_parent_nesting(ctrl),
           api_controller: api_controller?(ctrl),
           actions: actions.sort,
+          runtime_actions: runtime.presence,
           inherited_actions: (actions - own).presence,
           filters: filters,
           concerns: concerns,
           strong_params: extract_strong_params(source, walked, own),
           respond_to_formats: declared[:respond_to_formats],
-          rescue_from: extract_rescue_from(source, walked),
+          rescue_from: runtime_rescue_handlers(ctrl, extract_rescue_from(source, walked)),
+          runtime_helper_methods: runtime_helper_methods(ctrl, walked).presence,
           rate_limits: declared[:rate_limits].presence,
           turbo_stream_actions: extract_turbo_stream_actions(source),
           **ControllerSettings.from_source(source, root: app.root.to_s, within: ctrl.name),
           file: relative_source_path(ctrl)
         }.compact
+      end
+
+      # Booted only: what the class's registries hold that the source did not name, tagged with its origin.
+      def runtime_actions(ctrl, actions, filters)
+        RuntimeRegistries.actions(ctrl, actions, filter_names(filters), app.root.to_s)
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, [], label: "runtime actions for #{ctrl.name}")
+      end
+
+      def runtime_helper_methods(ctrl, walked)
+        named = walked ? SourceIntrospector.class_level(walked[:helper_method], walked).flat_map { |entry| entry[:args].map(&:to_s) } : []
+        RuntimeRegistries.helper_methods(ctrl, named, app.root.to_s)
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, [], label: "runtime helper methods for #{ctrl.name}")
+      end
+
+      def runtime_rescue_handlers(ctrl, declared)
+        RuntimeRegistries.rescue_handlers(ctrl, declared, app.root.to_s)
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, declared, label: "runtime rescue handlers for #{ctrl.name}")
       end
 
       # App-relative path of the file the class was defined in, for consumers
@@ -1231,6 +1256,7 @@ module RailsAiContext
         SourceIntrospector.walk_source(source, ControllerSettings::LISTENERS.except(:settings_calls).merge(
           rate_limit: -> { Listeners::GenericMacroListener.new(:rate_limit) },
           rescue_from: -> { Listeners::GenericMacroListener.new(:rescue_from) },
+          helper_method: -> { Listeners::GenericMacroListener.new(:helper_method) },
           respond_to: -> { Listeners::GenericMacroListener.new(:respond_to, :clear_respond_to) }
         ))
       rescue => e

@@ -2775,4 +2775,117 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       end
     end
   end
+
+  describe "what a booted controller's registries hold that its source does not name" do
+    def write_controller(dir, class_name, body = "", parent: "ApplicationController")
+      path = File.join(dir, "app", "controllers", "#{class_name.underscore}.rb")
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, "class #{class_name} < #{parent}\n#{body}end\n")
+      path
+    end
+
+    def booted(dir, class_name, parent: ApplicationController, body: nil, path: nil)
+      ctrl = Class.new(parent)
+      ctrl.define_singleton_method(:name) { class_name }
+      ctrl.class_eval(body, path, 2) if body
+      yield ctrl if block_given?
+      described_class.new(RailsAiContext::StaticApp.new(dir)).send(:extract_controller_details, ctrl)
+    end
+
+    it "lists the actions a define_method loop makes, read from the running app" do
+      Dir.mktmpdir do |dir|
+        body = "  %w[alpha beta].each { |a| define_method(a) { head :ok } }\n"
+        path = write_controller(dir, "MetaController", body)
+
+        details = booted(dir, "MetaController", body: body, path: path)
+
+        expect(details[:actions]).to eq(%w[alpha beta])
+        expect(details[:runtime_actions]).to eq([
+          { name: "alpha", reflection_only: true, label: "app/controllers/meta_controller.rb:2" },
+          { name: "beta", reflection_only: true, label: "app/controllers/meta_controller.rb:2" }
+        ])
+        expect(details[:inherited_actions]).to be_nil
+      end
+    end
+
+    it "does not list a parent's public helper method as the child's action" do
+      Dir.mktmpdir do |dir|
+        base = Class.new(ActionController::Base) { def current_thing; end }
+        base.define_singleton_method(:name) { "ApplicationController" }
+        write_controller(dir, "PlainController")
+
+        details = booted(dir, "PlainController", parent: base)
+
+        expect(details[:actions]).to eq([])
+        expect(details).not_to have_key(:runtime_actions)
+      end
+    end
+
+    it "tags an action a gem adds with class_eval as added by that gem" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          write_controller(dir, "HooksController", "  def index; end\n")
+
+          details = booted(dir, "HooksController", body: "def index; end", path: File.join(dir, "app/controllers/hooks_controller.rb")) do |c|
+            c.class_eval("def gem_status; head :ok; end", File.join(gem_dir, "lib/hooks.rb"), 3)
+          end
+
+          expect(details[:actions]).to eq(%w[gem_status index])
+          expect(details[:runtime_actions]).to eq([ { name: "gem_status", added_by: "fake_gem", label: "fake_gem-1.0/lib/hooks.rb:3" } ])
+          expect(details[:inherited_actions]).to be_nil
+        end
+      end
+    end
+
+    it "lists a rescue_from added outside the file, tagged, and leaves the parent's to the parent" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          base = Class.new(ActionController::Base) { rescue_from ArgumentError, with: :bad_argument }
+          base.define_singleton_method(:name) { "ApplicationController" }
+          body = "  rescue_from KeyError, with: :missing_key\n  rescue_from ::IndexError, with: ->(e) { head 404 }\n  def index; end\n"
+          path = write_controller(dir, "RescuedController", body)
+
+          details = booted(dir, "RescuedController", parent: base, body: body, path: path) do |c|
+            c.class_eval("rescue_from IOError, with: :gem_io\ndef gem_io; end\nrescue_from EOFError do head :gone end",
+                         File.join(gem_dir, "lib/rescue.rb"), 4)
+            c.class_eval("rescue_from RangeError, with: :out_of_range", File.join(dir, "config/initializers/rescue.rb"), 2)
+          end
+
+          expect(details[:rescue_from]).to eq([
+            { exception: "KeyError", handler: "missing_key" },
+            { exception: "IndexError", handler: "[INFERRED]" },
+            { exception: "IOError", handler: "gem_io", added_by: "fake_gem", label: "fake_gem-1.0/lib/rescue.rb:5" },
+            { exception: "EOFError", handler: "fake_gem-1.0/lib/rescue.rb:6", added_by: "fake_gem", label: "fake_gem-1.0/lib/rescue.rb:6" },
+            { exception: "RangeError", handler: "out_of_range", reflection_only: true }
+          ])
+        end
+      end
+    end
+
+    it "lists a helper_method a gem declares, tagged, and leaves out Rails' own and the source's" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          body = "  helper_method :current_account\n  def current_account; end\n"
+          path = write_controller(dir, "HelpedController", body, parent: "ActionController::Base")
+
+          details = booted(dir, "HelpedController", parent: ActionController::Base, body: body, path: path) do |c|
+            c.class_eval("helper_method :can?\ndef can?(*); end", File.join(gem_dir, "lib/ability.rb"), 2)
+          end
+
+          expect(details[:runtime_helper_methods]).to eq([ { name: "can?", added_by: "fake_gem", label: "fake_gem-1.0/lib/ability.rb:3" } ])
+        end
+      end
+    end
+
+    it "leaves the static tier's answer for the same controller as it was" do
+      Dir.mktmpdir do |dir|
+        write_controller(dir, "MetaController", "  %w[alpha beta].each { |a| define_method(a) { head :ok } }\n  rescue_from KeyError, with: :missing_key\n")
+
+        meta = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:controllers]["MetaController"]
+
+        expect(meta).to include(actions: [], rescue_from: [ { exception: "KeyError", handler: "missing_key" } ])
+        expect(meta.keys).not_to include(:runtime_actions, :runtime_helper_methods)
+      end
+    end
+  end
 end

@@ -7,7 +7,7 @@ module RailsAiContext
     class GetHelperMethods < BaseTool
       tool_name "rails_get_helper_methods"
       description "Get the app's Rails helper modules: method signatures, the view helpers controllers declare with helper_method, " \
-        "and which views call each helper. Helpers that gems add are not listed. " \
+        "and which views call each helper. Helper modules that gems add are not listed. " \
         "Use when: finding available view helpers, checking what helper methods exist, or understanding shared view logic. " \
         "Specify helper:\"ApplicationHelper\" for full detail, or omit to list all helpers with method counts."
 
@@ -211,6 +211,7 @@ module RailsAiContext
         sorted = helpers_data.sort_by.with_index { |h, i| [ -h[:method_count], i ] }
         page = paginate(sorted, offset: offset, limit: limit, default_limit: 50)
         declared = controller_helper_methods(root)
+        declared += runtime_helper_methods(declared, root)
 
         lines = [ "# Helpers (#{helpers_data.size})", "" ]
 
@@ -246,7 +247,11 @@ module RailsAiContext
           end
           append_declared(lines, declared)
 
-          lines << "_Helpers that gems or on_load hooks add are not listed here._"
+          lines << if booted_app?
+            "_Helper modules that gems or on_load hooks add are not listed here; the helper_method names they declare are, read from the running app._"
+          else
+            "_Helpers that gems or on_load hooks add are not listed here._"
+          end
           lines << "_Use `helper:\"Name\"` with `detail:\"full\"` for view cross-references._"
 
         end
@@ -259,7 +264,9 @@ module RailsAiContext
         return if declared.empty?
 
         lines << "## Declared in controllers with helper_method (#{declared.size})"
-        declared.each { |d| lines << "- `#{d[:name]}` (#{d[:owner]}, `#{d[:path]}`)" }
+        declared.each do |d|
+          lines << "- `#{d[:name]}` (#{d[:owner]}#{", `#{d[:path]}`" if d[:path]})#{Serializers::SectionFacts.origin_tag(d[:origin])}"
+        end
         lines << ""
       end
 
@@ -291,6 +298,21 @@ module RailsAiContext
         declared + lib.found.flat_map { |entry| declared_helpers(real_root, entry, nil) }
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "controller_helper_methods")
+      end
+
+      # Booted: what the controllers' `_helper_methods` hold beyond those, the app base's included,
+      # since a gem's on_load hook declares its helpers on the framework base.
+      private_class_method def self.runtime_helper_methods(declared, root)
+        return [] unless booted_app?
+
+        named = declared.map { |d| d[:name] }
+        base = Introspectors::EagerLoad.constant("ApplicationController")
+        found = base.is_a?(Class) ? [ [ "ApplicationController", Introspectors::RuntimeRegistries.helper_methods(base, named, root) ] ] : []
+        found += Payload.app_controllers(cached_context).map { |name, info| [ name, Array(info.is_a?(Hash) ? info[:runtime_helper_methods] : nil) ] }
+        found.flat_map { |owner, helpers| helpers.map { |h| { name: h[:name], owner: owner, path: h[:label], origin: h } } }
+             .reject { |h| named.include?(h[:name]) }.uniq { |h| h[:name] }
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, [], label: "runtime_helper_methods")
       end
 
       # The helper_method names one file declares; with `lib`, also notes the lib modules it includes.

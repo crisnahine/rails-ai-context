@@ -312,7 +312,7 @@ module RailsAiContext
         Array(controller_data[:rescue_from]).map do |entry|
           next entry.to_s unless entry.is_a?(Hash)
 
-          entry[:handler] ? "#{entry[:exception]} -> #{entry[:handler]}" : entry[:exception].to_s
+          (entry[:handler] ? "#{entry[:exception]} -> #{entry[:handler]}" : entry[:exception].to_s) + origin_tag(entry)
         end
       end
 

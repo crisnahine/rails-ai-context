@@ -62,7 +62,9 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
     end
   end
 
+  # The test app's own PostsController defines create, and booted the running class would answer for it.
   it "names what it could not read beside routes whose action it cannot find" do
+    allow(RailsAiContext).to receive(:static_tier?).and_return(true)
     with_app_file("app/controllers/posts_controller.rb", "class PostsController < ApplicationController\n  include Pundit::Authorization\nend\n") do |file, path|
       root = path.delete_suffix(file)
       File.write(File.join(root, "app/controllers/application_controller.rb"), "class ApplicationController < ActionController::Base\nend\n")
@@ -1500,6 +1502,42 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       warnings = strong_params_warnings("  def post_params\n    params.expect(post: [ :title, :bogus_col ])\n  end\n")
 
       expect(warnings).to eq([ "permits :bogus_col - not a column in posts table (check virtual attributes or add migration)" ])
+    end
+  end
+
+  describe "a route to an action only the running class holds" do
+    def warnings_for(actions)
+      with_app_file("app/controllers/meta_controller.rb",
+                    "class MetaController < ApplicationController\n  %w[alpha beta].each { |a| define_method(a) { head :ok } }\nend\n") do |file, path|
+        root = path.delete_suffix(file)
+        File.write(File.join(root, "app/controllers/application_controller.rb"), "class ApplicationController < ActionController::Base\nend\n")
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+        allow(described_class).to receive(:cached_context).and_return({
+          routes: { by_controller: { "meta" => [ { verb: "GET", path: "/meta/alpha", action: "alpha" },
+                                                 { verb: "GET", path: "/meta/gone", action: "gone" } ] } },
+          controllers: { controllers: { "MetaController" => { actions: actions, file: file } } },
+          schema: { tables: {} }, models: {}
+        })
+        described_class.check_rails_semantics(file, path).join("\n")
+      end
+    end
+
+    let(:gone) { "route GET /meta/gone \u2192 gone - action not found in MetaController. Fix: add `def gone; end` to MetaController or remove the route" }
+
+    it "makes no finding for an action the listing holds, and still flags one that does not exist" do
+      text = warnings_for(%w[alpha beta])
+
+      expect(text).not_to include("alpha")
+      expect(text).to include(gone)
+    end
+
+    it "asks the loaded class on the booted tier before reporting" do
+      stub_const("MetaController", Class.new(ActionController::Base) { %w[alpha beta].each { |a| define_method(a) { head :ok } } })
+
+      text = warnings_for([])
+
+      expect(text).not_to include("alpha")
+      expect(text).to include(gone)
     end
   end
 end

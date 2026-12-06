@@ -324,6 +324,20 @@ Controller actions with inherited filters, render map, strong params. Includes s
 
 Strong params are the methods that return permitted params. A method named `*_params` counts when it calls `permit`, `permit!` or `expect` on params (directly, through a local or an ivar, on each item a block walks, or on `ActionController::Parameters.new`), or when what it returns comes from `super` (`super.merge(...)`), another strong params method (a call runs the nearest class's method of that name, so one the controller or a parent class defines counts whatever its name, such as `params_slice(:min_id)`; any other named `*_params` or `permitted_*`, such as a concern's or Pundit's `permitted_attributes(@post)`; and Devise's `devise_parameter_sanitizer`), or a call given the whole params (`Filter.new(params).call`), so a `before_action` that writes into another one's params is not one; a method of another name counts only when it returns the permitted params themselves. A parent controller's strong params are listed with the parent named unless the controller defines an instance method of that name itself, `permit!` is marked, and an action that permits inline is not one. A file that names another controller (`GoogleController = OAuth2Controller`) is listed as its alias, with that controller's actions. [ADR-0006](adr/0006-strong-params-resolve-as-ruby-runs.md) records why a call is read as the nearest class's method.
 
+On a booted app the answer also reads the controller's runtime registries and
+lists what they hold that no source line declares. An action a `define_method`
+loop, a gem's `class_eval` or a parent's `inherited` hook defines on the class
+is listed with its `file:line`, and an `action` lookup for it answers with
+that place and its routes, saying no `def` in the file defines it. A
+`rescue_from` a gem or an `on_load` hook adds is listed under Rescue Handlers,
+a block by its `file:line`. Each is tagged `(added by <gem>)` or
+`(reflection only: no line the source reader parses declares it)`. What Rails
+adds itself, and a parent controller's handlers on its subclass, are left out.
+Asked for `ApplicationController`, the answer counts the filters its running
+chain holds that it does not declare, names the gems that added them, and
+lists the rescue handlers its running class holds, since one an `on_load`
+hook adds lands on Rails' base and reaches every controller.
+
 Rails counts every public method that a concern or a parent controller gives among a controller's actions. A `page_info` in a concern that `ApplicationController` includes is an action of each controller. An app keeps the helpers its controllers share in such places, so the action lists take one of these methods only where a route names it for that controller, booted or not. An `action` lookup also finds one that no route names, under the rules the lists apply: no callback, no name that starts with `_` or ends in `?` or `!`, and no required argument. The answer reads the method from the file that defines it. It names the parent controller under **Inherited** when the method comes from one, and says under **Not listed** why the lists leave the method out. A private `def` of the same name lower down hides the method, as it does from Rails.
 
 | Parameter | Type | Default | Description |
@@ -477,6 +491,8 @@ it did not read. A `validates` on a column the table lacks drops its
 (`monetize :price_cents`), and names that call. Booted, the running class is
 asked first, so an attribute a gem defines (`tag_list`) is not reported, and a
 callback method it lacks is reported even when the model includes a module.
+A route to an action the controller listing holds, or one the running
+controller class has, is not reported as a missing action.
 On the static tier a callback
 method not found names such calls too, and a route helper not found says how
 many dynamic route constructs the static read of the routes did not expand
@@ -639,7 +655,7 @@ I18n setup: default/available locales, backend, locale files with key counts, pe
 
 ### `rails_get_helper_methods`
 
-The app's helper modules and the helpers controllers declare with `helper_method`, with view cross-references at `detail:"full"`. Helpers that gems or `on_load` hooks add are not listed, and `detail:"full"` says so. Booted, a `helper` the app does not have is tried as a helper method and a module name, so `link_to` is answered with the gem that defines it, its version and the file in it; on the static tier "not found" says a gem may define it.
+The app's helper modules and the helpers controllers declare with `helper_method`, with view cross-references at `detail:"full"`. On a booted app the `helper_method` names a gem or an `on_load` hook declares (`can?`) are listed too, read from the controllers' `_helper_methods` and tagged with the gem or as read from the running app; Rails' own are left out. Helper modules that gems or `on_load` hooks add are not listed on either tier, nor on the static tier the `helper_method` names they declare, and `detail:"full"` says so. Booted, a `helper` the app does not have is tried as a helper method and a module name, so `link_to` is answered with the gem that defines it, its version and the file in it; on the static tier "not found" says a gem may define it.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|

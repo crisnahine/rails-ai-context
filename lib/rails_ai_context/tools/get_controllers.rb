@@ -238,6 +238,9 @@ module RailsAiContext
         lines = [ "# ApplicationController", "" ]
         unless child
           lines << "The base the app's controllers inherit from. No controller read here inherits it directly, so what it declares is not read."
+          undeclared = undeclared_filters_line([])
+          lines.push("", undeclared) if undeclared
+          lines.concat(base_rescue_lines)
           return lines.join("\n")
         end
 
@@ -247,8 +250,50 @@ module RailsAiContext
         settings = RailsAiContext::Introspectors::ControllerSettings.resolve(ctx, child, root: root)[:settings].select { |s| s[:from].to_s == "ApplicationController" }
         lines.push("", "## Settings", *settings.map { |s| "- `#{s[:text]}`#{" _(through #{s[:via]})_" if s[:via]}" }) if settings.any?
         lines.push("", "_It declares no filter or setting the controllers below it inherit._") if filters.empty? && settings.empty?
+        undeclared = undeclared_filters_line(filters.map { |f| f[:name].to_s })
+        lines.push("", undeclared) if undeclared
+        lines.concat(base_rescue_lines)
         lines.push("", "_Next: `rails_get_controllers(controller:\"#{child}\")` for a controller that inherits it_")
         lines.join("\n")
+      end
+
+      private_class_method def self.live_application_controller
+        return nil unless booted_app?
+
+        base = RailsAiContext::Introspectors::EagerLoad.constant("ApplicationController")
+        base if base.is_a?(Class) && base.respond_to?(:_process_action_callbacks)
+      end
+
+      # Booted: what the running chain holds beyond the filters the source declares, a gem's on_load hook's included.
+      private_class_method def self.undeclared_filters_line(declared)
+        base = live_application_controller or return nil
+
+        root = rails_app.root.to_s
+        located = Object.const_source_location("ApplicationController")&.first
+        own_file = located && RailsAiContext::PortablePath.relativize(located, root)
+        origins = RailsAiContext::Introspectors::RuntimeRegistries.undeclared_filters(base, declared, own_file, root)
+        return nil if origins.empty?
+
+        by = origins.group_by { |o| o[:added_by] }.sort_by { |gem, _| gem ? [ 0, gem ] : [ 1, "" ] }
+                    .map { |gem, list| "#{list.size} #{gem ? "added by #{gem}" : "read from the running app"}" }
+        "_Its running filter chain holds #{count_phrase(origins.size, "filter")} it does not declare, and " \
+          "#{origins.one? ? "it reaches" : "they reach"} every controller below it: #{by.join(", ")}._"
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, nil, label: "undeclared_filters_line")
+      end
+
+      # An on_load hook's rescue_from lands on the framework base, so only the running class shows it; Rails' own are left out.
+      private_class_method def self.base_rescue_lines
+        base = live_application_controller or return []
+        handlers = RailsAiContext::Introspectors::RuntimeRegistries.rescue_handlers(base, [], rails_app.root.to_s)
+        return [] if handlers.empty?
+
+        [ "", "## Rescue Handlers", "_Read from the running class; each reaches every controller below it._",
+          *handlers.map do |h|
+            "- `rescue_from` #{h[:handler] ? "#{h[:exception]} -> #{h[:handler]}" : h[:exception]}#{" _(added by #{h[:added_by]})_" if h[:added_by]}"
+          end ]
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, [], label: "base_rescue_lines")
       end
 
       private_class_method def self.unread_engine_line(data)
@@ -289,6 +334,18 @@ module RailsAiContext
         names.map { |name| name.split("::")[0..-2] }.reduce do |common, segments|
           common.zip(segments).take_while { |a, b| a == b }.map(&:first)
         end
+      end
+
+      private_class_method def self.runtime_action(info, action_name)
+        Array(info[:runtime_actions]).find { |a| a[:name].to_s == action_name.to_s }
+      end
+
+      # An action only the running class holds: where it is defined, and who added it.
+      private_class_method def self.runtime_place(info, action_name)
+        runtime = runtime_action(info, action_name)
+        return "" unless runtime
+
+        "#{" (`#{runtime[:label]}`)" if runtime[:label]}#{Serializers::SectionFacts.origin_tag(runtime)}"
       end
 
       def self.missing_action_message(controller_name, action_name, actions)
@@ -375,6 +432,13 @@ module RailsAiContext
             lines << "" << "## Side Effects"
             render_map[:side_effects].each { |s| lines << "- #{redacted(s, carried)}" }
           end
+        elsif (runtime = runtime_action(info, action_name))
+          defined_at = runtime[:label] ? ", defined at `#{runtime[:label]}`" : ""
+          lines << "" << "No `def #{action_name}` in the file defines it: the running class holds it#{defined_at}" \
+                         "#{Serializers::SectionFacts.origin_tag(runtime)}."
+          routes = RailsAiContext::RouteCoverage.all_by_controller(cached_context[:routes] || {})[
+            RailsAiContext::Payload.controller_route_key(cached_context, controller_name)].to_a.select { |r| r[:action].to_s == action_name }
+          lines << "" << "## Routes" << routes.map { |r| "- `#{r[:verb]} #{r[:path]}`" }.join("\n") if routes.any?
         else
           lines << "" << "_Could not extract source code. File: #{carried || "not recorded for #{controller_name}"}_"
         end
@@ -613,7 +677,7 @@ module RailsAiContext
 
         lines << "" << "## Actions"
         lines << if info[:actions]&.any?
-          info[:actions].map { |a| "- `#{a}`" }.join("\n")
+          info[:actions].map { |a| "- `#{a}`#{runtime_place(info, a)}" }.join("\n")
         else
           Serializers::SectionFacts.actions_phrase(info)
         end

@@ -1762,4 +1762,85 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
       expect(text).to include("page_params` _(from ApplicationController)_")
     end
   end
+
+  describe "actions and rescue handlers a booted class holds beyond its source" do
+    before { described_class.reset_cache! }
+
+    let(:meta) do
+      { parent_class: "ApplicationController", actions: %w[alpha beta], filters: [], file: "app/controllers/meta_controller.rb",
+        runtime_actions: [ { name: "alpha", reflection_only: true, label: "app/controllers/meta_controller.rb:2" },
+                           { name: "beta", added_by: "fake_gem", label: "fake_gem-1.0/lib/x.rb:3" } ],
+        rescue_from: [ { exception: "IOError", handler: "gem_io", added_by: "fake_gem", label: "fake_gem-1.0/lib/x.rb:5" } ] }
+    end
+
+    around do |example|
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app/controllers"))
+        File.write(File.join(root, "app/controllers/meta_controller.rb"),
+                   "class MetaController < ApplicationController\n  %w[alpha beta].each { |a| define_method(a) { head :ok } }\nend\n")
+        @root = root
+        example.run
+      end
+    end
+
+    before do
+      allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(@root))
+      allow(described_class).to receive(:cached_context).and_return(
+        controllers: { controllers: { "MetaController" => meta } },
+        routes: { by_controller: { "meta" => [ { verb: "GET", path: "/meta/alpha", action: "alpha" } ] } }
+      )
+    end
+
+    it "lists each with where it comes from, never as no public actions" do
+      text = described_class.call(controller: "MetaController", detail: "full").content.first[:text]
+
+      expect(text).to include("## Actions\n- `alpha` (`app/controllers/meta_controller.rb:2`) _(reflection only: no line the source reader parses declares it)_\n" \
+                              "- `beta` (`fake_gem-1.0/lib/x.rb:3`) _(added by fake_gem)_")
+      expect(text).to include("- `rescue_from` IOError -> gem_io _(added by fake_gem)_")
+      expect(text).not_to include("no public actions")
+    end
+
+    it "answers for one such action with what is known: where it is defined and its routes" do
+      text = described_class.call(controller: "MetaController", action: "alpha").content.first[:text]
+
+      expect(text).to include("# MetaController#alpha")
+      expect(text).to include("No `def alpha` in the file defines it: the running class holds it, defined at `app/controllers/meta_controller.rb:2` " \
+                              "_(reflection only: no line the source reader parses declares it)_.")
+      expect(text).to include("## Routes\n- `GET /meta/alpha`")
+      expect(text).not_to include("Could not extract source code")
+    end
+
+    it "counts the filters ApplicationController's running chain holds that it does not declare, naming who added them" do
+      with_fake_gem do |gem_dir|
+        File.write(File.join(@root, "app/controllers/application_controller.rb"), "class ApplicationController < ActionController::Base\nend\n")
+        base = Class.new(ActionController::Base)
+        base.class_eval("before_action :authenticate_account!\ndef authenticate_account!; end\nbefore_action { true }", File.join(gem_dir, "lib/auth.rb"), 1)
+        base.class_eval("before_action { true }", File.join(@root, "config/initializers/hooks.rb"), 2)
+        stub_const("ApplicationController", base)
+        allow(described_class).to receive(:booted_app?).and_return(true)
+
+        answer = described_class.call(controller: "ApplicationController").content.first[:text]
+
+        expect(answer).to include("_It declares no filter or setting the controllers below it inherit._")
+        expect(answer).to include("_Its running filter chain holds 3 filters it does not declare, and they reach every controller below it: " \
+                                  "2 added by fake_gem, 1 read from the running app._")
+      end
+    end
+
+    it "lists the rescue handlers ApplicationController's running class holds, an on_load hook's included" do
+      with_fake_gem do |gem_dir|
+        base = Class.new(ActionController::Base)
+        base.class_eval("rescue_from IOError, with: :gem_io\ndef gem_io; end", File.join(gem_dir, "lib/rescue.rb"), 1)
+        base.class_eval("rescue_from KeyError do\n  head :not_found\nend", File.join(@root, "config/initializers/hooks.rb"), 2)
+        stub_const("ApplicationController", base)
+        allow(described_class).to receive(:booted_app?).and_return(true)
+
+        answer = described_class.call(controller: "ApplicationController").content.first[:text]
+
+        expect(answer).to include("## Rescue Handlers\n_Read from the running class; each reaches every controller below it._\n" \
+                                  "- `rescue_from` IOError -> gem_io _(added by fake_gem)_\n" \
+                                  "- `rescue_from` KeyError -> config/initializers/hooks.rb:2")
+      end
+    end
+  end
 end

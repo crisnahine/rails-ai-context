@@ -875,4 +875,55 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
       end
     end
   end
+
+  describe "helper_method names the running app holds beyond the source" do
+    around do |example|
+      Dir.mktmpdir do |dir|
+        @root = dir
+        FileUtils.mkdir_p(File.join(dir, "app/helpers"))
+        FileUtils.mkdir_p(File.join(dir, "app/controllers"))
+        File.write(File.join(dir, "app/helpers/application_helper.rb"), "module ApplicationHelper\n  def page_title = \"t\"\nend\n")
+        File.write(File.join(dir, "app/controllers/application_controller.rb"),
+                   "class ApplicationController < ActionController::Base\n  helper_method :current_user\n  def current_user; end\nend\n")
+        example.run
+      end
+    end
+
+    before do
+      allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(@root))
+      allow(described_class).to receive(:cached_context).and_return(
+        controllers: { controllers: { "PostsController" => { actions: [], runtime_helper_methods: [
+          { name: "current_user", reflection_only: true, label: "app/controllers/application_controller.rb:3" },
+          { name: "posts_scope", reflection_only: true, label: "config/initializers/posts.rb:2" }
+        ] } } }
+      )
+    end
+
+    it "lists them booted, each tagged, and says only gem helper modules go unlisted" do
+      with_fake_gem do |gem_dir|
+        base = Class.new(ActionController::Base) { helper_method :current_user }
+        base.class_eval("helper_method :can?\ndef can?(*); end", File.join(gem_dir, "lib/ability.rb"), 4)
+        stub_const("ApplicationController", base)
+        allow(described_class).to receive(:booted_app?).and_return(true)
+
+        text = described_class.call(detail: "full").content.first[:text]
+
+        expect(text).to include("## Declared in controllers with helper_method (3)\n" \
+                                "- `current_user` (ApplicationController, `app/controllers/application_controller.rb`)\n" \
+                                "- `can?` (ApplicationController, `fake_gem-1.0/lib/ability.rb:5`) _(added by fake_gem)_\n" \
+                                "- `posts_scope` (PostsController, `config/initializers/posts.rb:2`) " \
+                                "_(reflection only: no line the source reader parses declares it)_")
+        expect(text).to include("_Helper modules that gems or on_load hooks add are not listed here; " \
+                                "the helper_method names they declare are, read from the running app._")
+      end
+    end
+
+    it "keeps the static answer and its note" do
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).to include("## Declared in controllers with helper_method (1)")
+      expect(text).not_to include("posts_scope", "can?")
+      expect(text).to include("_Helpers that gems or on_load hooks add are not listed here._")
+    end
+  end
 end

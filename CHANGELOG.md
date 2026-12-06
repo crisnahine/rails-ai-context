@@ -88,6 +88,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   app. `rails_get_model_details` says how many methods reflection reports
   for a model whose file defines some. The static tier's answers do not
   change.
+- **A booted controller answer reads its actions, rescue handlers and
+  `helper_method` names from the running class, not only the source.** An
+  action a `define_method` loop, a gem's `class_eval` or an `inherited` hook
+  defines read as "(no public actions)", `rails_get_context` said it was not
+  found, and `rails_validate` said to add a `def` for it. The booted tier now
+  lists such an action with its `file:line` and tag, and an `action` lookup
+  answers with that place and its routes. `rescue_from` handlers a gem or an
+  `on_load` hook adds are listed and tagged, and `rails_get_helper_methods`
+  lists the `helper_method` names a gem declares (`can?`), leaving out Rails'
+  own. `rails_validate` asks the running class before it reports a route's
+  action as missing. Asked for `ApplicationController`,
+  `rails_get_controllers` counts the filters its running chain holds that it
+  does not declare, names the gems that added them, and lists the rescue
+  handlers its running class holds. The static tier's answers do not change.
 
 ## [5.39.1] - 2026-10-31
 

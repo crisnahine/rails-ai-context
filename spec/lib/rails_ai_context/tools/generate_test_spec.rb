@@ -4400,4 +4400,33 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       expect(text).not_to include("described_class.call")
     end
   end
+
+  describe "a controller whose actions only the running class holds" do
+    %w[rspec minitest].each do |framework|
+      it "writes a #{framework} test that parses and requests the routed action" do
+        Dir.mktmpdir do |root|
+          FileUtils.mkdir_p(File.join(root, "app/controllers"))
+          File.write(File.join(root, "app/controllers/meta_controller.rb"),
+                     "class MetaController < ApplicationController\n  %w[alpha beta].each { |a| define_method(a) { head :ok } }\nend\n")
+          allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+          allow(described_class).to receive(:cached_context).and_return(
+            tests: { framework: framework, fixtures: {}, factory_names: {} },
+            controllers: { controllers: { "MetaController" => {
+              actions: %w[alpha beta], parent_class: "ApplicationController", file: "app/controllers/meta_controller.rb",
+              runtime_actions: [ { name: "alpha", reflection_only: true, label: "app/controllers/meta_controller.rb:2" },
+                                 { name: "beta", reflection_only: true, label: "app/controllers/meta_controller.rb:2" } ]
+            } } },
+            routes: { by_controller: { "meta" => [ { verb: "GET", path: "/meta/alpha(.:format)", action: "alpha", name: "meta_alpha" } ] } }
+          )
+
+          text = described_class.call(controller: "MetaController").content.first[:text]
+          source = text[/```ruby\n(.*)```/m, 1]
+
+          expect(Prism.parse(source).success?).to be(true), source
+          expect(source).to include("meta_alpha")
+          expect(text).not_to include("no routes found", "Not tested: alpha")
+        end
+      end
+    end
+  end
 end

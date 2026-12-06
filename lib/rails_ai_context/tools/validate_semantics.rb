@@ -747,7 +747,7 @@ module RailsAiContext
         route_actions = RouteCoverage.all_by_controller(routes)[relative]
         return warnings unless route_actions
 
-        missing = route_actions.reject { |route| route[:action].nil? || actions.include?(route[:action].to_s) }
+        missing = route_actions.reject { |route| route[:action].nil? || actions.include?(route[:action].to_s) || live_action?(ctrl_class, route[:action]) }
         return warnings if missing.empty?
 
         root = rails_app.root.to_s
@@ -773,6 +773,16 @@ module RailsAiContext
           warnings << "route #{route[:verb]} #{route[:path]} \u2192 #{action} - action not found in #{ctrl_class}. Fix: add `def #{action}; end` to #{ctrl_class} or remove the route"
         end
         warnings
+      end
+
+      # Booted, the running class answers for an action the listing missed.
+      private_class_method def self.live_action?(ctrl_class, action)
+        return false if RailsAiContext.static_tier?
+
+        klass = Introspectors::EagerLoad.constant(ctrl_class)
+        klass.is_a?(Class) && klass.respond_to?(:action_methods) && klass.action_methods.include?(action.to_s)
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, false, label: "live_action?")
       end
 
       # ── CHECK 7: has_many without :dependent (cache only) ────────────

@@ -46,6 +46,24 @@ RSpec.describe RailsAiContext::Tools::GetContext do
     end
   end
 
+  describe "an action only the running class holds" do
+    it "is found, through rails_get_controllers" do
+      Dir.mktmpdir do |dir|
+        meta = { actions: %w[alpha], file: "app/controllers/meta_controller.rb",
+                 runtime_actions: [ { name: "alpha", reflection_only: true, label: "app/controllers/meta_controller.rb:2" } ] }
+        [ described_class, RailsAiContext::Tools::GetControllers ].each do |tool|
+          allow(tool).to receive_messages(cached_context: { controllers: { controllers: { "MetaController" => meta } } },
+                                          rails_app: RailsAiContext::StaticApp.new(dir))
+        end
+
+        text = described_class.call(controller: "MetaController", action: "alpha").content.first[:text]
+
+        expect(text).not_to include("not found")
+        expect(text).to include("# MetaController#alpha", "No `def alpha` in the file defines it")
+      end
+    end
+  end
+
   describe "a name the app does not have, with the tool that answers it turned off" do
     around do |example|
       saved = RailsAiContext.configuration.skip_tools
