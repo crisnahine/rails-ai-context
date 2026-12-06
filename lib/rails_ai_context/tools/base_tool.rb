@@ -578,7 +578,11 @@ module RailsAiContext
 
         # Booted, said only of a `constant` the runtime could not settle without loading a file.
         def static_gem_note(constant = nil)
-          return nil if booted_app? && !(constant && constant_walk(constant)&.last)
+          if booted_app?
+            return nil unless constant && constant_walk(constant)&.last
+
+            return "_The name is registered to autoload but not loaded yet, so what defines it was not read._"
+          end
 
           "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
         end
@@ -1539,7 +1543,10 @@ module RailsAiContext
 
           define_attribute_methods(klass)
           name = method_name.to_s
-          klass.method_defined?(name) || klass.private_method_defined?(name)
+          return false unless klass.method_defined?(name) || klass.private_method_defined?(name)
+
+          # Kernel's `format` or Object's `display` is on every object, so it says nothing about the model.
+          !Object.ancestors.include?(klass.instance_method(name).owner)
         rescue StandardError, ScriptError => e
           RailsAiContext.debug_fail(e, nil, label: "live_method_defined?")
         end

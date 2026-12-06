@@ -4,9 +4,7 @@ require "set"
 
 module RailsAiContext
   module Introspectors
-    # What a booted model's registries hold that its source walk did not name: a gem's callbacks and
-    # scopes, a `to_prepare` block's macros. Each extra carries its origin; what Rails adds itself, or what
-    # comes from a place no reader can open, is left out.
+    # What a booted class's registries hold that its source walk did not name, each tagged with its origin.
     module RuntimeRegistries
       module_function
 
@@ -14,9 +12,9 @@ module RailsAiContext
 
       # @param records [Array<Hash>] the walked callback records, in the order the payload lists them
       # @return [Array<Hash>] the records, each registry entry they did not name placed where Rails runs it
-      def callbacks(model, records, root)
+      def callbacks(model, records, root, files = nil)
         records = Array(records)
-        state = { used: Set.new, after: Hash.new { |h, k| h[k] = [] }, names: Hash.new { |h, k| h[k] = [] } }
+        state = { files: files, used: Set.new, after: Hash.new { |h, k| h[k] = [] }, names: Hash.new { |h, k| h[k] = [] } }
         model.__callbacks.each do |chain, entries|
           next if chain == :validate
 
@@ -33,7 +31,7 @@ module RailsAiContext
         anchor = nil
         list.each do |cb|
           type = type_name(cb.kind, chain)
-          if (index = match(cb.filter, key, records, root, state))
+          if (index = match(model, cb.filter, key, records, root, state))
             anchor = index
           elsif !from_library?(model, chain, cb, root) && (index = interpolated(cb.filter, key, records))
             state[:names][index] << cb.filter.to_s
@@ -55,27 +53,28 @@ module RailsAiContext
       end
 
       # The first record of the same kind not yet matched that declares this filter.
-      def match(filter, key, records, root, state)
+      def match(model, filter, key, records, root, state)
         index = records.each_index.find do |i|
           record = records[i]
           next false if state[:used].include?(i) || CALLBACKS.chain_key(record[:type]) != key
 
-          declares?(record, filter, root)
+          declares?(model, record, filter, root, state[:files])
         end
         state[:used] << index if index
         index
       end
 
-      def declares?(record, filter, root)
+      def declares?(model, record, filter, root, files)
         method = record[:method].to_s
         case filter
         when Symbol, String then method == filter.to_s
         when Proc
           origin = RuntimeOrigin.of(filter.source_location, root)
-          if record[:runs] then origin.is_a?(Hash) && origin[:added_by]
+          if record[:runs] then (file = method_file(model, record[:name])) && filter.source_location&.first == file
           elsif method == CALLBACKS::INLINE_BLOCK
             line = filter.source_location&.last.to_i
-            origin.is_a?(Hash) && origin[:reflection_only] && line.between?(record[:location].to_i, (record[:end_location] || record[:location]).to_i)
+            origin.is_a?(Hash) && origin[:reflection_only] && line.between?(record[:location].to_i, (record[:end_location] || record[:location]).to_i) &&
+              same_file?(files, record, filter.source_location.first, root)
           end
         else
           !record[:runs] && !method.match?(SYMBOL) && method != CALLBACKS::INLINE_BLOCK && !interpolation(method)
@@ -83,6 +82,18 @@ module RailsAiContext
       end
 
       SYMBOL = /\A[a-z_]\w*[?!]?\z/
+
+      def same_file?(files, record, path, root)
+        allowed = files&.call(record)
+        allowed.nil? || allowed.include?(PortablePath.relativize(path, root))
+      end
+
+      # The file that defines a class macro such as `broadcasts_refreshes`, read off the method without calling it.
+      def method_file(model, name)
+        model.method(name).source_location&.first
+      rescue NameError
+        nil
+      end
 
       # `before_save :"norm_#{n}"` in a loop: the names the registry holds stand in for the one source line.
       def interpolated(filter, key, records)
@@ -101,8 +112,7 @@ module RailsAiContext
         /\A#{parts.join(".+")}\z/
       end
 
-      # A registry entry the source did not name, tagged with where it comes from; nil for Rails' own,
-      # one from no place a reader can open, and one the parent model already lists.
+      # A registry entry the source did not name; nil for Rails' own, an unreadable place's, or the parent model's.
       def extra(model, chain, cb, type, root)
         origin = RuntimeOrigin.of(location(model, chain, cb), root)
         return nil unless origin.is_a?(Hash)
@@ -135,11 +145,11 @@ module RailsAiContext
 
       # @param scopes [Array<Hash>] the walked scope records, default scopes flagged `default:`
       # @return [Array<Hash>] the records, then each default scope the walk did not name
-      def default_scopes(model, scopes, root)
+      def default_scopes(model, scopes, root, files = nil)
         scopes = Array(scopes)
         return scopes unless model.respond_to?(:default_scopes)
 
-        lines = scopes.select { |s| s[:default] }.map { |s| s[:location].to_i }
+        declared = scopes.select { |s| s[:default] }
         parent = model.superclass
         inherited = parent < ActiveRecord::Base && !parent.abstract_class? ? Array(parent.default_scopes) : []
         extras = Array(model.default_scopes).filter_map do |entry|
@@ -149,8 +159,8 @@ module RailsAiContext
           location = body.is_a?(Proc) ? body.source_location : body.method(:call).source_location
           origin = RuntimeOrigin.of(location, root)
           next unless origin.is_a?(Hash)
-          if origin[:reflection_only] && (declared = lines.index(location.last))
-            lines.delete_at(declared)
+          if origin[:reflection_only] && (index = declared.index { |s| s[:location].to_i == location.last && same_file?(files, s, location.first, root) })
+            declared.delete_at(index)
             next
           end
 
@@ -181,7 +191,11 @@ module RailsAiContext
           serialized = m.attribute_types.select { |name, type| type.is_a?(ActiveRecord::Type::Serialized) && !m.stored_attributes.key?(name.to_sym) }
           serialized.keys.map { |name| "serialize :#{name}" }
         end,
-        ->(m) { (m.readonly_attributes.to_a - ActiveRecord::Base.readonly_attributes.to_a).map { |name| "attr_readonly :#{name}" } },
+        lambda do |m|
+          # Rails 7.0's counter_cache marks the parent's cache column read-only.
+          counters = m.reflect_on_all_associations(:has_many).map { |r| r.counter_cache_column.to_s }
+          (m.readonly_attributes.to_a - ActiveRecord::Base.readonly_attributes.to_a - counters).map { |name| "attr_readonly :#{name}" }
+        end,
         ->(m) { m.respond_to?(:normalized_attributes) ? Array(m.normalized_attributes).map { |name| "normalizes :#{name}" } : [] }
       ].freeze
 
@@ -200,7 +214,8 @@ module RailsAiContext
           when :accepts_nested_attributes_for then Array(m[:names]).map { |nested| "accepts_nested_attributes_for :#{nested}" }
           when :encrypts, :attribute, :serialize, :attr_readonly, :normalizes then [ "#{m[:macro]} :#{name}" ]
           when :alias_attribute then [ "alias_attribute :#{name}, :#{m[:target]}" ]
-          when *Listeners::MacrosListener::STORE_MACROS then Array(m[:keys]).map { |key| "store_accessor :#{name}, :#{key}" }
+          when *Listeners::MacrosListener::STORE_MACROS
+            Array(m[:keys]).map { |key| "store_accessor :#{name}, :#{key}" } + (m[:macro] == :store ? [ "serialize :#{name}" ] : [])
           else []
           end
         end
@@ -208,16 +223,17 @@ module RailsAiContext
 
       NAMED_SCOPE = "active_record/scoping/named.rb"
 
-      # Every `scope` the class or an abstract base runs defines its method in Active Record's named.rb,
-      # an enum's value scopes too; a parent model's are its own.
+      # Every `scope` defines its method in Active Record's named.rb; a parent model's are its own.
       # @return [Array<Hash>] the records, then each scope the walk did not name
-      def named_scopes(model, scopes)
+      def named_scopes(model, scopes, macros = nil, associations = nil)
         scopes = Array(scopes)
-        named = scopes.map { |s| s[:name].to_s }
+        named = scopes.map { |s| s[:name].to_s } + macro_scopes(macros)
+        delegated = Array(associations).any? { |a| a.key?(:delegated_types) || a.key?(:delegated_types_source) }
         owners = [ model ]
         owners << owners.last.superclass while owners.last.superclass < ActiveRecord::Base && owners.last.superclass.abstract_class?
         found = owners.flat_map { |owner| owner.singleton_class.instance_methods(false) }.uniq.filter_map do |name|
           next if named.include?(name.to_s) || enum_scope?(model, name.to_s)
+          next if delegated && rails_query?(model, "#{name.to_s.singularize}?", "active_record/delegated_type.rb")
           next unless model.method(name).source_location&.first.to_s.end_with?(NAMED_SCOPE)
 
           { name: name.to_s, reflection_only: true }
@@ -225,10 +241,24 @@ module RailsAiContext
         scopes + found
       end
 
+      # The scopes an attachment or rich text line the walk read makes.
+      def macro_scopes(macros)
+        Array(macros).flat_map do |m|
+          case m[:macro]
+          when :has_one_attached, :has_many_attached then [ "with_attached_#{m[:attribute]}" ]
+          when :has_rich_text then [ "with_rich_text_#{m[:attribute]}", "with_rich_text_#{m[:attribute]}_and_embeds" ]
+          else []
+          end
+        end
+      end
+
       # `active` and `not_active` for an enum value, whose `active?` Active Record's enum.rb defines.
       def enum_scope?(model, name)
-        query = "#{name.delete_prefix("not_")}?"
-        model.method_defined?(query) && model.instance_method(query).source_location&.first.to_s.end_with?("active_record/enum.rb")
+        rails_query?(model, "#{name.delete_prefix("not_")}?", "active_record/enum.rb")
+      end
+
+      def rails_query?(model, query, file)
+        model.method_defined?(query) && model.instance_method(query).source_location&.first.to_s.end_with?(file)
       end
 
       # @param named [Array<String>] the actions the source and the resolver found
@@ -328,8 +358,7 @@ module RailsAiContext
         nil
       end
 
-      # The source list, a loop's names in place of its line, each extra after the record Rails runs
-      # just before it; an extra with none in front goes before its kind's first record, or at the end.
+      # The source list with each extra after the record Rails runs just before it.
       def placed(records, state)
         out = []
         seen = Set.new

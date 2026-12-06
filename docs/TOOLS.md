@@ -240,12 +240,16 @@ what they hold that no source line declares: a callback or a default scope a
 gem adds, named by the gem and its `file:line` inside it; a scope only the
 running class defines; and `accepts_nested_attributes_for`, `encrypts`, store
 accessors, attribute aliases, `attribute`, `serialize`, `attr_readonly` and
-`normalizes` that code outside the model file adds. Each one is tagged
-`(added by <gem>)` or `(reflection only: no line the source reader parses
-declares it)`, as validations already were. What Rails adds itself
-(autosave, `dependent:`, `touch:`, Active Storage) is left out, and so is
-anything from outside the app and its gems. A method list read from the
-model's file also says how many methods the running class reports.
+`normalizes` that code outside the model file adds. A callback or a default
+scope is tagged `(added by <gem>)` or `(reflection only: no line the source
+reader parses declares it)`, as validations already were. A scope or a macro
+always carries the `reflection only` tag: a scope's method lives in Active
+Record's own file and a macro's registry keeps no file, so neither names a
+gem. What Rails adds itself (autosave, `dependent:`, `touch:`, and the scopes
+Active Storage, Action Text and `delegated_type` make from a line the source
+declares) is left out, and so is anything from outside the app and its gems.
+A method list read from the model's file also says how many methods the
+running class reports, and lists the names it holds beyond the file.
 
 ### `rails_get_callbacks`
 

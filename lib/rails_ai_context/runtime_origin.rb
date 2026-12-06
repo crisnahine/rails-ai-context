@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
 module RailsAiContext
-  # Who added an entry a booted class's registry holds, read off the `source_location` of its block
-  # or method alone: Rails itself, a gem, the app, or a place no reader can open. No file is read.
+  # Who added a registry entry, read off its `source_location` alone: Rails, a gem, the app, or nowhere readable.
   module RuntimeOrigin
     module_function
 

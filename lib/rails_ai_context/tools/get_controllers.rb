@@ -289,9 +289,7 @@ module RailsAiContext
         return [] if handlers.empty?
 
         [ "", "## Rescue Handlers", "_Read from the running class; each reaches every controller below it._",
-          *handlers.map do |h|
-            "- `rescue_from` #{h[:handler] ? "#{h[:exception]} -> #{h[:handler]}" : h[:exception]}#{" _(added by #{h[:added_by]})_" if h[:added_by]}"
-          end ]
+          *Serializers::SectionFacts.rescue_handler_lines(rescue_from: handlers).map { |line| "- `rescue_from` #{line}" } ]
       rescue StandardError => e
         RailsAiContext.debug_fail(e, [], label: "base_rescue_lines")
       end

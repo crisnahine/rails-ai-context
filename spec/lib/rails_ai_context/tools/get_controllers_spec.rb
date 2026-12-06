@@ -1839,7 +1839,7 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
         expect(answer).to include("## Rescue Handlers\n_Read from the running class; each reaches every controller below it._\n" \
                                   "- `rescue_from` IOError -> gem_io _(added by fake_gem)_\n" \
-                                  "- `rescue_from` KeyError -> config/initializers/hooks.rb:2")
+                                  "- `rescue_from` KeyError -> config/initializers/hooks.rb:2 _(reflection only: no line the source reader parses declares it)_")
       end
     end
   end

@@ -401,7 +401,7 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
         expect(gem_answer("Model", "FakeLazyTop")).to include("in `fake_gem-1.0/lib/fake_lazy_top.rb`")
         expect(described_class.runtime_constant_path("FakeLazyTop::Child")).to be_nil
         expect(described_class.runtime_constant_path("FakeLazy::Thing::Child")).to be_nil
-        expect(described_class.static_gem_note("FakeLazy::Thing::Child")).to include("a gem may define it")
+        expect(described_class.static_gem_note("FakeLazy::Thing::Child")).to eq("_The name is registered to autoload but not loaded yet, so what defines it was not read._")
         expect(described_class.static_gem_note("FakeLazy::Nothing")).to be_nil
         expect($rac_gem_autoload_ran).to be_nil
         expect(FakeLazy.autoload?(:Thing)).to eq(File.join(dir, "lib/fake_lazy/thing.rb"))

@@ -300,8 +300,7 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, [], label: "controller_helper_methods")
       end
 
-      # Booted: what the controllers' `_helper_methods` hold beyond those, the app base's included,
-      # since a gem's on_load hook declares its helpers on the framework base.
+      # Booted: the app base is read too, since a gem's on_load hook declares its helpers on the framework base.
       private_class_method def self.runtime_helper_methods(declared, root)
         return [] unless booted_app?
 

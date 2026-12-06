@@ -646,10 +646,10 @@ module RailsAiContext
         # and the superclasses are merged here too, or the static tier
         # out-answers this one.
         own_path = model_source_path(model)
-        data, unread, bases_unread, hidden, _, calls_unread = class_declarations(model.name, own_path, booted_declaring_bases(model),
-                                                                                 read: ->(path, _source, _name) { path == own_path ? introspect_source(model) : cached_walk(path) },
-                                                                                 commits_in_order: booted_commits_in_order, chains: model.__callbacks.keys.map(&:to_s))
-        data, reflected_macros = runtime_registries(model, data)
+        data, unread, bases_unread, hidden, _, calls_unread, found = class_declarations(model.name, own_path, booted_declaring_bases(model),
+                                                                                        read: ->(path, _source, _name) { path == own_path ? introspect_source(model) : cached_walk(path) },
+                                                                                        commits_in_order: booted_commits_in_order, chains: model.__callbacks.keys.map(&:to_s))
+        data, reflected_macros = runtime_registries(model, data, record_files(found))
         facts = record_facts(data, unread, bases_unread, hidden, own_path, relative_to_root(own_path), calls_unread)
         concerns = booted_concerns(model, data[:mixins])
         ModelRecord.build(facts, ModelRecord::Reflection.new(
@@ -675,17 +675,16 @@ module RailsAiContext
                                  ))
       end
 
-      # Booted only: what the class's registries hold that the walk did not name, tagged with its origin.
-      # A registry that cannot be read leaves the walk's answer as it is.
-      def runtime_registries(model, data)
+      # Booted only: a registry that cannot be read leaves the walk's answer as it is.
+      def runtime_registries(model, data, files)
         root = app.root.to_s
         callbacks = begin
-          RuntimeRegistries.callbacks(model, data[:callbacks], root)
+          RuntimeRegistries.callbacks(model, data[:callbacks], root, files)
         rescue StandardError => e
           RailsAiContext.debug_fail(e, data[:callbacks], label: "runtime callbacks for #{model.name}")
         end
         scopes = begin
-          RuntimeRegistries.named_scopes(model, RuntimeRegistries.default_scopes(model, data[:scopes], root))
+          RuntimeRegistries.named_scopes(model, RuntimeRegistries.default_scopes(model, data[:scopes], root, files), data[:macros], data[:associations])
         rescue StandardError => e
           RailsAiContext.debug_fail(e, data[:scopes], label: "runtime scopes for #{model.name}")
         end
@@ -695,6 +694,18 @@ module RailsAiContext
           RailsAiContext.debug_fail(e, nil, label: "runtime macros for #{model.name}")
         end
         [ data.merge(callbacks: callbacks, scopes: scopes), macros ]
+      end
+
+      # The app-relative files a walked record can come from: its concern's, or a class's on the chain; nil when unknown.
+      def record_files(found)
+        root = app.root.to_s
+        classes = found.chain.filter_map { |link| link.file && PortablePath.relativize(link.file, root) }
+        lambda do |record|
+          next classes unless record[:from_concern]
+
+          file = found.files[record[:from_concern]]
+          [ PortablePath.relativize(file, root) ] if file
+        end
       end
 
       # What both tiers read off the walked source the same way.
@@ -1708,7 +1719,7 @@ module RailsAiContext
         unread = found.unread.reject { |entry| entry.reason == :base }.map(&:name)
         bases_unread = found.unread.select { |entry| entry.reason == :base }.map(&:name)
         data = data.merge(declared_associations: data[:associations], associations: reflected(data[:associations]), callbacks: chain_order(on_known_chains(data[:callbacks], chains), commits_in_order))
-        [ data, unread, bases_unread, found.hidden, own, found.unread_calls ]
+        [ data, unread, bases_unread, found.hidden, own, found.unread_calls, found ]
       end
 
       def on_known_chains(callbacks, chains)

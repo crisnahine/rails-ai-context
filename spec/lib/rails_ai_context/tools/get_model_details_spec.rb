@@ -167,6 +167,21 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         expect(text).not_to include("fake_gem")
       end
     end
+
+    it "says a name under a namespace registered but not loaded was not read, booted, without asking for a boot" do
+      Dir.mktmpdir do |dir|
+        Object.autoload(:ZzPendingSpace, File.join(dir, "zz_pending_space"))
+
+        text = described_class.call(model: "ZzPendingSpace::Ghost").content.first[:text]
+
+        expect(text).to include("Model 'ZzPendingSpace::Ghost' not found.",
+                                "_The name is registered to autoload but not loaded yet, so what defines it was not read._")
+        expect(text).not_to include("booted")
+        expect(Object.autoload?(:ZzPendingSpace)).to eq(File.join(dir, "zz_pending_space"))
+      ensure
+        Object.send(:remove_const, :ZzPendingSpace) if Object.autoload?(:ZzPendingSpace)
+      end
+    end
   end
 
   describe ".call with model not found" do
@@ -797,6 +812,55 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
                                   "## Key instance methods\n- `summary`")
           expect(text).to match(/_Reflection reports \d+ instance methods on PtRec; this list is the ones its source defines\._/)
         end
+      end
+    end
+
+    it "lists the methods the running class reports beyond the ones its source defines" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          path = File.join(dir, "app", "models", "rocket.rb")
+          FileUtils.mkdir_p(File.dirname(path))
+          body = "  has_many :comments\n  def summary; end\n  def self.launch_all; end\n"
+          File.write(path, "class Rocket < ApplicationRecord\n#{body}end\n")
+          model = Class.new(ApplicationRecord) { self.table_name = "posts" }
+          model.define_singleton_method(:name) { "Rocket" }
+          model.class_eval(body, path, 2)
+          model.class_eval("def ignite; end\ndef can_ignite?; end\ndef self.with_state; end", File.join(gem_dir, "lib/x.rb"), 1)
+          details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
+          described_class.reset_cache!
+          allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
+          allow(described_class).to receive(:cached_context).and_return(models: { "Rocket" => details })
+
+          text = described_class.call(model: "Rocket").content.first[:text]
+
+          expect(text).to include("## Key instance methods\n- `summary`\n",
+                                  "## Instance methods reflection reports beyond the source\n- `can_ignite?`\n- `ignite`\n",
+                                  "## Class methods\n- `launch_all`\n",
+                                  "## Class methods reflection reports beyond the source\n- `with_state`\n")
+          expect(text).not_to include("- `comments`", "- `summary`\n- `can_ignite?`")
+        end
+      end
+    end
+  end
+
+  # Statically the count is the source's own, so the list read from the file needs no count line.
+  describe "a static model whose file defines a method twice" do
+    it "prints the method lists as before, with no count line" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "app", "models", "twice.rb")
+        FileUtils.mkdir_p(File.dirname(path))
+        File.write(path, "class Twice < ApplicationRecord\n  def self.x; end\n  def self.x; end\n  def y; end\n  def y; end\nend\n")
+        app = RailsAiContext::StaticApp.new(dir)
+        payload = RailsAiContext::Introspectors::ModelIntrospector.new(app).static_call["Twice"]
+        described_class.reset_cache!
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        allow(RailsAiContext).to receive(:default_app).and_return(app)
+        allow(described_class).to receive(:cached_context).and_return(models: { "Twice" => payload })
+
+        text = described_class.call(model: "Twice").content.first[:text]
+
+        expect(text).to include("## Class methods\n- `x`\n\n## Key instance methods\n- `y`")
+        expect(text).not_to include("The source defines", "Reflection reports", "beyond the source")
       end
     end
   end

@@ -1091,6 +1091,36 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         allow(described_class).to receive(:live_method_defined?).and_return(false)
         expect(warnings_for(source)).to eq([ "before_save :nope - method not found in Product" ])
       end
+
+      context "on the booted tier, asking the running class" do
+        before { allow(RailsAiContext).to receive(:static_tier?).and_return(false) }
+
+        def booted_product(&body)
+          stub_const("Product", Class.new(ApplicationRecord) { self.table_name = "posts" })
+          Product.class_eval(&body) if body
+        end
+
+        it "does not count a method every object has from Kernel or Object as the model's" do
+          booted_product
+
+          %w[format display method system test].each do |name|
+            expect(warnings_for("class Product < ApplicationRecord\n  validates :#{name}, presence: true\nend\n"))
+              .to eq([ "validates :#{name} - column \"#{name}\" not found in products table. Fix: add migration `rails g migration Add#{name.camelize}ToProducts #{name}:string` or check concerns" ])
+          end
+        end
+
+        it "counts a method a gem's module gives the model" do
+          booted_product { include(Module.new { def tag_list; end }) }
+
+          expect(warnings_for("class Product < ApplicationRecord\n  validates :tag_list, presence: true\nend\n")).to eq([])
+        end
+
+        it "counts a callback method the model defines privately" do
+          booted_product { private define_method(:stamp) { nil } }
+
+          expect(warnings_for("class Product < ApplicationRecord\n  before_save :stamp\nend\n")).to eq([])
+        end
+      end
     end
 
     # The payload lists thirty instance methods, so a callback naming one the

@@ -75,10 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answer names the gem, its version and the file in it, such as
   `Devise::SessionsController` or `link_to`. Nothing the gem holds is listed,
   no gem file is read, and a constant still waiting on its autoload is
-  answered from the file Ruby registered, without loading it. On the static
-  tier the "not found" says that only the app's own files are read and a gem
-  may define it. `rails_validate` no longer reports a partial a gem's views
-  hold on a booted app, and statically says a gem may define one.
+  answered from the file Ruby registered, without loading it. A name under a
+  namespace still waiting on its autoload is "not found", and the answer says
+  what defines it was not read. On the static tier the "not found" says that
+  only the app's own files are read and a gem may define it. `rails_validate`
+  no longer reports a partial a gem's views hold on a booted app, and
+  statically says a gem may define one.
   `rails_get_mailers` says that its listing leaves out gem mailers, and
   `rails_get_schema` names a gem's loaded model on a table no app model reads.
 - **A booted model answer reads the registries Rails keeps, not only the
@@ -88,19 +90,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scope methods, `nested_attributes_options`, `encrypted_attributes`,
   `stored_attributes`, attribute aliases, non-column attributes, serialized
   columns, `readonly_attributes` and `normalized_attributes` with what the
-  source declared, and lists each extra tagged with the gem that added it or
-  as read from the running app. A gem's block callback is named by its
-  `file:line` inside the gem, callbacks sit where Rails runs them, and a
-  loop's interpolated callback name lists the names it made. What Rails adds
-  itself, the `validate` chain, and anything from outside the app and its
-  gems are left out. A gem's scope moves from Class methods to Scopes, and
-  `rails_generate_test` only asserts that it exists. `rails_validate` asks
-  the running class before reporting a missing column or callback method,
-  so a gem's `tag_list` is no longer "add migration", and a missing callback
-  method on a model that includes a module is reported again on a booted
-  app. `rails_get_model_details` says how many methods reflection reports
-  for a model whose file defines some. The static tier's answers do not
-  change.
+  source declared, and lists each extra. A callback or default scope is
+  tagged with the gem that added it, or as read from the running app. A
+  scope or macro is always tagged as read from the running app: a scope's
+  method lives in Active Record's own file, and a macro's registry keeps no
+  file. A gem's block callback is named by its `file:line` inside the gem,
+  callbacks sit where Rails runs them, and a loop's interpolated callback
+  name lists the names it made. What Rails adds itself (including the scopes
+  Active Storage, Action Text and `delegated_type` make from a line the
+  source declares), the `validate` chain, and anything from outside the app
+  and its gems are left out. A gem's scope moves from Class methods to
+  Scopes, and `rails_generate_test` only asserts that it exists.
+  `rails_validate` asks the running class before reporting a missing column
+  or callback method, so a gem's `tag_list` is no longer "add migration",
+  and a missing callback method on a model that includes a module is
+  reported again on a booted app; a method every object has, such as
+  Kernel's `format`, does not count as the model's. `rails_get_model_details`
+  says how many methods reflection reports for a model whose file defines
+  some, and lists the names the running class holds beyond the file. The
+  static tier's answers do not change.
 - **A booted controller answer reads its actions, rescue handlers and
   `helper_method` names from the running class, not only the source.** An
   action a `define_method` loop, a gem's `class_eval` or an `inherited` hook

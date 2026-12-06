@@ -7901,6 +7901,13 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    it "does not list the serialized column a store the source declares makes" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Stored", "  store :body\n", "true")).to be_nil
+        expect(reflected_macros(dir, "Stored", "  store :body, accessors: [ :theme ]\n", "true")).to be_nil
+      end
+    end
+
     it "lists a store accessor that runtime code adds" do
       Dir.mktmpdir do |dir|
         expect(reflected_macros(dir, "Stored", "", "store_accessor :body, :theme")).to eq([ { text: "store_accessor :body, :theme", reflection_only: true } ])
@@ -7951,6 +7958,93 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       Dir.mktmpdir do |dir|
         expect(reflected_macros(dir, "Normalized", "", "normalizes :title, with: ->(t) { t.strip }"))
           .to eq([ { text: "normalizes :title", reflection_only: true } ])
+      end
+    end
+
+    it "matches an inline block or a default scope only to a record from the block's own file" do
+      Dir.mktmpdir do |dir|
+        body = "  include Stamping\n\n  before_save { true }\n  default_scope { order(:id) }\n"
+        path = write_model(dir, "Blocked", body)
+        concern = File.join(dir, "app/models/concerns/stamping.rb")
+        FileUtils.mkdir_p(File.dirname(concern))
+        File.write(concern, "module Stamping\n  extend ActiveSupport::Concern\n  included do\n    before_save { true }\n  end\nend\n")
+        patch = File.join(dir, "config/initializers/patch.rb")
+
+        details = booted(dir, "Blocked") do |m|
+          m.class_eval("before_save { true }\ndefault_scope { where(published: true) }", patch, 4)
+          m.class_eval("before_save { true }", concern, 4)
+          m.class_eval(body.lines.drop(2).join, path, 4)
+        end
+
+        expect(details[:callbacks]).to eq("before_save" => [ "config/initializers/patch.rb:4", "[inline_block]", "[inline_block]" ])
+        expect(details[:callback_origins]).to eq("before_save" => [ { reflection_only: true, label: "config/initializers/patch.rb:4" }, nil, nil ])
+        expect(details[:default_scopes]).to eq([ { body: "order(:id)", confidence: "[VERIFIED]" },
+                                                 { reflection_only: true, label: "config/initializers/patch.rb:5" } ])
+      end
+    end
+
+    it "does not list the scopes Rails makes from an attachment, rich text or delegated_type line the source declares" do
+      Dir.mktmpdir do |dir|
+        body = "  has_one_attached :avatar\n  has_many_attached :photos\n  has_rich_text :content\n  delegated_type :entryable, types: %w[Message Admin::Note]\n"
+        path = write_model(dir, "Entry", body)
+        # Active Storage and Action Text are not loaded here; their macros define these scopes with `scope`.
+        made = %w[with_attached_avatar with_attached_photos with_rich_text_content with_rich_text_content_and_embeds kept]
+
+        details = booted(dir, "Entry") do |m|
+          m.class_eval(body.lines.last, path, 5)
+          made.each { |name| m.class_eval("scope :#{name}, -> { all }", File.join(dir, "config/initializers/patch.rb"), 1) }
+        end
+
+        expect(details[:scopes]).to eq([ { name: "kept", reflection_only: true } ])
+      end
+    end
+
+    it "does not list the read-only counter cache column a child's belongs_to marks on Rails 7.0" do
+      Dir.mktmpdir do |dir|
+        body = "  has_many :comments\n"
+        path = write_model(dir, "ZqCountered", body)
+
+        details = booted(dir, "ZqCountered") do |m|
+          m.class_eval(body, path, 2)
+          stub_const("ZqCountered", m)
+          child = Class.new(ApplicationRecord) { self.table_name = "zq_registry_posts" }
+          child.define_singleton_method(:name) { "ZqCountedComment" }
+          child.belongs_to :zq_countered, counter_cache: :comments_count, optional: true
+        end
+
+        expect(details[:reflected_macros]).to be_nil
+      end
+    end
+
+    [ true, false ].each do |other_first|
+      it "matches a broadcast macro's lambdas only to the gem file that defines the macro (other gem #{other_first ? "first" : "last"})" do
+        with_fake_gem(name: "broadcaster") do |macro_dir|
+          with_fake_gem(name: "other_gem") do |other_dir|
+            Dir.mktmpdir do |dir|
+              path = write_model(dir, "Lit", "  broadcasts_refreshes\n")
+              macro_file = File.join(macro_dir, "lib/broadcastable.rb")
+              other = ->(m) { m.class_eval("after_create_commit -> { true }", File.join(other_dir, "lib/hook.rb"), 4) }
+
+              details = booted(dir, "Lit") do |m|
+                m.singleton_class.class_eval(<<~RUBY, macro_file, 1)
+                  def broadcasts_refreshes
+                    after_create_commit -> { true }
+                    after_update_commit -> { true }
+                    after_destroy_commit -> { true }
+                  end
+                RUBY
+                other.call(m) if other_first
+                m.class_eval("broadcasts_refreshes", path, 2)
+                other.call(m) unless other_first
+              end
+
+              macro = "broadcasts_refreshes (turbo-rails)"
+              expect(details[:callbacks]).to eq("after_create_commit" => [ macro ], "after_update_commit" => [ macro ],
+                                                "after_destroy_commit" => [ macro ], "after_commit" => [ "other_gem-1.0/lib/hook.rb:4" ])
+              expect(details[:callback_origins]).to eq("after_commit" => [ { added_by: "other_gem", label: "other_gem-1.0/lib/hook.rb:4" } ])
+            end
+          end
+        end
       end
     end
   end

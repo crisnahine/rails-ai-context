@@ -142,6 +142,16 @@ module RailsAiContext
         lines
       end
 
+      # The list the model's file defines; booted, the count reflection reports and the names it holds beyond the file.
+      private_class_method def self.source_method_sections(source, reflected_names, kind:, reflected:, model:, beyond: kind)
+        return method_section(source, kind: kind) if RailsAiContext.static_tier?
+
+        own = source.map { |sig| sig[/\A[^(\s]+/] }
+        extra = reflected_names.reject { |m| own.include?(m) }
+        lines = method_section(source, kind: kind, reflected: reflected, model: model)
+        extra.any? ? lines + method_section(extra, kind: "#{beyond} reflection reports beyond the source") : lines
+      end
+
       private_class_method def self.sti_line(sti)
         place = sti[:sti_parent] ? "subclass of `#{sti[:sti_parent]}`" : "base of #{sti[:sti_children].map { |c| "`#{c}`" }.join(', ')}"
         "**STI:** #{place}#{", type column `#{sti[:type_column]}`" if sti[:type_column]}"
@@ -557,37 +567,33 @@ module RailsAiContext
 
         # Class methods - only show methods defined in the actual model file
         source_class_methods = extract_source_class_methods(name)
+        # Fallback: filter obvious framework methods
+        app_class_methods = Array(data[:class_methods]).reject { |m| m.match?(/\A(find_for_|find_or_|devise_|new_with_session|http_auth|params_auth|case_insensitive|expire_all|extend_remember|strip_whitespace|email_regexp|omniauth_providers)/) }
         if source_class_methods&.any?
-          lines.concat(method_section(source_class_methods, kind: "Class methods",
+          lines.concat(source_method_sections(source_class_methods, app_class_methods, kind: "Class methods",
             reflected: [ data[:class_method_count], "class method", OWN_SOURCE ], model: name))
-        elsif data[:class_methods]&.any?
-          # Fallback: filter obvious framework methods
-          app_class_methods = data[:class_methods].reject { |m| m.match?(/\A(find_for_|find_or_|devise_|new_with_session|http_auth|params_auth|case_insensitive|expire_all|extend_remember|strip_whitespace|email_regexp|omniauth_providers)/) }
-          if app_class_methods.any?
-            lines.concat(method_section(app_class_methods, kind: "Class methods",
-              reflected: [ data[:class_method_count], "class method", "this list is what the payload carries, minus framework ones" ], model: name))
-          end
+        elsif app_class_methods.any?
+          lines.concat(method_section(app_class_methods, kind: "Class methods",
+            reflected: [ data[:class_method_count], "class method", "this list is what the payload carries, minus framework ones" ], model: name))
         end
 
         # Key instance methods - only from source file, not framework-inherited.
         # The heading counts the file's methods; the payload's count, which adds
         # the ones reflection found on top of them, is its own line.
         source_instance_methods = extract_method_signatures(name)
+        # Fallback: filter association-generated and framework methods
+        assoc_names = (data[:associations] || []).flat_map do |a|
+          n = a[:name].to_s
+          [ n, "#{n}=", "build_#{n}", "create_#{n}", "reload_#{n}", "reset_#{n}",
+           "#{n}_ids", "#{n}_ids=", "#{n.singularize}_ids", "#{n.singularize}_ids=" ]
+        end
+        filtered = Array(data[:instance_methods]).reject { |m| assoc_names.include?(m) || m.end_with?("=") }
         if source_instance_methods&.any?
-          lines.concat(method_section(source_instance_methods, kind: "Key instance methods",
+          lines.concat(source_method_sections(source_instance_methods, filtered, kind: "Key instance methods", beyond: "Instance methods",
             reflected: [ data[:instance_method_count], "instance method", OWN_SOURCE ], model: name))
-        elsif data[:instance_methods]&.any?
-          # Fallback: filter association-generated and framework methods
-          assoc_names = (data[:associations] || []).flat_map do |a|
-            n = a[:name].to_s
-            [ n, "#{n}=", "build_#{n}", "create_#{n}", "reload_#{n}", "reset_#{n}",
-             "#{n}_ids", "#{n}_ids=", "#{n.singularize}_ids", "#{n.singularize}_ids=" ]
-          end
-          filtered = data[:instance_methods].reject { |m| assoc_names.include?(m) || m.end_with?("=") }
-          if filtered.any?
-            lines.concat(method_section(filtered, kind: "Key instance methods",
-              reflected: [ data[:instance_method_count], "instance method", "this list is what the payload carries, minus association and writer methods" ], model: name))
-          end
+        elsif filtered.any?
+          lines.concat(method_section(filtered, kind: "Key instance methods",
+            reflected: [ data[:instance_method_count], "instance method", "this list is what the payload carries, minus association and writer methods" ], model: name))
         end
 
         async = Array(Payload.section(cached_context, :jobs)&.dig(:async_methods)).select { |m| m[:owner] == name }
