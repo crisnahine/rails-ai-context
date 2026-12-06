@@ -86,7 +86,32 @@ RSpec.describe RailsAiContext::AstCache do
       result = Thread.new { described_class.parse_string(source) }.value
 
       expect(result.value.statements.body.first).to be_a(Prism::LocalVariableWriteNode)
-      expect(result.source.source.bytesize).to be < source.bytesize
+      expect(result.source.source).to eq("x = 1\n#{'a(' * 250}a")
+      expect(result.cut_line).to eq(2)
+    end
+
+    it "cuts nesting whose string and character literals hold closers" do
+      [ [ %q{a(")", } * 30_000, 250 * 7 + 1 ], [ "a(?)," * 30_000, 250 * 5 + 1 ] ].each do |source, cut|
+        expect(described_class.nesting_cut(source)).to eq(cut)
+        expect(Thread.new { described_class.parse_string(source) }.value.source.source.bytesize).to eq(cut)
+      end
+    end
+
+    it "cuts where Ripper cannot read the magic comment, after the last opener nesting cannot pass the limit" do
+      source = "# encoding: bogus\n#{'a(' * 30_000}"
+
+      expect(described_class.nesting_cut(source)).to eq(18 + 250 * 2)
+      expect { Thread.new { described_class.parse_string(source) }.value }.not_to raise_error
+    end
+
+    it "parses whole a file with hundreds of brackets that nest shallow" do
+      [ "X = [#{(1..300).to_a.join(', ')}]\n", "foo(1)\n" * 300 ].each do |source|
+        expect(described_class.nesting_cut(source)).to be_nil
+        result = described_class.parse_string(source)
+        expect(result.source.source).to eq(source)
+        expect(result).not_to respond_to(:cut_line)
+        expect(result.value.inspect).to eq(Prism.parse(source, version: "latest").value.inspect)
+      end
     end
 
     it "parses whole a file whose strings hold more open brackets than any nesting reaches" do

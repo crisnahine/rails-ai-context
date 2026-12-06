@@ -383,6 +383,9 @@ RSpec.describe RailsAiContext::InitializerSettings do
 
     write("config/initializers/rails_ai_context.rb", "RailsAiContext.configure { |c| c.sensitive_patterns << #{Array.new(6000, '"a"').join(' << ')} }\n")
     expect { apply }.to raise_error(RailsAiContext::ConfigurationError, /rails_ai_context\.rb:1: the static tier cannot read this file/)
+
+    write("config/initializers/rails_ai_context.rb", "RailsAiContext.configure { |c| c.sensitive_patterns << #{'[' * 300}'a'#{']' * 300} }\n")
+    expect { apply }.to raise_error(RailsAiContext::ConfigurationError, /rails_ai_context\.rb:1: the static tier cannot read this file/)
   end
 
   it "reads a chain through a removal and parentheses, and a block that only reads each pattern" do

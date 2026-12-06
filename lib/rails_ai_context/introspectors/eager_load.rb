@@ -88,7 +88,8 @@ module RailsAiContext
         per_file(SYNTAX, file) do
           next nil if AstCache.parse_success?(file, ruby: RUBY_VERSION)
 
-          error = AstCache.parse(file, ruby: RUBY_VERSION).errors.first
+          result = AstCache.parse(file, ruby: RUBY_VERSION)
+          error = result.errors.first unless result.respond_to?(:cut_line)
           error && "#{relative(file)}:#{error.location.start_line}: syntax error, #{error.message}"
         end
       rescue StandardError

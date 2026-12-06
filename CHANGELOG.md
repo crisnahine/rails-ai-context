@@ -15,11 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (given 1, expected 0)". It now passes Puma's arguments through, on every
   Puma version.
 
-- **Text nested hundreds of brackets deep no longer ends the process.**
-  Prism needs about 1.5 MB of native stack to reach its own nesting cap, more
-  than a thread has, and on Windows the overflow ended the process with no
-  error. A Ruby file, an ERB tag or a HAML attribute hash nested deeper than
-  250 brackets or interpolations is now parsed up to that depth.
+- **Text nested thousands of brackets deep no longer ends the process.**
+  Prism recurses once per level and can run out of native stack before its
+  own nesting cap; on Windows that ended the process with no error. A Ruby
+  file or ERB tag that nests brackets or interpolations deeper than 250 levels
+  is now parsed only up to that point, a HAML attribute hash that deep is left
+  unread, and `validate` says the file nests too deep and was not checked past
+  that line instead of reporting a syntax error there. Nesting by keywords
+  (`if`, `begin`) is not counted.
 
 - **A "none" or "not found" names the class macros it could not read.** On
   the static tier a model that calls a macro no reader expands

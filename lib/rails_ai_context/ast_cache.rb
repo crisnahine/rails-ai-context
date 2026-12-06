@@ -141,9 +141,15 @@ module RailsAiContext
     end
     private_class_method :supported?
 
+    # A result parsed only up to where its text nests too deep answers `cut_line`, the line it stops on.
     def self.prism_parse(source, version)
       cut = nesting_cut(source)
-      Prism.parse(cut ? source.byteslice(0, cut) : source, version: version || NEWEST_GRAMMAR)
+      result = Prism.parse(cut ? source.byteslice(0, cut) : source, version: version || NEWEST_GRAMMAR)
+      return result unless cut
+
+      line = source.byteslice(0, cut).count("\n") + 1
+      result.define_singleton_method(:cut_line) { line }
+      result
     end
     private_class_method :prism_parse
 
@@ -152,26 +158,66 @@ module RailsAiContext
     MAX_NESTING = 250
     NESTING = { on_lparen: 1, on_lbracket: 1, on_lbrace: 1, on_tlambeg: 1, on_embexpr_beg: 1,
                 on_rparen: -1, on_rbracket: -1, on_rbrace: -1, on_embexpr_end: -1 }.freeze
+    FIRST_OPENERS = /\A(?:[^(\[{]*[(\[{]){#{MAX_NESTING}}/n
 
-    # The byte offset where `source` first nests brackets deeper than MAX_NESTING, or nil.
-    # Ripper measures it, since its parser keeps its stack on the heap; a count of every
-    # bracket first, so a file that never could nest that deep is not lexed.
-    # shortcut: keyword nesting (`if` or `a = a = ...` thousands deep) is not counted; count it once a real file needs it.
+    # The byte offset where `source` first nests brackets deeper than MAX_NESTING, or nil; keyword nesting is not counted.
     def self.nesting_cut(source)
       bytes = source.b
       return if bytes.count("([{") <= MAX_NESTING
 
-      depth = deepest = 0
-      bytes.scan(/[(\[{)\]}]/) { |c| deepest = depth if (depth = "([{".include?(c) ? depth + 1 : [ depth - 1, 0 ].max) > deepest }
-      return if deepest <= MAX_NESTING
-
-      depth = 0
-      Ripper.lex(bytes).each do |(line, column), event|
-        depth += NESTING.fetch(event, 0)
-        return bytes.lines.first(line - 1).sum(&:bytesize) + column if depth > MAX_NESTING
-      end
-      nil
+      line, column = NestingScan.new(bytes).cut
+      line && bytes.lines.first(line - 1).sum(&:bytesize) + column
+    rescue ArgumentError
+      # Ripper refuses a magic comment it cannot read; no text holding MAX_NESTING openers nests deeper.
+      bytes[FIRST_OPENERS].bytesize
     end
+
+    # Ripper keeps its parser stack on the heap, so it measures nesting Prism cannot, and stops where the depth passes the limit.
+    class NestingScan < Ripper
+      SCANNER_EVENTS.each do |event|
+        step = NESTING.fetch(:"on_#{event}", 0)
+        define_method(:"on_#{event}") do |token|
+          scanned(step)
+          token
+        end
+      end
+
+      # [line, column] where the depth first passes MAX_NESTING, or nil.
+      def cut
+        @depth = 0
+        @heredocs = []
+        catch(:cut) do
+          # Ripper stops at some syntax errors, and a further parse scans on, as Ripper.lex does.
+          loop do
+            @scanned = false
+            parse
+            break unless @scanned
+          end
+          nil
+        end
+      end
+
+      # A heredoc's body is scanned before the rest of the line that opens it, so a cut inside one falls back to its start.
+      def on_heredoc_beg(token)
+        @heredocs << [ lineno, column ]
+        scanned(0)
+        token
+      end
+
+      def on_heredoc_end(token)
+        @heredocs.pop
+        scanned(0)
+        token
+      end
+
+      private
+
+      def scanned(step)
+        @scanned = true
+        throw(:cut, @heredocs.first || [ lineno, column ]) if (@depth += step) > MAX_NESTING
+      end
+    end
+    private_constant :NestingScan
 
     # Clear the entire cache.
     def self.clear

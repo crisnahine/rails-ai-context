@@ -188,6 +188,8 @@ module RailsAiContext
 
       private_class_method def self.validate_ruby_prism(full_path)
         result = AstCache.parse(full_path.to_s, ruby: app_ruby_version)
+        return too_deep(result.cut_line) if result.respond_to?(:cut_line)
+
         basename = File.basename(full_path.to_s)
         warnings = result.warnings.map do |w|
           "#{basename}:#{w.location.start_line}:#{w.location.start_column}: warning: #{w.message}"
@@ -203,6 +205,12 @@ module RailsAiContext
         end
       rescue => _e
         validate_ruby_subprocess(full_path)
+      end
+
+      # The parse stops where the text nests deeper than AstCache reads, so an error there would be the cut's, not the file's.
+      private_class_method def self.too_deep(line)
+        [ :skipped, "it nests deeper than #{AstCache::MAX_NESTING} brackets on line #{line}, " \
+                    "so its syntax was not checked past that line", [] ]
       end
 
       # Booted, the interpreter running this is the app's own; statically the app's declared Ruby, else this one.
@@ -252,6 +260,9 @@ module RailsAiContext
         erb_src = RailsAiContext::ErbSource.compiled(content)
 
         result = parse_erb(erb_src, ERB_METHOD)
+        if result.respond_to?(:cut_line)
+          return too_deep(result.cut_line - ERB_METHOD[0].count("\n") - RailsAiContext::ErbSource.compiled_header_lines(erb_src))
+        end
         return [ true, nil, [] ] if result.success?
 
         [ false, erb_errors(erb_src, content.lines.size, result).join("\n") + grammar_note, [] ]

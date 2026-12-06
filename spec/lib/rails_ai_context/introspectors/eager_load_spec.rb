@@ -135,6 +135,13 @@ RSpec.describe RailsAiContext::Introspectors::EagerLoad do
         .with(a_string_matching(/Left unloaded: \S*zz_grandchild\.rb needs ZzChild, which needs a file that does not compile: \S*zz_parent\.rb:3:/)).once
     end
 
+    it "leaves a file nested deeper than it parses to the require, rather than naming an error where the parse stopped" do
+      deep = File.join(dir, "zz_deep.rb")
+      File.write(deep, "X = #{'[' * 300}1#{']' * 300}\n)\n")
+
+      expect(described_class.syntax_error(deep)).to be_nil
+    end
+
     # After a reload every file is unloaded again; only an edited one costs a read.
     it "reads a file again only once its stat changes" do
       Dir.glob(File.join(dir, "*.rb")).each { |file| File.utime(Time.now - 60, Time.now - 60, file) }

@@ -29,6 +29,19 @@ RSpec.describe RailsAiContext::Tools::Validate do
       end
     end
 
+    it "says a valid file nests deeper than it reads, rather than reporting a syntax error where it stopped" do
+      deep = File.join(Rails.root, "tmp", "deep_nesting_test.rb")
+      FileUtils.mkdir_p(File.dirname(deep))
+      File.write(deep, "x = 1\ny = #{'[' * 300}1#{']' * 300}\n")
+      text = described_class.call(files: [ "tmp/deep_nesting_test.rb" ]).content.first[:text]
+
+      expect(text).not_to include("end-of-input")
+      expect(text).to include("tmp/deep_nesting_test.rb - skipped (it nests deeper than 250 brackets on line 2, " \
+                              "so its syntax was not checked past that line)")
+    ensure
+      FileUtils.rm_f(deep)
+    end
+
     # Keyword arguments in index assignment became a syntax error in Ruby 3.4.
     context "with Ruby the app's own version accepts and the newest rejects" do
       let(:grid) { File.join(Rails.root, "tmp", "grid_index_kwargs.rb") }
@@ -350,6 +363,12 @@ RSpec.describe RailsAiContext::Tools::Validate do
 
       expect(open_if).to include("0/1 files passed")
       expect(extra_end).to include("0/1 files passed")
+    end
+
+    it "says a tag nests deeper than it reads, on the template line it is on" do
+      text = validate_erb("deep.html.erb", "<h1>T</h1>\n<p>a</p>\n<%= #{'[' * 300}1#{']' * 300} %>\n")
+
+      expect(text).to include("deep.html.erb - skipped (it nests deeper than 250 brackets on line 3,")
     end
 
     # ERB's source opens with a `#coding:` line the count left out, so an

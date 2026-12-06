@@ -196,13 +196,15 @@ module RailsAiContext
       found = Found.new(Hash.new { |hash, key| hash[key] = [] }, Set.new, [], Hash.new { |hash, key| hash[key] = [] })
       source = SafeFile.read(path, max_size: UnbootedSettings::MAX_SOURCE)
       result = source && AstCache.parse_string(source)
-      if result&.errors&.any?
+      # A parse cut where the text nests too deep reports the cut, not the file, as the error.
+      cut = result.respond_to?(:cut_line)
+      if !cut && result&.errors&.any?
         error = result.errors.find { |e| e.type != :unexpected_token_close_context } || result.errors.first
         line = (unclosed_line(result.value) if !ERRORS_AT_OPENER && missing_closer?(error)) || error.location.start_line
         # An error at the end of the input sits on the line after a trailing newline.
         found.refusals << refusal(relative, [ line, source.lines.size ].min, "this file", nil,
                                   "this file does not parse as Ruby (#{error.message}), so the static tier serves nothing until it is fixed.")
-      elsif result.nil? || too_deep?(result.value)
+      elsif result.nil? || cut || too_deep?(result.value)
         found.refusals << refusal(relative, 1, "this file")
       else
         Reader.new(found, relative, config: relative.match?(CONFIG)).visit(result.value)
