@@ -35,8 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   how many dynamic route constructs the static read left out.
   `rails_get_callbacks` names the macro where it said "No callbacks defined",
   and its listing names the models that have one, ten by name and the rest
-  counted. `rails_get_model_details` names every such call once, with one
-  count, and says when the static read expanded its validations
+  counted. `rails_get_model_details` names every such call in one line, with
+  one count, and says when the static read expanded its validations
   (`devise :validatable`); a `class_eval` string in the model's own file no
   longer reads as a gem. `rails_dependency_graph` says any of the macros it
   names may add associations, and `rails_migration_advisor` names them too, and `rails_get_controllers` says
@@ -45,7 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shows a callback name built by interpolation as written and says it is
   built at runtime.
 - **Gem macros, middleware and helpers are no longer judged by a fixed list
-  of gem names or file names.** `rails_get_model_details` lists every
+  of gem names or file names alone.** `rails_get_model_details` lists every
   class-body call no reader expands under "Other class macros", as written
   with its arguments redacted, on both tiers, so `rolify`, `paginates_per`,
   `attr_encrypted` and `enumerize :status, in: [...]` show up with their
@@ -59,9 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stack holds `Rack::Cors`. The payload marks a stack-only find with
   `in_stack: true`, and a static "not detected" says that middleware a gem
   inserts at boot is not read.
-  `rails_get_helper_methods` no longer names gem helpers from a fixed table
-  that listed `pagy_nav` for pagy 43, which has none, and `current_user`
-  whatever the Devise scope. Its static `detail:"full"` answer names them
+  `rails_get_helper_methods` no longer names gem helpers the app's gems do
+  not have: its table listed `pagy_nav` for pagy 43, which has none, and
+  `current_user` whatever the Devise scope. Its static `detail:"full"` answer names them
   from the lockfile: a gem's line prints only when the lockfile holds it,
   Pagy's `pagy_nav` and `pagy_info` only below pagy 43, and Devise's names
   come from each `devise_for` scope the route files spell (`current_member`
@@ -152,8 +152,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line per gem tagged with it; Rails' own methods are left out. An unread
   class macro is listed as written, and an unread class macro, concern or
   base class says that what the running class holds from it is in the
-  answer and only the rest is not read. The static tier's answers change
-  only where this entry says so.
+  answer and only the rest is not read. None of this entry changes the
+  static tier.
 - **A booted controller answer reads its actions, rescue handlers and
   `helper_method` names from the running class, not only the source.** An
   action a `define_method` loop, a gem's `class_eval` or an `inherited` hook
