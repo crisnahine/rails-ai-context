@@ -793,13 +793,13 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       expect(introspector.send(:extract_strong_params, source).map { |entry| entry[:name] }).to eq(%w[build_attrs post_params])
     end
 
-    it "leaves out a permit on something that is not params" do
+    it "reads no permit list from a permit on something that is not params, and keeps the call as written" do
       source = <<~RUBY
         def plug_params(app)
           app.permit(:name)
         end
       RUBY
-      expect(introspector.send(:extract_strong_params, source)).to eq([])
+      expect(introspector.send(:extract_strong_params, source)).to eq([ { name: "plug_params", as_written: [ { text: "app.permit(:name)", line: 2 } ] } ])
     end
 
     it "leaves out a method named like strong params that permits nothing" do
@@ -2873,6 +2873,41 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
           end
 
           expect(details[:runtime_helper_methods]).to eq([ { name: "can?", added_by: "fake_gem", label: "fake_gem-1.0/lib/ability.rb:3" } ])
+        end
+      end
+    end
+
+    it "lists a permit call on a receiver other than params as written, with its line" do
+      Dir.mktmpdir do |dir|
+        body = "  protected\n\n  def configure_permitted_parameters\n    devise_parameter_sanitizer.permit(:sign_up, keys: [:name])\n  end\n"
+        path = write_controller(dir, "SignupsController", body)
+
+        details = booted(dir, "SignupsController", body: body, path: path)
+
+        expect(details[:strong_params]).to eq([
+          { name: "configure_permitted_parameters", as_written: [ { text: "devise_parameter_sanitizer.permit(:sign_up, keys: [:name])", line: 5 } ] }
+        ])
+      end
+    end
+
+    it "names the app file and line that define a runtime-built controller's permitted_params, and reads nothing from it" do
+      Dir.mktmpdir do |dir|
+        details = booted(dir, "Admin::PostsController", body: "def permitted_params\n  params.permit(:title)\nend\nprivate :permitted_params",
+                                                         path: File.join(dir, "app/admin/posts.rb"))
+
+        expect(details[:params_unread]).to eq(reflection_only: true, label: "app/admin/posts.rb:2")
+        expect(details[:strong_params]).to eq([])
+      end
+    end
+
+    it "names the gem that defines a runtime-built controller's permitted_params" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          details = booted(dir, "Admin::PostsController") do |c|
+            c.class_eval("def permitted_params; end", File.join(gem_dir, "lib/dsl.rb"), 68)
+          end
+
+          expect(details[:params_unread]).to eq(added_by: "fake_gem", label: "fake_gem-1.0/lib/dsl.rb:68")
         end
       end
     end

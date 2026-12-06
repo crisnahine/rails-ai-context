@@ -3226,6 +3226,30 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       end
     end
 
+    it "takes no inherited permit on another receiver as the create params" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app/controllers"))
+        File.write(File.join(root, "app/controllers/application_controller.rb"), <<~RUBY)
+          class ApplicationController < ActionController::Base
+            protected
+
+            def configure_permitted_parameters
+              devise_parameter_sanitizer.permit(:sign_up, keys: [:name])
+            end
+          end
+        RUBY
+        File.write(File.join(root, "app/controllers/orders_controller.rb"), "class OrdersController < ApplicationController\n  def index; end\n  def create; end\nend\n")
+        orders_test(root)
+        controllers = RailsAiContext::Introspectors::ControllerIntrospector.new(RailsAiContext::StaticApp.new(root)).send(:static_call)
+        allow(described_class).to receive(:cached_context).and_return(described_class.cached_context.merge(controllers: controllers))
+
+        text = described_class.call(controller: "OrdersController").content.first[:text]
+
+        expect(text).to include("OrdersController has no *_params method; send the order params the action permits, if any")
+        expect(text).not_to include("params: { order:")
+      end
+    end
+
     it "posts no params a controller with no strong params never reads" do
       Dir.mktmpdir do |root|
         text = orders_test(root)

@@ -249,6 +249,8 @@ module RailsAiContext
         lines.push("", "## Filters", *filters.map { |f| filter_line(f) }) if filters.any?
         settings = RailsAiContext::Introspectors::ControllerSettings.resolve(ctx, child, root: root)[:settings].select { |s| s[:from].to_s == "ApplicationController" }
         lines.push("", "## Settings", *settings.map { |s| "- `#{s[:text]}`#{" _(through #{s[:via]})_" if s[:via]}" }) if settings.any?
+        as_written = Array(controllers[child][:strong_params]).select { |sp| sp.is_a?(Hash) && sp[:as_written] && sp[:from].to_s == "ApplicationController" }
+        lines.push("", "## Strong Params", *as_written.map { |sp| as_written_line(sp.except(:from)) }) if as_written.any?
         lines.push("", "_It declares no filter or setting the controllers below it inherit._") if filters.empty? && settings.empty?
         undeclared = undeclared_filters_line(filters.map { |f| f[:name].to_s })
         lines.push("", undeclared) if undeclared
@@ -465,7 +467,9 @@ module RailsAiContext
           action_params.each do |sp|
             if sp.is_a?(Hash)
               lines << "### #{sp[:name]}#{params_origin(sp)}"
-              if sp[:unrestricted]
+              if sp[:as_written]
+                lines << "- #{as_written_calls(sp)}"
+              elsif sp[:unrestricted]
                 lines << "- #{UNRESTRICTED}"
               else
                 lines << "- requires: `:#{sp[:requires]}`" if sp[:requires]
@@ -554,6 +558,22 @@ module RailsAiContext
 
       private_class_method def self.params_origin(entry)
         " _(from #{entry[:from]})_" if entry[:from]
+      end
+
+      private_class_method def self.as_written_line(entry)
+        "- `#{entry[:name]}`#{params_origin(entry)} #{as_written_calls(entry)}"
+      end
+
+      private_class_method def self.as_written_calls(entry)
+        "shown as written, what it permits is not expanded: #{entry[:as_written].map { |call| "line #{call[:line]} `#{call[:text]}`" }.join("; ")}"
+      end
+
+      private_class_method def self.params_unread_line(origin)
+        if origin[:added_by]
+          "_A gem defines its params, #{origin[:added_by]} at `#{origin[:label]}`, and they are not read._"
+        else
+          "_Its params are set by a call in `#{origin[:label]}` and are not read._"
+        end
       end
 
       # One field of a permit list as Ruby spells it: `:name`, `[...]`, `key: [...]`, `key: {}` or `key: { ... }`, braced inside a list.
@@ -711,7 +731,9 @@ module RailsAiContext
         if info[:strong_params]&.any?
           lines << "" << "## Strong Params"
           info[:strong_params].each do |sp|
-            if sp.is_a?(Hash)
+            if sp.is_a?(Hash) && sp[:as_written]
+              lines << as_written_line(sp)
+            elsif sp.is_a?(Hash)
               permits_summary = (Array(sp[:permits]).map { |p| ":#{p}" } +
                                  Array(sp[:nested]).map { |key, fields| permit_field_text({ key => fields }) } +
                                  Array(sp[:arrays]).map { |key| "#{key}: []" } +
@@ -727,6 +749,10 @@ module RailsAiContext
               lines << "- `#{sp}`"
             end
           end
+        end
+        if info[:params_unread]
+          lines.push("", "## Strong Params") unless info[:strong_params]&.any?
+          lines << params_unread_line(info[:params_unread])
         end
 
         if declared[:settings].any?

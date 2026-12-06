@@ -141,6 +141,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   class body calls `define_method` with a computed name, or `class_eval` with
   a string, names that call and its line where it lists actions, where an
   action lookup misses, and in `rails_validate`'s note on a route's action.
+- **Strong params set outside `params` are no longer left out.** A
+  `permit` call on another receiver, such as Devise's
+  `devise_parameter_sanitizer.permit(:sign_up, keys: [:name])`, was dropped,
+  so `rails_get_controllers` showed the filter and no strong params. Both
+  tiers now list it under its method, with its line and the call as written,
+  secrets filtered, and say what it permits is not expanded;
+  `ApplicationController`'s answer lists it too. `rails_generate_test` does
+  not take it as the controller's create params. Booted, a controller built
+  at runtime with no file of its own (an ActiveAdmin resource) says where its
+  `permitted_params` is defined, the app file and line or the gem, and that
+  its params are not read.
+- **Booted model details on Rails 7.0 no longer walk every model once per
+  model.** The counter cache columns a child's `belongs_to` marks read-only
+  are collected once per run.
 
 ## [5.39.1] - 2026-10-31
 

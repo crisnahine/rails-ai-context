@@ -621,7 +621,7 @@ module RailsAiContext
           table = RailsAiContext::Payload.model_table(cached_context, model_key || singular.camelize).table
 
           info = ((cached_context[:controllers] || {})[:controllers] || {})[ctrl_class] || {}
-          strong_params = Array(info[:strong_params])
+          strong_params = Array(info[:strong_params]).reject { |p| p.is_a?(Hash) && p[:as_written] }
           sp = strong_params.find { |p| p[:name] == "#{singular}_params" } || strong_params.first
           columns = schema_content_columns(table)
           attrs = Array(sp && sp[:permits]).map(&:to_s)

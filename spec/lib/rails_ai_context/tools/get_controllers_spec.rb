@@ -1813,6 +1813,63 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
       expect(text).to include("page_params` _(from ApplicationController)_")
     end
+
+    describe "a permit call whose receiver is not params" do
+      let(:files) do
+        {
+          "app/controllers/application_controller.rb" => <<~RUBY,
+            class ApplicationController < ActionController::Base
+              before_action :configure_permitted_parameters, if: :devise_controller?
+
+              protected
+
+              def configure_permitted_parameters
+                devise_parameter_sanitizer.permit(:sign_up, keys: [:name])
+                devise_parameter_sanitizer.permit(:account_update, keys: [:name], token: "#{'q1' * 10}")
+              end
+            end
+          RUBY
+          "app/controllers/posts_controller.rb" => <<~RUBY
+            class PostsController < ApplicationController
+              def index; end
+            end
+          RUBY
+        }
+      end
+
+      it "is listed as written, its secrets filtered, with its method and line, on ApplicationController and below it" do
+        base = answer_for(files, controller: "ApplicationController")
+        child = answer_for(files, controller: "PostsController", detail: "full")
+
+        expect(base).to include("## Strong Params\n- `configure_permitted_parameters` shown as written, what it permits is not expanded: " \
+                                "line 7 `devise_parameter_sanitizer.permit(:sign_up, keys: [:name])`; " \
+                                "line 8 `devise_parameter_sanitizer.permit(:account_update, keys: [:name], token: \"[FILTERED]\")`")
+        expect(child).to include("## Strong Params\n- `configure_permitted_parameters` _(from ApplicationController)_ shown as written, " \
+                                 "what it permits is not expanded: line 7 `devise_parameter_sanitizer.permit(:sign_up, keys: [:name])`")
+        expect(base + child).not_to include("q1q1")
+      end
+
+      it "adds nothing to a controller whose permit calls are all on params" do
+        text = answer_for({ "app/controllers/posts_controller.rb" => <<~RUBY }, controller: "PostsController", detail: "full")
+          class PostsController < ApplicationController
+            def index; end
+
+            private
+
+            def search_url
+              url_for(params.permit(:q))
+            end
+
+            def post_params
+              params.require(:post).permit(:title)
+            end
+          end
+        RUBY
+
+        expect(text).to include("## Strong Params\n- `post_params` (requires: :post) permits: :title\n")
+        expect(text).not_to include("shown as written")
+      end
+    end
   end
 
   describe "actions and rescue handlers a booted class holds beyond its source" do
@@ -1850,6 +1907,19 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
                               "- `beta` (`fake_gem-1.0/lib/x.rb:3`) _(added by fake_gem)_")
       expect(text).to include("- `rescue_from` IOError -> gem_io _(added by fake_gem)_")
       expect(text).not_to include("no public actions")
+    end
+
+    it "says where a runtime-built controller's params are set, and that they are not read" do
+      app_set = meta.merge(params_unread: { reflection_only: true, label: "app/admin/meta.rb:2" })
+      gem_set = meta.merge(params_unread: { added_by: "fake_gem", label: "fake_gem-1.0/lib/dsl.rb:68" })
+      texts = [ app_set, gem_set ].map do |info|
+        allow(described_class).to receive(:cached_context).and_return(controllers: { controllers: { "MetaController" => info } })
+        described_class.reset_cache!
+        described_class.call(controller: "MetaController", detail: "full").content.first[:text]
+      end
+
+      expect(texts.first).to include("## Strong Params\n_Its params are set by a call in `app/admin/meta.rb:2` and are not read._")
+      expect(texts.last).to include("## Strong Params\n_A gem defines its params, fake_gem at `fake_gem-1.0/lib/dsl.rb:68`, and they are not read._")
     end
 
     it "answers for one such action with what is known: where it is defined and its routes" do

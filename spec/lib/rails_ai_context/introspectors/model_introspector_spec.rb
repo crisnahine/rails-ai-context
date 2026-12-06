@@ -8046,6 +8046,15 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    it "walks the models once per run for the counter cache columns Rails 7.0 marks read-only" do
+      allow(ActiveRecord::Base).to receive(:descendants).and_return([])
+      models = %w[ZqFirst ZqSecond].map { |name| Struct.new(:name).new(name) }
+
+      RailsAiContext::RunCache.around { models.each { |m| RailsAiContext::Introspectors::RuntimeRegistries.rails_readonly_counters(m) } }
+
+      expect(ActiveRecord::Base).to have_received(:descendants).once
+    end
+
     [ true, false ].each do |other_first|
       it "matches a broadcast macro's lambdas only to the gem file that defines the macro (other gem #{other_first ? "first" : "last"})" do
         with_fake_gem(name: "broadcaster") do |macro_dir|

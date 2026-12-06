@@ -471,6 +471,7 @@ module RailsAiContext
           filters: filters,
           concerns: concerns,
           strong_params: extract_strong_params(source, walked, own),
+          params_unread: (params_set_elsewhere(ctrl) unless source),
           respond_to_formats: declared[:respond_to_formats],
           rescue_from: runtime_rescue_handlers(ctrl, extract_rescue_from(source, walked)),
           runtime_helper_methods: runtime_helper_methods(ctrl, walked).presence,
@@ -479,6 +480,16 @@ module RailsAiContext
           **ControllerSettings.from_source(source, root: app.root.to_s, within: ctrl.name),
           file: relative_source_path(ctrl)
         }.compact
+      end
+
+      # A class built at runtime has no file to read params from, only where its permitted_params is defined.
+      def params_set_elsewhere(ctrl)
+        return unless ctrl.method_defined?(:permitted_params) || ctrl.private_method_defined?(:permitted_params)
+
+        origin = RuntimeOrigin.of(ctrl.instance_method(:permitted_params).source_location, app.root.to_s)
+        origin if origin.is_a?(Hash)
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, nil, label: "params_set_elsewhere for #{ctrl.name}")
       end
 
       # Booted only: what the class's registries hold that the source did not name, tagged with its origin.
@@ -875,7 +886,13 @@ module RailsAiContext
         else
           returned_permit(chains, locals)
         end
-        permit_entry(name, call, locals) if call
+        call ? permit_entry(name, call, locals) : as_written_entry(name, def_node.body, locals)
+      end
+
+      # A permit on something other than params is kept as written; what it permits is not read.
+      def as_written_entry(name, body, locals)
+        calls = body ? AstWalk.each(body).select { |n| n.is_a?(Prism::CallNode) && n.name == :permit && n.receiver && !params_value?(n.receiver, locals) } : []
+        { name: name, as_written: calls.map { |call| { text: filter_source(call), line: call.location.start_line } } } if calls.any?
       end
 
       def returned_permit(chains, locals)

@@ -200,12 +200,19 @@ module RailsAiContext
       def rails_readonly_counters(model)
         return [] if model.respond_to?(:_counter_cache_columns)
 
-        ActiveRecord::Base.descendants.flat_map do |child|
-          next [] unless child.respond_to?(:reflect_on_all_associations)
+        counter_columns_by_parent.fetch(model.name, [])
+      end
 
-          child.reflect_on_all_associations(:belongs_to).select do |r|
-            r.options[:counter_cache] && !r.polymorphic? && r.class_name.to_s.delete_prefix("::") == model.name
-          end.map { |r| r.counter_cache_column.to_s }
+      # One walk over every model per run, keyed by the parent class name.
+      def counter_columns_by_parent
+        RunCache.fetch([ :rails_readonly_counters ]) do
+          ActiveRecord::Base.descendants.each_with_object(Hash.new { |h, k| h[k] = [] }) do |child, by_parent|
+            next unless child.respond_to?(:reflect_on_all_associations)
+
+            child.reflect_on_all_associations(:belongs_to).each do |r|
+              by_parent[r.class_name.to_s.delete_prefix("::")] << r.counter_cache_column.to_s if r.options[:counter_cache] && !r.polymorphic?
+            end
+          end
         end
       end
 
