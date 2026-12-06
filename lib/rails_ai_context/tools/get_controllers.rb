@@ -64,7 +64,7 @@ module RailsAiContext
 
               recovery = "Call rails_get_controllers(detail:\"summary\") to see all controllers"
               return not_found_response("Controller", controller, app_controller_names,
-                recovery_tool: data[:unread_engine] ? "#{unread_engine_line(data)} #{recovery}" : recovery, note: static_gem_note(constant))
+                recovery_tool: data[:unread_engine] ? "#{unread_engine_line(data)} #{recovery}" : recovery, note: static_gem_note(constant, kind: "controller"))
             end
             return text_response("Error inspecting #{key}: #{info[:error]}") if info[:error]
 

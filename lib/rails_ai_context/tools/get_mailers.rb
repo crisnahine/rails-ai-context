@@ -55,7 +55,7 @@ module RailsAiContext
             return text_response(base_page(bases.find { |b| b[:name] == base })) if base
             unless match
               return gem_lookup_response("Mailer", mailer, runtime_constant_path(mailer)) ||
-                not_found_response("Mailer", mailer, names, recovery_tool: "omit `mailer` for all mailers", note: static_gem_note(mailer))
+                not_found_response("Mailer", mailer, names, recovery_tool: "omit `mailer` for all mailers", note: static_gem_note(mailer, kind: "mailer"))
             end
 
             mailers = mailers.select { |m| m[:name] == match }

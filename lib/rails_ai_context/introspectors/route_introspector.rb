@@ -157,6 +157,13 @@ module RailsAiContext
         mounts
       end
 
+      # @return [Array<Array<String>, nil>] per `devise_for` the route files hold, the Devise mapping names; nil for one not read
+      def devise_scopes
+        top_files, _computed = route_files
+        records, _mounts, _files = walk_route_files(top_files)
+        records.select { |r| r[:type] == :dynamic && r[:macro] == :devise_for }.map { |r| r[:scopes] }
+      end
+
       # Routes drawn into each engine, under the path the app mounts it at and
       # named through the engine's route proxy (`shop.admin_orders_path`).
       def engine_route_groups(engine_records, mounts)

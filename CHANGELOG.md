@@ -57,9 +57,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stack holds `Rack::Cors`. The payload marks a stack-only find with
   `in_stack: true`, and a static "not detected" says that middleware a gem
   inserts at boot is not read.
-  `rails_get_helper_methods` drops its table of gem helpers, which named
-  helpers some gem versions no longer have, and says gem helpers are not
-  listed. `rails_validate` drops its list of Devise route names. Booted, the
+  `rails_get_helper_methods` no longer names gem helpers from a fixed table
+  that listed `pagy_nav` for pagy 43, which has none, and `current_user`
+  whatever the Devise scope. Its static `detail:"full"` answer names them
+  from the lockfile: a gem's line prints only when the lockfile holds it,
+  Pagy's `pagy_nav` and `pagy_info` only below pagy 43, and Devise's names
+  come from each `devise_for` scope the route files spell (`current_member`
+  for `devise_for :members`), or as the `current_<scope>` pattern when no
+  scope is read. The section says the names come from the lockfile and were
+  not read from the gems. `rails_validate` drops its list of Devise route names. Booted, the
   app's `url_helpers` and view helpers answer, so Devise's
   `session_path(resource_name)` and the like pass. Statically, those view
   helpers pass when the lockfile has `devise` and the call passes the scope;
@@ -101,7 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered from the file Ruby registered, without loading it. A name under a
   namespace still waiting on its autoload is "not found", and the answer says
   what defines it was not read. On the static tier the "not found" says that
-  only the app's own files are read and a gem may define it. `rails_validate`
+  only the app's own files are read and a gem may define it, unless the app
+  declares the name: then it says which file declares it and why the lookup
+  does not list it, so an abstract `ApplicationRecord` reads as abstract. `rails_validate`
   no longer reports a partial a gem's views hold on a booted app, and
   statically says a gem may define one.
   `rails_get_mailers` says that its listing leaves out gem mailers, and
@@ -149,7 +157,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers with that place and its routes. `rescue_from` handlers a gem or an
   `on_load` hook adds are listed and tagged, and `rails_get_helper_methods`
   lists the `helper_method` names a gem declares (`can?`), leaving out Rails'
-  own. `rails_validate` asks the running class before it reports a route's
+  own. It reads them from the running `ApplicationController`, and each
+  controller's own from a context another call already built, so it builds
+  no context of its own. `rails_validate` asks the running class before it reports a route's
   action as missing, and an action the running class defines nowhere keeps
   its `Fix:` line even beside a module it could not read, unless its own
   `action_missing` or a template in one of its view paths could answer the

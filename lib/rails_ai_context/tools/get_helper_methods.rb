@@ -114,7 +114,7 @@ module RailsAiContext
           available = helper_files.map { |f| module_name_for(f, helper_dirs) }.uniq
           return gem_lookup_response("Helper", name, runtime_helper_path(name) || runtime_constant_path(name)) ||
             not_found_response("Helper", name, available,
-              recovery_tool: "Call rails_get_helper_methods() to see all helpers", note: static_gem_note(name))
+              recovery_tool: "Call rails_get_helper_methods() to see all helpers", note: static_gem_note(name, kind: "helper"))
         end
 
         if File.size(file_path) > max_size
@@ -247,8 +247,16 @@ module RailsAiContext
           end
           append_declared(lines, declared)
 
+          locked = booted_app? ? [] : locked_gem_helpers(root)
+          if locked.any?
+            lines << "## Framework Helpers" << "_Named from the gems the lockfile holds; the helpers were not read from the gems._"
+            lines.concat(locked) << ""
+          end
+
           lines << if booted_app?
             "_Helper modules that gems or on_load hooks add are not listed here; the helper_method names they declare are, read from the running app._"
+          elsif locked.any?
+            "_Other helpers that gems or on_load hooks add are not listed here._"
           else
             "_Helpers that gems or on_load hooks add are not listed here._"
           end
@@ -258,6 +266,50 @@ module RailsAiContext
 
         lines << "" << page[:hint] unless page[:hint].empty?
         text_response(lines.join("\n"))
+      end
+
+      # View helpers a gem ships, by its lockfile name, with the versions that ship them when not all do.
+      LOCKED_GEM_HELPERS = [
+        [ "Turbo", "turbo-rails", %w[turbo_frame_tag turbo_stream_from turbo_stream] ],
+        # Pagy 43 moved its helpers onto the @pagy object (@pagy.series_nav, @pagy.info_tag).
+        [ "Pagy", "pagy", %w[pagy_nav pagy_info], "< 43" ],
+        [ "Kaminari", "kaminari", %w[paginate page_entries_info] ],
+        [ "WillPaginate", "will_paginate", %w[will_paginate page_entries_info] ],
+        [ "SimpleForm", "simple_form", %w[simple_form_for simple_fields_for] ],
+        [ "Pundit", "pundit", %w[policy pundit_user] ],
+        [ "CanCanCan", "cancancan", %w[can? cannot?] ],
+        [ "MetaTags", "meta-tags", %w[set_meta_tags display_meta_tags] ]
+      ].freeze
+      DEVISE_PATTERN = "names follow each `devise_for` scope: `current_<scope>`, `<scope>_signed_in?`, `<scope>_session`"
+      private_constant :LOCKED_GEM_HELPERS, :DEVISE_PATTERN
+
+      # Static only: one line per locked gem, its helper names checked against the locked version.
+      private_class_method def self.locked_gem_helpers(root)
+        lock = GemLock.for(root)
+        lines = lock.present?("devise") ? [ "- **Devise:** #{devise_helpers}" ] : []
+        LOCKED_GEM_HELPERS.each do |label, gem_name, names, bound|
+          version = lock.version(gem_name)
+          lines << "- **#{label}:** #{names.map { |name| "`#{name}`" }.join(', ')}" if version && ships?(version, bound)
+        end
+        lines
+      end
+
+      private_class_method def self.ships?(version, bound)
+        bound.nil? || Gem::Requirement.new(bound).satisfied_by?(Gem::Version.new(version))
+      rescue ArgumentError
+        false
+      end
+
+      # Devise names its helpers by each devise_for mapping, so only a scope the routes spell gives a name.
+      private_class_method def self.devise_helpers
+        scopes = Introspectors::RouteIntrospector.new(rails_app).devise_scopes
+        names = scopes.compact.flatten.uniq.flat_map { |scope| [ "current_#{scope}", "#{scope}_signed_in?", "#{scope}_session" ] }
+        return "#{DEVISE_PATTERN}; no `devise_for` scope was read here" if names.empty?
+
+        listed = names.map { |name| "`#{name}`" }.join(", ")
+        scopes.include?(nil) ? "#{listed}; for a `devise_for` not read here, #{DEVISE_PATTERN}" : listed
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, DEVISE_PATTERN, label: "devise_helpers")
       end
 
       private_class_method def self.append_declared(lines, declared)
@@ -301,13 +353,14 @@ module RailsAiContext
       end
 
       # Booted: the app base is read too, since a gem's on_load hook declares its helpers on the framework base.
+      # Each controller's own come from a context another call already built; building one here costs seconds.
       private_class_method def self.runtime_helper_methods(declared, root)
         return [] unless booted_app?
 
         named = declared.map { |d| d[:name] }
         base = Introspectors::EagerLoad.constant("ApplicationController")
         found = base.is_a?(Class) ? [ [ "ApplicationController", Introspectors::RuntimeRegistries.helper_methods(base, named, root) ] ] : []
-        found += Payload.app_controllers(cached_context).map { |name, info| [ name, Array(info.is_a?(Hash) ? info[:runtime_helper_methods] : nil) ] }
+        found += Payload.app_controllers(built_context || {}).map { |name, info| [ name, Array(info.is_a?(Hash) ? info[:runtime_helper_methods] : nil) ] }
         found.flat_map { |owner, helpers| helpers.map { |h| { name: h[:name], owner: owner, path: h[:label], origin: h } } }
              .reject { |h| named.include?(h[:name]) }.uniq { |h| h[:name] }
       rescue StandardError => e

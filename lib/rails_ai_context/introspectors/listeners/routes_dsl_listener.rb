@@ -1448,7 +1448,19 @@ module RailsAiContext
             record[:prefix] = current_prefix
             record[:name_prefix] = current_name_prefix
           end
+          record[:scopes] = devise_scopes(node) if macro == :devise_for
           @results << record
+        end
+
+        # The mapping names Devise defines `current_<name>` and its other helpers by, as Devise::Mapping derives them;
+        # nil when a resource or option is not literal, or an enclosing scope's `as` renames it.
+        def devise_scopes(node)
+          names = (node.arguments&.arguments || []).reject { |a| a.is_a?(Prism::KeywordHashNode) || a.is_a?(Prism::HashNode) }.map { |a| literal_or_bound(a) }
+          as, singular = own_options(node).values_at(:as, :singular)
+          return nil if names.empty? || names.include?(nil) || current_name_prefix || (singular && names.size > 1)
+          return nil unless [ as, singular ].all? { |value| value.nil? || value.is_a?(String) || value.is_a?(Symbol) }
+
+          names.map { |name| (singular || [ as, name ].compact.join("_").singularize).to_s }
         end
 
         def draw_target(node)

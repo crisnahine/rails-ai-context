@@ -563,7 +563,7 @@ module RailsAiContext
           if known.any? && ctrl_class.nil?
             return gem_lookup_response("Controller", ctrl_name, runtime_constant_path(constant)) ||
               not_found_response("Controller", ctrl_name, known.keys.sort,
-                recovery_tool: call_pointer("rails_get_controllers", %(detail:"summary"), "to see all controllers"), note: static_gem_note(constant))
+                recovery_tool: call_pointer("rails_get_controllers", %(detail:"summary"), "to see all controllers"), note: static_gem_note(constant, kind: "controller"))
           end
 
           ctrl_class ||= constant

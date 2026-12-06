@@ -199,6 +199,11 @@ module RailsAiContext
           RunCache.fetch([ :tool_context ]) { shared_context_copy }
         end
 
+        # The context when one is already held, for a reader that must not pay for building it; nil otherwise.
+        def built_context
+          cached_context if SHARED_CACHE[:mutex].synchronize { SHARED_CACHE.key?(:context) }
+        end
+
         private def shared_context_copy
           SHARED_CACHE[:mutex].synchronize do
             now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -577,14 +582,37 @@ module RailsAiContext
         end
 
         # Booted, said only of a `constant` the runtime could not settle without loading a file.
-        def static_gem_note(constant = nil)
+        # Static: where the app declares `constant`, when it does, since then no gem defines it; `kind` is what the lookup lists.
+        def static_gem_note(constant = nil, kind: "model")
           if booted_app?
             return nil unless constant && constant_walk(constant)&.last
 
             return "_The name is registered to autoload but not loaded yet, so what defines it was not read._"
           end
 
-          "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
+          declared_miss_note(constant.to_s, kind) ||
+            "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
+        end
+
+        def declared_miss_note(constant, kind)
+          return nil if name_too_long?(constant) || !constant.match?(CONSTANT_PATH)
+
+          root = rails_app.root.to_s
+          path = RailsAiContext::PathResolver.file_for_constant(root, constant) or return nil
+          why = kind == "model" ? model_miss_reason(constant, path) : "not as a #{kind} this lists"
+          "_The app declares `#{constant}` in `#{path.to_s.delete_prefix("#{root}/")}`, but #{why}._"
+        end
+
+        # The model scan's own rules: an abstract class or an excluded one is left out, as is anything not read as a model.
+        def model_miss_reason(constant, path)
+          source = RailsAiContext::SafeFile.read(path)
+          if source && Introspectors::ModelIntrospector.new(rails_app).send(:abstract_in?, source, constant)
+            "it is abstract, so it is not listed as a model"
+          elsif config.excluded_models.include?(constant)
+            "`excluded_models` leaves it out"
+          else
+            "the static scan does not read it as an Active Record model"
+          end
         end
 
         # "the devise gem (4.9.4) defines", for a file a loaded gem ships.

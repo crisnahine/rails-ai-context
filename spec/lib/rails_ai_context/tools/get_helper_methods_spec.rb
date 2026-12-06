@@ -59,6 +59,88 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
       end
     end
 
+    context "at detail:full, static, in an app whose lockfile holds helper gems" do
+      around do |example|
+        Dir.mktmpdir("helper-lock") do |dir|
+          @root = dir
+          FileUtils.mkdir_p(File.join(dir, "app/helpers"))
+          FileUtils.mkdir_p(File.join(dir, "config"))
+          File.write(File.join(dir, "app/helpers/application_helper.rb"), "module ApplicationHelper\n  def page_title = \"t\"\nend\n")
+          File.write(File.join(dir, "config/routes.rb"), "Rails.application.routes.draw do\n  devise_for :members\nend\n")
+          example.run
+        end
+      end
+
+      before do
+        allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
+        allow(described_class).to receive(:cached_context).and_return({})
+      end
+
+      def lock(gems)
+        File.write(File.join(@root, "Gemfile"), gems.keys.map { |name| %(gem "#{name}"\n) }.join)
+        File.write(File.join(@root, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n" \
+                   "#{gems.map { |name, version| "    #{name} (#{version})\n" }.join}\nPLATFORMS\n  ruby\n\n" \
+                   "DEPENDENCIES\n#{gems.keys.map { |name| "  #{name}\n" }.join}")
+      end
+
+      def full_text = described_class.call(detail: "full").content.first[:text]
+
+      it "names Devise's helpers by the devise_for scope the routes spell, and says where the names come from" do
+        lock("devise" => "4.9.4", "turbo-rails" => "2.0.11")
+
+        text = full_text
+        expect(text).to include("## Framework Helpers\n_Named from the gems the lockfile holds; the helpers were not read from the gems._\n" \
+                                "- **Devise:** `current_member`, `member_signed_in?`, `member_session`\n" \
+                                "- **Turbo:** `turbo_frame_tag`, `turbo_stream_from`, `turbo_stream`\n")
+        expect(text).to include("_Other helpers that gems or on_load hooks add are not listed here._")
+        expect(text).not_to include("current_user")
+      end
+
+      it "gives only Devise's pattern when no devise_for scope is readable" do
+        lock("devise" => "4.9.4")
+        File.write(File.join(@root, "config/routes.rb"), "Rails.application.routes.draw do\n  devise_for(*AUTH_SCOPES)\nend\n")
+
+        expect(full_text).to include("- **Devise:** names follow each `devise_for` scope: `current_<scope>`, `<scope>_signed_in?`, " \
+                                     "`<scope>_session`; no `devise_for` scope was read here\n")
+        expect(full_text).not_to include("current_member", "current_user")
+
+        File.write(File.join(@root, "config/routes.rb"), "Rails.application.routes.draw do\n  namespace :admin do\n    devise_for :users\n  end\nend\n")
+        expect(full_text).to include("no `devise_for` scope was read here")
+      end
+
+      it "reads the name an `as:` or `singular:` option gives the Devise mapping" do
+        lock("devise" => "4.9.4")
+        File.write(File.join(@root, "config/routes.rb"),
+                   "Rails.application.routes.draw do\n  devise_for :users, as: :staff\n  devise_for :people, singular: :member\nend\n")
+
+        expect(full_text).to include("- **Devise:** `current_staff_user`, `staff_user_signed_in?`, `staff_user_session`, " \
+                                     "`current_member`, `member_signed_in?`, `member_session`\n")
+      end
+
+      it "names pagy_nav only for a pagy version that ships it" do
+        lock("pagy" => "43.0.2")
+        expect(full_text).not_to include("pagy_nav", "Framework Helpers")
+
+        lock("pagy" => "9.3.4")
+        expect(full_text).to include("- **Pagy:** `pagy_nav`, `pagy_info`")
+      end
+
+      it "names nothing for a gem the lockfile does not hold" do
+        lock("rails" => "8.0.2")
+
+        expect(full_text).not_to include("Framework Helpers", "Devise", "turbo_frame_tag")
+        expect(full_text).to include("_Helpers that gems or on_load hooks add are not listed here._")
+      end
+
+      it "prints no such section booted, where the running app's names are read instead" do
+        lock("devise" => "4.9.4", "pagy" => "9.3.4")
+        allow(described_class).to receive(:booted_app?).and_return(true)
+        stub_const("ApplicationController", Class.new(ActionController::Base))
+
+        expect(full_text).not_to include("Framework Helpers", "pagy_nav", "current_member")
+      end
+    end
+
     context "when a helper's name shows up in a view only inside another name" do
       around do |example|
         Dir.mktmpdir("helper-words") do |dir|
@@ -919,7 +1001,7 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
 
     before do
       allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(@root))
-      allow(described_class).to receive(:cached_context).and_return(
+      allow(described_class).to receive(:built_context).and_return(
         controllers: { controllers: { "PostsController" => { actions: [], runtime_helper_methods: [
           { name: "current_user", reflection_only: true, label: "app/controllers/application_controller.rb:3" },
           { name: "posts_scope", reflection_only: true, label: "config/initializers/posts.rb:2" }
@@ -943,6 +1025,24 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
                                 "_(reflection only: no line the source reader parses declares it)_")
         expect(text).to include("_Helper modules that gems or on_load hooks add are not listed here; " \
                                 "the helper_method names they declare are, read from the running app._")
+      end
+    end
+
+    it "reads ApplicationController's from the running class and builds no context when none is held" do
+      with_fake_gem do |gem_dir|
+        base = Class.new(ActionController::Base) { helper_method :current_user }
+        base.class_eval("helper_method :can?\ndef can?(*); end", File.join(gem_dir, "lib/ability.rb"), 4)
+        stub_const("ApplicationController", base)
+        allow(described_class).to receive(:booted_app?).and_return(true)
+        allow(described_class).to receive(:built_context).and_call_original
+        expect(described_class).not_to receive(:cached_context)
+        expect(RailsAiContext).not_to receive(:introspect)
+
+        text = described_class.call(detail: "full").content.first[:text]
+
+        expect(text).to include("## Declared in controllers with helper_method (2)\n" \
+                                "- `current_user` (ApplicationController, `app/controllers/application_controller.rb`)\n" \
+                                "- `can?` (ApplicationController, `fake_gem-1.0/lib/ability.rb:5`) _(added by fake_gem)_\n")
       end
     end
 

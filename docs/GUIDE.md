@@ -935,7 +935,7 @@ read from the running app; Rails' own callbacks are left out.
 
 ### rails_get_helper_methods
 
-Get the app's Rails helper modules: method signatures, the view helpers controllers declare with `helper_method`, and which views call each helper. Helper modules that gems or `on_load` hooks add are not listed; on a booted app the `helper_method` names they declare are. Specify a helper for full detail, or omit to list all helpers with method counts.
+Get the app's Rails helper modules: method signatures, the view helpers controllers declare with `helper_method`, and which views call each helper. Helper modules that gems or `on_load` hooks add are not listed; on a booted app the `helper_method` names they declare are, and on the static tier `detail:"full"` names the helpers of gems the lockfile holds, checked against the locked version. Specify a helper for full detail, or omit to list all helpers with method counts.
 
 **Parameters:**
 
@@ -956,10 +956,10 @@ rails_get_helper_methods(helper: "ApplicationHelper")
   → Full detail: method signatures, included modules
 
 rails_get_helper_methods(detail: "full")
-  → All helpers with method signatures, and a note that gem helpers are not listed
+  → All helpers with method signatures; statically, the helpers of gems the lockfile holds
 ```
 
-**Returns:** Helper module listing or full detail including file path, method signatures, included modules, and (at full detail) which views reference each helper method. It names no gem's helpers: a fixed list of them goes stale when a gem renames or drops one.
+**Returns:** Helper module listing or full detail including file path, method signatures, included modules, and (at full detail) which views reference each helper method. Booted, it names no gem's helper modules. Statically, a gem's helper names print only when the lockfile holds the gem at a version that ships them, and Devise's are named by the `devise_for` scopes the routes spell.
 
 ### rails_get_service_pattern
 
