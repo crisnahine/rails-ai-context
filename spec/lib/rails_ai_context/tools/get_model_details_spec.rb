@@ -825,7 +825,11 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           model = Class.new(ApplicationRecord) { self.table_name = "posts" }
           model.define_singleton_method(:name) { "Rocket" }
           model.class_eval(body, path, 2)
-          model.class_eval("def ignite; end\ndef can_ignite?; end\ndef self.with_state; end", File.join(gem_dir, "lib/x.rb"), 1)
+          model.class_eval("def ignite; end\ndef can_ignite?; end\ndef self.with_state; end\nscope :kept, -> { all }", File.join(gem_dir, "lib/x.rb"), 1)
+          model.class_eval("def self.with_attached_photo; end\ndef method_missing(*); super; end", File.join(Gem.loaded_specs["activerecord"].full_gem_path, "lib/x.rb"), 1)
+          model.class_eval("def self.fileable; end\ndef stamped?; end", File.join(dir, "app/models/concerns/stamped.rb"), 1)
+          model.class_eval("def self.made_by_eval; end")
+          stub_const("Rocket", model)
           details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
           described_class.reset_cache!
           allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
@@ -834,10 +838,39 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           text = described_class.call(model: "Rocket").content.first[:text]
 
           expect(text).to include("## Key instance methods\n- `summary`\n",
-                                  "## Instance methods reflection reports beyond the source\n- `can_ignite?`\n- `ignite`\n",
+                                  "## Instance methods reflection reports beyond the source\n- `can_ignite?`, `ignite` _(added by fake_gem)_\n" \
+                                  "- `stamped?` _(reflection only: no line the source reader parses declares it)_",
                                   "## Class methods\n- `launch_all`\n",
-                                  "## Class methods reflection reports beyond the source\n- `with_state`\n")
-          expect(text).not_to include("- `comments`", "- `summary`\n- `can_ignite?`")
+                                  "## Class methods reflection reports beyond the source\n- `fileable` _(reflection only: no line the source reader parses declares it)_\n" \
+                                  "- `with_state` _(added by fake_gem)_\n")
+          expect(text).to include("- `kept` _(reflection only")
+          expect(text).not_to include("- `comments`", "- `summary`\n- `can_ignite?`", "with_attached_photo", "method_missing", "made_by_eval", "`kept`, ")
+        end
+      end
+    end
+
+    it "caps the methods beyond the source and counts them, one line per gem" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          path = File.join(dir, "app", "models", "rocket.rb")
+          FileUtils.mkdir_p(File.dirname(path))
+          File.write(path, "class Rocket < ApplicationRecord\n  def summary; end\nend\n")
+          model = Class.new(ApplicationRecord) { self.table_name = "posts" }
+          model.define_singleton_method(:name) { "Rocket" }
+          model.class_eval("def summary; end", path, 2)
+          model.class_eval((1..30).map { |i| "def gem_made_#{i.to_s.rjust(2, "0")}; end" }.join("\n"), File.join(gem_dir, "lib/x.rb"), 1)
+          stub_const("Rocket", model)
+          details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
+          described_class.reset_cache!
+          allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
+          allow(described_class).to receive(:cached_context).and_return(models: { "Rocket" => details })
+
+          section = described_class.call(model: "Rocket").content.first[:text][/## Instance methods reflection reports beyond the source.*?(?=\n\n)/m]
+
+          expect(section.lines.first).to match(/\(25 of \d+\)/)
+          expect(section.lines.size).to eq(2)
+          expect(section.scan("`gem_made_").size).to eq(25)
+          expect(section).to end_with("`gem_made_25` _(added by fake_gem)_")
         end
       end
     end
@@ -1645,7 +1678,8 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
       text = described_class.call(model: "Widget", detail: "full").content.first[:text]
 
       expect(text).to include(
-        "[UNAVAILABLE] 1 concern not read for macros no registry records: Discard::Model"
+        "[UNAVAILABLE] 1 concern not read: Discard::Model. What the running class holds from it (associations, validations, " \
+        "callbacks, scopes and methods) is in this answer; anything else it adds is not read."
       )
     end
   end
@@ -1682,6 +1716,7 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
           File.write(File.join(root, relative), body)
         end
+        @root = root
         @models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call
         example.run
       end
@@ -1715,8 +1750,31 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
       allow(RailsAiContext).to receive(:static_tier?).and_return(false)
 
       text = text_for("PtRec")
-      expect(text).to include("[UNAVAILABLE] 1 class macro not read for macros no registry records: `has_paper_trail` (line 2)")
-      expect(text).not_to include("scopes, callbacks")
+      expect(text).to include("[UNAVAILABLE] 1 class macro listed as written: `has_paper_trail` (line 2). What the running class holds " \
+                              "from it (associations, validations, callbacks, scopes and methods) is in this answer; anything else it adds is not read.")
+      expect(text).not_to include("no registry records")
+    end
+
+    it "counts every unread call once, in the Macros section or not, on both tiers" do
+      File.write(File.join(@root, "app/models/pt_rec.rb"), "class PtRec < ApplicationRecord\n  has_paper_trail\n  rolify\nend\n")
+      models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(@root)).static_call
+      allow(described_class).to receive(:cached_context).and_return(models: models)
+
+      expect(text_for("PtRec")).to include("[UNAVAILABLE] 2 class macros not read: `has_paper_trail` (line 2), `rolify` (line 3)\n")
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+      expect(text_for("PtRec")).to include("[UNAVAILABLE] 2 class macros listed as written: `has_paper_trail` (line 2), `rolify` (line 3). " \
+                                           "What the running class holds from them", "anything else they add is not read.")
+      expect(text_for("PtRec")).to include("## Other class macros\n_[UNAVAILABLE] As written; what each adds beyond what this answer lists is not read._\n- `rolify` (line 3)")
+    end
+
+    it "does not call a macro unread for the validations the static read expands from it" do
+      File.write(File.join(@root, "app/models/member.rb"), "class Member < ApplicationRecord\n  devise :database_authenticatable, :validatable\nend\n")
+      models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(@root)).static_call
+      allow(described_class).to receive(:cached_context).and_return(models: models)
+
+      text = text_for("Member")
+      expect(text).to include("[UNAVAILABLE] 1 class macro not read: `devise` (line 2; its validations are read and tagged below)",
+                              "_(added by devise :validatable)_")
     end
   end
 
@@ -1838,7 +1896,8 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
       text = described_class.call(model: "Article", detail: "full").content.first[:text]
 
       expect(text).to include(
-        "[UNAVAILABLE] 1 base class not read for macros no registry records: Post"
+        "[UNAVAILABLE] 1 base class not read: Post. What the running class holds from it (associations, validations, " \
+        "callbacks, scopes and methods) is in this answer; anything else it adds is not read."
       )
     end
   end

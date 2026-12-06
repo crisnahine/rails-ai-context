@@ -143,13 +143,55 @@ module RailsAiContext
       end
 
       # The list the model's file defines; booted, the count reflection reports and the names it holds beyond the file.
-      private_class_method def self.source_method_sections(source, reflected_names, kind:, reflected:, model:, beyond: kind)
+      # @param locate [Proc, nil] a name's `source_location` on the running class, nil when there is no class to ask
+      private_class_method def self.source_method_sections(source, reflected_names, kind:, reflected:, model:, beyond: kind, locate: nil)
         return method_section(source, kind: kind) if RailsAiContext.static_tier?
 
         own = source.map { |sig| sig[/\A[^(\s]+/] }
-        extra = reflected_names.reject { |m| own.include?(m) }
+        groups = origin_groups(reflected_names.reject { |m| own.include?(m) }, locate)
         lines = method_section(source, kind: kind, reflected: reflected, model: model)
-        extra.any? ? lines + method_section(extra, kind: "#{beyond} reflection reports beyond the source") : lines
+        groups.any? ? lines + beyond_section(groups, "#{beyond} reflection reports beyond the source") : lines
+      end
+
+      # The names a gem or the app's own files define, grouped by who defined them; Rails' own and an unreadable place's left out.
+      private_class_method def self.origin_groups(names, locate)
+        return {} unless locate
+
+        root = rails_app.root.to_s
+        names.each_with_object({}) do |name, groups|
+          origin = RuntimeOrigin.of(locate.call(name), root)
+          next unless origin.is_a?(Hash)
+
+          (groups[origin[:added_by] ? { added_by: origin[:added_by] } : { reflection_only: true }] ||= []) << name
+        end
+      end
+
+      # One line per origin, the page's cap counted across them.
+      private_class_method def self.beyond_section(groups, kind)
+        total = groups.values.sum(&:size)
+        left = PAGE_METHOD_CAP
+        rows = groups.filter_map do |origin, names|
+          shown = names.first(left)
+          left -= shown.size
+          "- #{shown.map { |m| "`#{m}`" }.join(', ')}#{Serializers::SectionFacts.origin_tag(origin)}" if shown.any?
+        end
+        [ "", total > PAGE_METHOD_CAP ? "## #{kind} (#{PAGE_METHOD_CAP} of #{total})" : "## #{kind}", *rows ]
+      end
+
+      # The running model class, read without loading anything; nil on the static tier.
+      private_class_method def self.live_model(name)
+        return nil if RailsAiContext.static_tier? || !defined?(ActiveRecord::Base)
+
+        klass = Introspectors::EagerLoad.constant(name)
+        klass if klass.is_a?(Class) && klass < ActiveRecord::Base
+      end
+
+      private_class_method def self.locator(klass, reader)
+        klass && lambda do |name|
+          klass.public_send(reader, name).source_location
+        rescue NameError
+          nil
+        end
       end
 
       private_class_method def self.sti_line(sti)
@@ -197,9 +239,7 @@ module RailsAiContext
         # all, so this stands outside that section.
         bases_unread = data[:bases_unread]
         lines << unread_bases_line(bases_unread) if bases_unread&.any?
-        if (macros = NegativeClaim.macros(macros_unread: Array(data[:macros_unread]) - other_macros(data))).any?
-          lines << "#{Confidence::UNAVAILABLE} #{count_phrase(macros.size, "class macro")} not read#{unread_gap_label}: #{macros.join(', ')}"
-        end
+        lines << unread_macros_line(data) if Array(data[:macros_unread]).any?
         if (patches = data[:patches_unread])&.any?
           lines << "#{Confidence::UNAVAILABLE} #{count_phrase(patches.size, "patch module")} not read, so what " \
                    "#{patches.one? ? "it adds" : "they add"} to #{name} is missing here: #{patches.join(', ')}"
@@ -469,7 +509,8 @@ module RailsAiContext
           lines.concat(macro_lines)
         end
         if (other = other_macros(data)).any?
-          lines << "" << "## Other class macros" << "_#{Confidence::UNAVAILABLE} As written; what each adds#{unread_gap_label} is not read._"
+          beyond = RailsAiContext.static_tier? ? "" : " beyond what this answer lists"
+          lines << "" << "## Other class macros" << "_#{Confidence::UNAVAILABLE} As written; what each adds#{beyond} is not read._"
           other.each { |call| lines << "- `#{call[:text]}` (#{call[:file] ? "#{call[:file]}:#{call[:line]}" : "line #{call[:line]}"})" }
         end
 
@@ -566,12 +607,13 @@ module RailsAiContext
         end
 
         # Class methods - only show methods defined in the actual model file
+        klass = live_model(name)
         source_class_methods = extract_source_class_methods(name)
         # Fallback: filter obvious framework methods
         app_class_methods = Array(data[:class_methods]).reject { |m| m.match?(/\A(find_for_|find_or_|devise_|new_with_session|http_auth|params_auth|case_insensitive|expire_all|extend_remember|strip_whitespace|email_regexp|omniauth_providers)/) }
         if source_class_methods&.any?
           lines.concat(source_method_sections(source_class_methods, app_class_methods, kind: "Class methods",
-            reflected: [ data[:class_method_count], "class method", OWN_SOURCE ], model: name))
+            reflected: [ data[:class_method_count], "class method", OWN_SOURCE ], model: name, locate: locator(klass, :method)))
         elsif app_class_methods.any?
           lines.concat(method_section(app_class_methods, kind: "Class methods",
             reflected: [ data[:class_method_count], "class method", "this list is what the payload carries, minus framework ones" ], model: name))
@@ -590,7 +632,7 @@ module RailsAiContext
         filtered = Array(data[:instance_methods]).reject { |m| assoc_names.include?(m) || m.end_with?("=") }
         if source_instance_methods&.any?
           lines.concat(source_method_sections(source_instance_methods, filtered, kind: "Key instance methods", beyond: "Instance methods",
-            reflected: [ data[:instance_method_count], "instance method", OWN_SOURCE ], model: name))
+            reflected: [ data[:instance_method_count], "instance method", OWN_SOURCE ], model: name, locate: locator(klass, :instance_method)))
         elsif filtered.any?
           lines.concat(method_section(filtered, kind: "Key instance methods",
             reflected: [ data[:instance_method_count], "instance method", "this list is what the payload carries, minus association and writer methods" ], model: name))
@@ -735,7 +777,7 @@ module RailsAiContext
       # what an unread file costs.
       private_class_method def self.unread_concerns_line(unread)
         "#{RailsAiContext::Confidence::UNAVAILABLE} #{count_phrase(unread.size, "concern")} " \
-          "not read#{unread_gap_label}: #{unread.join(', ')}"
+          "not read: #{unread.join(', ')}#{booted_reach(unread.one?)}"
       end
 
       # Reflection inherits associations, validations and enums onto the child,
@@ -746,7 +788,7 @@ module RailsAiContext
       private_class_method def self.unread_bases_line(unread)
         tail = RailsAiContext.static_tier? ? ". The static tier cannot follow the chain past a file it could not read" : ""
         "#{RailsAiContext::Confidence::UNAVAILABLE} #{count_phrase(unread.size, "base class")} " \
-          "not read#{unread_gap_label}: #{unread.join(', ')}#{tail}"
+          "not read: #{unread.join(', ')}#{tail}#{booted_reach(unread.one?)}"
       end
 
       # The unread class-body calls neither the Macros section nor a state machine section shows.
@@ -756,9 +798,26 @@ module RailsAiContext
         Array(data[:macros_unread]).reject { |call| shown.include?(call[:name]) }
       end
 
-      # Booted, reflection and the running class's registries answer everything but a macro no registry records.
-      private_class_method def self.unread_gap_label
-        RailsAiContext.static_tier? ? "" : " for macros no registry records"
+      # Every class-body call no reader expanded, counted once. Static, a call whose validations the read expands
+      # says so; booted, what the running class holds from them is in the answer.
+      private_class_method def self.unread_macros_line(data)
+        calls = Array(data[:macros_unread])
+        phrase = count_phrase(calls.size, "class macro")
+        return "#{Confidence::UNAVAILABLE} #{phrase} listed as written: #{NegativeClaim.macros(data).join(', ')}#{booted_reach(calls.one?)}" unless RailsAiContext.static_tier?
+
+        expanded = Array(data[:validations]).filter_map { |v| v[:added_by].to_s[/\A\w+/] if v.is_a?(Hash) }
+        names = calls.zip(NegativeClaim.macros(data)).map do |call, text|
+          expanded.include?(call[:name]) ? text.sub(/\)\z/, "; its validations are read and tagged below)") : text
+        end
+        "#{Confidence::UNAVAILABLE} #{phrase} not read: #{names.join(', ')}"
+      end
+
+      # Booted, the running class holds what an unread call or file adds; only the rest goes unread.
+      private_class_method def self.booted_reach(one)
+        return "" if RailsAiContext.static_tier?
+
+        ". What the running class holds from #{one ? "it" : "them"} (associations, validations, callbacks, scopes and methods) " \
+          "is in this answer; anything else #{one ? "it adds" : "they add"} is not read."
       end
 
       # Public method names from a concern's source file

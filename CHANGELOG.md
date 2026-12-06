@@ -34,10 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column, names the macro beside a callback method it cannot find, and says
   how many dynamic route constructs the static read left out.
   `rails_get_callbacks` names the macro where it said "No callbacks defined",
-  and its listing names the models that have one. `rails_get_model_details`
-  names the calls, and a `class_eval` string in the model's own file no
-  longer reads as a gem. `rails_dependency_graph` and
-  `rails_migration_advisor` name them too, and `rails_get_controllers` says
+  and its listing names the models that have one, ten by name and the rest
+  counted. `rails_get_model_details` names every such call once, with one
+  count, and says when the static read expanded its validations
+  (`devise :validatable`); a `class_eval` string in the model's own file no
+  longer reads as a gem. `rails_dependency_graph` says any of the macros it
+  names may add associations, and `rails_migration_advisor` names them too, and `rails_get_controllers` says
   that a gem's or an `on_load` hook's filters are read only with the app
   booted, in the `ApplicationController` answer too. `rails_get_callbacks`
   shows a callback name built by interpolation as written and says it is
@@ -131,7 +133,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   method lives in Active Record's own file, and a macro's registry keeps no
   file. A gem's block callback is named by its `file:line` inside the gem,
   callbacks sit where Rails runs them, and a loop's interpolated callback
-  name lists the names it made. What Rails adds itself (including the scopes
+  name lists the names it made. The `rails_get_callbacks` listing prints the
+  callbacks a gem adds alike to several models once, at the end under the
+  gem, and each of those models says how many it holds from that gem. What Rails adds itself (including the scopes
   Active Storage, Action Text and `delegated_type` make from a line the
   source declares), the `validate` chain, and anything from outside the app
   and its gems are left out. A gem's scope moves from Class methods to
@@ -144,10 +148,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported again on a booted app; a method every object has, such as
   Kernel's `format`, does not count as the model's. `rails_get_model_details`
   says how many methods reflection reports for a model whose file defines
-  some, and lists the names the running class holds beyond the file. An
-  unread class macro, concern or base class no longer reads as leaving scopes
-  and callbacks unread, only the macros no registry records. The
-  static tier's answers do not change.
+  some, and lists the names a gem or the app defines beyond the file, one
+  line per gem tagged with it; Rails' own methods are left out. An unread
+  class macro is listed as written, and an unread class macro, concern or
+  base class says that what the running class holds from it is in the
+  answer and only the rest is not read. The static tier's answers change
+  only where this entry says so.
 - **A booted controller answer reads its actions, rescue handlers and
   `helper_method` names from the running class, not only the source.** An
   action a `define_method` loop, a gem's `class_eval` or an `inherited` hook

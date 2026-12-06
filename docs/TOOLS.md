@@ -229,9 +229,15 @@ Concerns as `[UNAVAILABLE]` rather than dropped. A class-body call no reader
 expands, such as a gem macro (`rolify`, `paginates_per 25`) or a
 `class_eval` string, is listed under "Other class macros" as written, with its
 line and its arguments redacted, so `enumerize :status, in: %w[a b]` shows its
-values. What such a call adds is not read. A gem macro the Macros section
-already lists (`has_paper_trail`, `monetize`) is named as `[UNAVAILABLE]` with
-its line instead, so no call shows twice. On the static tier a model with no declared
+values. What such a call adds is not read. The `[UNAVAILABLE]` line under the
+title names every such call once, with its line and one count, a gem macro the
+Macros section lists (`has_paper_trail`, `monetize`) included. On the static
+tier a call whose validations the read expands (`devise :validatable`) says
+its validations are read. On a booted app the line says the calls are listed
+as written, that what the running class holds from them (associations,
+validations, callbacks, scopes and methods) is in the answer, and that
+anything else they add is not read; an unread concern or base class says the
+same. On the static tier a model with no declared
 associations says that such a call may add some, in place of the general
 note about gems.
 
@@ -249,7 +255,11 @@ gem. What Rails adds itself (autosave, `dependent:`, `touch:`, and the scopes
 Active Storage, Action Text and `delegated_type` make from a line the source
 declares) is left out, and so is anything from outside the app and its gems.
 A method list read from the model's file also says how many methods the
-running class reports, and lists the names it holds beyond the file.
+running class reports, and lists the names a gem or the app defines beyond
+the file, read off each method's `source_location`: one line per gem, tagged
+with it, and the app's tagged `reflection only`, 25 names at most. Rails' own
+methods (`with_attached_*`, `has_secure_password`'s finders) and any from
+outside the app and its gems are left out.
 
 ### `rails_get_callbacks`
 
@@ -282,9 +292,14 @@ with the gem that added it or as read from the running app. A gem's
 `after_commit`. A loop's `before_save :"norm_#{n}"` lists the names it made.
 Rails' own callbacks (autosave, `dependent:`, `touch:`, Active Storage), the
 `validate` chain, anything from outside the app and its gems, and a parent
-model's gem callbacks on its subclass are left out. On the static tier, "No callbacks defined" names any class-body call no reader
+model's gem callbacks on its subclass are left out. In the listing (no
+`model`), the callbacks a gem adds alike to several models print once, in a
+section at the end under the gem's name, and each of those models says
+"Also 7 callbacks added by paper_trail"; a model whose set from the gem
+differs keeps its own lines, and `model:` keeps the full tagged list. On the static tier, "No callbacks defined" names any class-body call no reader
 expanded (`has_paper_trail` (line 2)), and the listing ends with the models
-that have one, since their callbacks may be missing.
+that have one, ten by name and the rest counted, since their callbacks may be
+missing.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -777,7 +792,7 @@ Model association graph in Mermaid or text format.
 | `show_cycles` | boolean | `false` | List circular dependencies: chains of foreign keys that lead back to the model they start from, through another |
 | `show_sti` | boolean | `false` | Show Single Table Inheritance hierarchies |
 
-The graph is capped at 50 nodes, with or without `model`, and says so when it cuts. On the static tier it names the models in the graph that call a class macro no reader expands, since the associations such a macro adds are not drawn.
+The graph is capped at 50 nodes, with or without `model`, and says so when it cuts. On the static tier it names the models in the graph that call a class macro no reader expands, ten by name and the rest counted, and says any of those macros may add associations the graph does not draw.
 
 A polymorphic `belongs_to` lists the models that implement it, the ones that declare `as:` for it. A cycle follows foreign keys, one edge per key from the table that holds it: a `belongs_to` and the `has_many` or `has_one` at its other end are one key, so two models joined both ways are not a cycle, and neither is a key to the model's own table. With `show_cycles` and no cycle, the answer says none.
 

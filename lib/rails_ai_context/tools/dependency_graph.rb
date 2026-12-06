@@ -201,9 +201,6 @@ module RailsAiContext
           value&.to_s&.delete_prefix(":")
         end
 
-        # How many of them the note spells out before it counts the rest.
-        UNRESOLVED_NAMED = 10
-
         def extract_subgraph(graph, center, depth)
           visited = Set.new
           queue = [ [ center, 0 ] ]
@@ -488,16 +485,13 @@ module RailsAiContext
 
         # Both a node cap and a model whose reflections could not be read
         # used to leave the graph looking complete.
-        def named_list(listed)
-          shown = listed.first(UNRESOLVED_NAMED)
-          listed.size > shown.size ? "#{shown.join(', ')} and #{listed.size - shown.size} more" : shown.join(", ")
-        end
+        def named_list(listed) = NegativeClaim.named(listed)
 
         def truncation_notes(graph, total_nodes, skipped, total_edges = nil, unresolved = {}, drawn: nil, focused: false, macros: {})
           notes = []
           if macros.any?
             notes << ""
-            notes << "_Associations a class macro adds are not read here: #{named_list(macros.map { |model, found| "#{model} (#{found.join(', ')})" })}._"
+            notes << "_Class macros not read here, any of which may add associations: #{named_list(macros.map { |model, found| "#{model} (#{found.join(', ')})" })}._"
           end
           computed = unresolved.flat_map { |model, names| names.grep(String).map { |n| "#{model}##{n}" } }.sort
           if computed.any?

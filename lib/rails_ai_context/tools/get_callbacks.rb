@@ -205,6 +205,8 @@ module RailsAiContext
         lines = [ "# Model Callbacks (#{count_phrase(models_with_callbacks.size, "model")})", "" ]
         # By name within a count, so a model gaining a callback moves only its own section.
         by_count = models_with_callbacks.sort_by { |name, data| [ -data[:callbacks].values.flatten.size, name.to_s ] }
+        shared = detail == "summary" ? {} : shared_gem_sets(by_count)
+        collapsed = ->(name, data, type, index) { shared.dig(callback_origin(data, type, index)&.dig(:added_by), :models)&.include?(name) }
 
         case detail
         when "summary"
@@ -224,10 +226,12 @@ module RailsAiContext
             ordered = order_callbacks(data[:callbacks])
             lines << "## #{name}"
             ordered.each do |type, methods|
-              lines << "- **#{callback_type_label(type)}** → #{format_targets(methods, data, type)}"
+              kept = methods.each_index.reject { |index| collapsed.call(name, data, type, index) }
+              lines << "- **#{callback_type_label(type)}** → #{format_targets(methods, data, type, kept)}" if kept.any?
             end
-            lines.concat(association_list(data)) << ""
+            lines.concat(shared_notes(name, shared)).concat(association_list(data)) << ""
           end
+          lines.concat(shared_section(shared))
           lines << "_Use `model:\"Name\"` with `detail:\"full\"` for callback source code._"
 
         when "full"
@@ -236,6 +240,8 @@ module RailsAiContext
             lines << "## #{name}"
             ordered.each do |type, methods|
               methods.each_with_index do |method_name, index|
+                next if collapsed.call(name, data, type, index)
+
                 origin = callback_origin(data, type, index)
                 source = callback_source(name, method_name, data, ctx, type, index) unless origin
                 if source
@@ -247,8 +253,9 @@ module RailsAiContext
                 end
               end
             end
-            lines.concat(association_list(data)) << ""
+            lines.concat(shared_notes(name, shared)).concat(association_list(data)) << ""
           end
+          lines.concat(shared_section(shared))
         end
 
         unread = models_with_callbacks.select { |_, data| data[:commit_order_unread] }.keys
@@ -258,6 +265,45 @@ module RailsAiContext
         lines << "" << built if built
         lines << "" << unread_note if unread_note
         text_response(lines.join("\n"))
+      end
+
+      # Per gem, the set of callbacks most models hold from it, when more than one holds it: { gem => { set:, models: } }.
+      private_class_method def self.shared_gem_sets(models)
+        by_gem = Hash.new { |h, gem| h[gem] = Hash.new { |sets, set| sets[set] = [] } }
+        models.each do |name, data|
+          gem_callbacks(data).group_by { |entry| entry.last[:added_by] }.each { |gem, set| by_gem[gem][set] << name }
+        end
+        by_gem.filter_map do |gem, sets|
+          set, holders = sets.max_by { |_, names| names.size }
+          [ gem, { set: set, models: holders } ] if holders.size > 1
+        end.to_h
+      end
+
+      private_class_method def self.gem_callbacks(data)
+        order_callbacks(data[:callbacks]).flat_map do |type, methods|
+          methods.each_index.filter_map do |index|
+            origin = callback_origin(data, type, index)
+            [ type, methods[index].to_s, origin ] if origin.is_a?(Hash) && origin[:added_by]
+          end
+        end
+      end
+
+      private_class_method def self.shared_notes(name, shared)
+        shared.filter_map do |gem, found|
+          "- _Also #{count_phrase(found[:set].size, "callback")} added by #{gem}, listed once at the end._" if found[:models].include?(name)
+        end
+      end
+
+      private_class_method def self.shared_section(shared)
+        return [] if shared.empty?
+
+        lines = [ "## Callbacks a gem adds to several models", "" ]
+        shared.each do |gem, found|
+          lines << "### #{gem} (#{count_phrase(found[:models].size, "model")})"
+          found[:set].each { |type, method, origin| lines << "- **#{callback_type_label(type)}** → `#{callback_target(method)}`#{origin_place(origin, method)}" }
+          lines << ""
+        end
+        lines
       end
 
       INTERPOLATED_NAME = /\A:?"[^"]*#\{/
@@ -277,7 +323,7 @@ module RailsAiContext
           macros = data.is_a?(Hash) ? NegativeClaim.macros(data) : []
           "#{name} (#{macros.join(', ')})" if macros.any?
         end
-        "_Not read here, so their callbacks may be missing: #{named.join(', ')}._" if named.any?
+        "_Not read here, so their callbacks may be missing: #{NegativeClaim.named(named)}._" if named.any?
       end
 
       private_class_method def self.order_callbacks(callbacks)
@@ -352,10 +398,10 @@ module RailsAiContext
       end
 
       # The conditions and origins arrive in step with the names, one entry per callback.
-      private_class_method def self.format_targets(methods, data = nil, type = nil)
+      private_class_method def self.format_targets(methods, data = nil, type = nil, indices = methods.each_index)
         per_type = Array(((data && data[:callback_conditions]) || {})[type.to_s])
-        methods.each_with_index.map do |m, i|
-          "`#{callback_target(m.to_s)}`#{callback_condition_tail(per_type[i])}#{Serializers::SectionFacts.origin_tag(callback_origin(data, type, i))}"
+        indices.map do |i|
+          "`#{callback_target(methods[i].to_s)}`#{callback_condition_tail(per_type[i])}#{Serializers::SectionFacts.origin_tag(callback_origin(data, type, i))}"
         end.join(", ")
       end
 

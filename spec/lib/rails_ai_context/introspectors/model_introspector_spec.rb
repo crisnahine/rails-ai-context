@@ -7894,6 +7894,18 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    it "lists nothing for a first-party registry entry the model's source declares" do
+      serialize = ActiveRecord.version >= Gem::Version.new("7.1") ? "serialize :body, coder: JSON" : "serialize :body, JSON"
+      declared = [ "encrypts :title", "store_accessor :body, :theme", "alias_attribute :headline, :title", "attribute :draft_note, :string",
+                   serialize, "attr_readonly :canonical_url" ]
+      declared << "normalizes :title, with: ->(t) { t.strip }" if ApplicationRecord.respond_to?(:normalizes)
+      declared.each_with_index do |line, i|
+        Dir.mktmpdir do |dir|
+          expect(reflected_macros(dir, "Declared#{i}", "  #{line}\n", "true")).to be_nil, line
+        end
+      end
+    end
+
     it "lists encrypts that runtime code adds" do
       Dir.mktmpdir do |dir|
         expect(reflected_macros(dir, "Secret", "", "encrypts :title")).to eq([ { text: "encrypts :title", reflection_only: true } ])

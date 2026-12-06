@@ -94,6 +94,16 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
       expect(text_for(detail: "standard")).to include("## Saver")
       expect(text_for(detail: "standard")).to include("_Not read here, so their callbacks may be missing: PtRec (`has_paper_trail` (line 2))._")
     end
+
+    it "names ten such models and counts the rest" do
+      (1..11).each { |i| File.write(File.join(@dir, "app/models/pt#{i}.rb"), "class Pt#{i} < ApplicationRecord\n  has_paper_trail\nend\n") }
+      @models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(@dir)).static_call
+      allow(described_class).to receive(:cached_context).and_return(models: @models)
+
+      note = text_for(detail: "standard")[/_Not read here.*/]
+      expect(note).to end_with(" and 2 more._")
+      expect(note.scan("has_paper_trail").size).to eq(10)
+    end
   end
 
   # Paperclip's has_attached_file defines file_validate and post_process with define_model_callbacks.
@@ -158,6 +168,28 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
           expect(listing).to include("# Model Callbacks (1 model)", "- **before_save** → `fake_gem-1.0/lib/x.rb:9` _(added by fake_gem)_")
         end
       end
+    end
+
+    it "prints a gem's set once at the end of the listing when several models hold the same set, and keeps a different set on its model" do
+      gem = ->(line) { { added_by: "fake_gem", label: "fake_gem-1.0/lib/x.rb:#{line}" } }
+      set = lambda do |own = []|
+        { callbacks: { "before_save" => [ "fake_gem-1.0/lib/x.rb:9", *own ], "after_create" => [ "record_create" ] },
+          callback_origins: { "before_save" => [ gem.call(9), *own.map { nil } ], "after_create" => [ gem.call(7) ] } }
+      end
+      differs = { callbacks: { "before_save" => [ "fake_gem-1.0/lib/x.rb:9" ] }, callback_origins: { "before_save" => [ gem.call(9) ] } }
+      allow(described_class).to receive(:cached_context).and_return(models: { "Saver" => set.call([ "stamp" ]), "Only" => set.call, "Other" => set.call, "Differs" => differs })
+
+      %w[standard full].each do |detail|
+        text = described_class.call(detail: detail).content.first[:text]
+
+        expect(text).to include("# Model Callbacks (4 models)", "## Only\n- _Also 2 callbacks added by fake_gem, listed once at the end._")
+        expect(text).to include("## Differs\n- **before_save** → `fake_gem-1.0/lib/x.rb:9` _(added by fake_gem)_")
+        expect(text).to match(/## Saver\n- \*\*before_save\*\* → `:?stamp`\n- _Also 2 callbacks added by fake_gem, listed once at the end\._/)
+        expect(text).to include("## Callbacks a gem adds to several models\n\n### fake_gem (3 models)\n" \
+                                "- **before_save** → `fake_gem-1.0/lib/x.rb:9`\n- **after_create** → `:record_create` (fake_gem-1.0/lib/x.rb:7)")
+        expect(text.scan("fake_gem-1.0/lib/x.rb:7").size).to eq(1)
+      end
+      expect(described_class.call(model: "Only").content.first[:text]).to include("`:record_create` _(added by fake_gem)_")
     end
   end
 

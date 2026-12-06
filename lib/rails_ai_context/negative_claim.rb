@@ -14,6 +14,15 @@ module RailsAiContext
       ", but #{names.join(', ')} #{count == 1 ? 'is' : 'are'} not read here (#{why})"
     end
 
+    # How many names a note spells out before it counts the rest.
+    NAMED = 10
+
+    # @return [String] "A, B and 3 more"
+    def named(listed)
+      shown = listed.first(NAMED)
+      listed.size > shown.size ? "#{shown.join(', ')} and #{listed.size - shown.size} more" : shown.join(", ")
+    end
+
     # @param record [Hash] a model record from ModelIntrospector
     # @return [Array<String>] each class-body call no reader expanded, as "`monetize` (line 2)"
     def macros(record)
