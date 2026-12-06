@@ -1686,6 +1686,44 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       expect(text).to eq(gone)
     end
 
+    it "keeps the hedge when the booted class answers through action_missing" do
+      catcher = Module.new { def action_missing(*); end }
+      stub_const("MetaController", Class.new(ActionController::Base) { %w[alpha beta].each { |a| define_method(a) { head :ok } } }.include(catcher))
+
+      expect(warnings_for(%w[alpha beta], include: "  include Pundit::Authorization\n")).to eq(
+        "routes to gone have no method in MetaController's own sources or ancestors and no template, " \
+        "but Pundit::Authorization is not read here (a gem or unread ancestor may define them)"
+      )
+    end
+
+    it "makes no finding for an action the booted class renders from a template in one of its view paths" do
+      Dir.mktmpdir do |views|
+        FileUtils.mkdir_p(File.join(views, "meta"))
+        File.write(File.join(views, "meta/gone.html.erb"), "")
+        stub_const("MetaController", Class.new(ActionController::Base) { prepend_view_path(views) })
+
+        expect(warnings_for(%w[alpha beta], include: "  include Pundit::Authorization\n")).to eq("")
+      end
+    end
+
+    it "makes no finding for an action with a template in the app's views" do
+      stub_const("MetaController", Class.new(ActionController::Base))
+      with_app_file("app/controllers/meta_controller.rb", "class MetaController < ApplicationController\n  include Pundit::Authorization\nend\n") do |file, path|
+        root = path.delete_suffix(file)
+        File.write(File.join(root, "app/controllers/application_controller.rb"), "class ApplicationController < ActionController::Base\nend\n")
+        FileUtils.mkdir_p(File.join(root, "app/views/meta"))
+        File.write(File.join(root, "app/views/meta/gone.html.erb"), "")
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+        allow(described_class).to receive(:cached_context).and_return({
+          routes: { by_controller: { "meta" => [ { verb: "GET", path: "/meta/gone", action: "gone" } ] } },
+          controllers: { controllers: { "MetaController" => { actions: [], file: file } } },
+          schema: { tables: {} }, models: {}
+        })
+
+        expect(described_class.check_rails_semantics(file, path)).to eq([])
+      end
+    end
+
     it "keeps the hedge on the static tier beside an unread module" do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
 

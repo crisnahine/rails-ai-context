@@ -46,7 +46,8 @@ module RailsAiContext
           result[name] = details
         end
 
-        { controllers: resolve_aliases(inherit_class_declarations(fill_inherited_actions(inherit_api_controller(result)))) }
+        { controllers: resolve_aliases(inherit_class_declarations(fill_inherited_actions(inherit_api_controller(result)))),
+          base_as_written: @base_as_written }.compact
       end
 
       # Static tier: every controller goes through the source-only extractor;
@@ -68,6 +69,7 @@ module RailsAiContext
         unread = Pathname.new(engine).relative_path_from(Pathname.new(File.expand_path(root))).to_s if engine
         {
           controllers: resolve_aliases(inherit_class_declarations(fill_inherited_actions(inherit_api_controller(result)))),
+          base_as_written: @base_as_written,
           note: "Parsed statically from app/controllers (app not booted)#{"; the engine at #{unread} is not read unbooted" if unread}",
           unread_engine: unread
         }.compact
@@ -204,6 +206,7 @@ module RailsAiContext
           links, = ControllerSettings.lineage(result, name, app.root.to_s)
           lineage = links.reverse.filter_map do |link, entry, source|
             declared = entry ? own[link] : base_class_declarations(source, link)
+            base_as_written(link, declared) unless entry
             [ link, declared ] if declared
           end
           formats = lineage.each_with_object(Set.new) { |(_, declared), set| fold_formats(set, declared[:formats]) }
@@ -218,14 +221,24 @@ module RailsAiContext
         result
       end
 
+      # A base the listing leaves out, ApplicationController among them, keeps its as-written calls here.
+      def base_as_written(name, declared)
+        written = Array(declared&.dig(:strong_params)).select { |sp| sp[:as_written] }
+        (@base_as_written ||= {})[name] = written if written.any?
+      end
+
       # The controller's strong params and each ancestor's that no nearer owner redefines.
       def inherited_strong_params(links)
         owners = method_lookup(links)
         facts = owners.map(&:last)
+        parents = links.drop(1).map(&:first)
+        inherited = owners.index { |owner, _| parents.include?(owner) } || owners.size
         nearer = Set.new
         lineage_strong_params(facts).each_with_index.each_with_object({}) do |(strong, index), by_name|
           facts[index][:order].each do |name|
             next unless strong.key?(name) && !nearer.include?(name)
+            # A call kept as written stays on the class that makes it; listed on each child it read as theirs.
+            next if index >= inherited && strong[name][:as_written]
 
             by_name[name] ||= owners[index].first == links.first&.first ? strong[name] : strong[name].merge(from: owners[index].first)
           end

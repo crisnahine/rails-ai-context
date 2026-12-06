@@ -1837,16 +1837,48 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
         }
       end
 
-      it "is listed as written, its secrets filtered, with its method and line, on ApplicationController and below it" do
+      it "is listed as written, its secrets filtered, with its method and line, on ApplicationController alone" do
         base = answer_for(files, controller: "ApplicationController")
         child = answer_for(files, controller: "PostsController", detail: "full")
+        action = answer_for(files, controller: "PostsController", action: "index")
 
         expect(base).to include("## Strong Params\n- `configure_permitted_parameters` shown as written, what it permits is not expanded: " \
                                 "line 7 `devise_parameter_sanitizer.permit(:sign_up, keys: [:name])`; " \
                                 "line 8 `devise_parameter_sanitizer.permit(:account_update, keys: [:name], token: \"[FILTERED]\")`")
-        expect(child).to include("## Strong Params\n- `configure_permitted_parameters` _(from ApplicationController)_ shown as written, " \
-                                 "what it permits is not expanded: line 7 `devise_parameter_sanitizer.permit(:sign_up, keys: [:name])`")
+        expect(child + action).not_to include("configure_permitted_parameters` ", "shown as written", "Strong Params")
         expect(base + child).not_to include("q1q1")
+      end
+
+      it "stays on a controller that includes the module making the call" do
+        text = answer_for({ "app/controllers/concerns/signup_permits.rb" => <<~RUBY,
+          module SignupPermits
+            def configure_signup
+              devise_parameter_sanitizer.permit(:sign_up, keys: [:name])
+            end
+          end
+        RUBY
+                            "app/controllers/posts_controller.rb" => <<~RUBY }, controller: "PostsController", detail: "full")
+          class PostsController < ApplicationController
+            include SignupPermits
+
+            def index; end
+          end
+        RUBY
+
+        expect(text).to include("- `configure_signup` _(from SignupPermits)_ shown as written")
+      end
+
+      it "is kept off a controller below it in the generated context files" do
+        Dir.mktmpdir do |root|
+          files.each do |path, source|
+            FileUtils.mkdir_p(File.dirname(File.join(root, path)))
+            File.write(File.join(root, path), source)
+          end
+          payload = RailsAiContext::Introspectors::ControllerIntrospector.new(RailsAiContext::StaticApp.new(root)).send(:static_call)
+          output = RailsAiContext::Serializers::MarkdownSerializer.new(controllers: payload).call
+
+          expect(output[/^### PostsController.*?(?=^##|\z)/m]).not_to include("Strong params")
+        end
       end
 
       it "adds nothing to a controller whose permit calls are all on params" do
@@ -1919,7 +1951,8 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
       end
 
       expect(texts.first).to include("## Strong Params\n_Its params are set by a call in `app/admin/meta.rb:2` and are not read._")
-      expect(texts.last).to include("## Strong Params\n_A gem defines its params, fake_gem at `fake_gem-1.0/lib/dsl.rb:68`, and they are not read._")
+      expect(texts.last).to include("## Strong Params\n_Its `permitted_params` is built by fake_gem (`fake_gem-1.0/lib/dsl.rb:68`); " \
+                                    "the call that sets its params is not read._")
     end
 
     it "answers for one such action with what is known: where it is defined and its routes" do

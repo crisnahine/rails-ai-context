@@ -349,6 +349,18 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
       end
     end
 
+    [ NameError.new("uninitialized constant AdminConstraint"), SyntaxError.new("config/routes.rb:3: syntax error") ].each do |error|
+      it "still names the gem when drawing routes raises #{error.class}" do
+        skip "routes are drawn at boot before Rails 8" unless Rails.application.respond_to?(:reload_routes_unless_loaded)
+
+        allow(Rails.application).to receive(:reload_routes_unless_loaded).and_raise(error)
+        version = Gem.loaded_specs["actionview"].version
+
+        expect(described_class.call(helper: "link_to").content.first[:text])
+          .to start_with("Helper 'link_to' is not in the app: the actionview gem (#{version}) defines it")
+      end
+    end
+
     it "says not found, and that a gem may define it, static" do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(Rails.root.to_s))

@@ -8055,6 +8055,19 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       expect(ActiveRecord::Base).to have_received(:descendants).once
     end
 
+    it "keeps the Rails 7.0 read-only counter cache columns of every model when one model raises in the walk" do
+      reflection = double(class_name: "ZqParent", counter_cache_column: "kids_count", options: { counter_cache: true }, polymorphic?: false)
+      broken = double(name: "ZqBroken")
+      allow(broken).to receive(:reflect_on_all_associations).and_raise(ActiveRecord::TableNotSpecified)
+      allow(ActiveRecord::Base).to receive(:descendants).and_return([ broken, double(reflect_on_all_associations: [ reflection ]) ])
+
+      counters = RailsAiContext::RunCache.around do
+        RailsAiContext::Introspectors::RuntimeRegistries.rails_readonly_counters(Struct.new(:name).new("ZqParent"))
+      end
+
+      expect(counters).to eq([ "kids_count" ])
+    end
+
     [ true, false ].each do |other_first|
       it "matches a broadcast macro's lambdas only to the gem file that defines the macro (other gem #{other_first ? "first" : "last"})" do
         with_fake_gem(name: "broadcaster") do |macro_dir|

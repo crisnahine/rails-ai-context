@@ -212,6 +212,8 @@ module RailsAiContext
             child.reflect_on_all_associations(:belongs_to).each do |r|
               by_parent[r.class_name.to_s.delete_prefix("::")] << r.counter_cache_column.to_s if r.options[:counter_cache] && !r.polymorphic?
             end
+          rescue StandardError => e
+            RailsAiContext.debug_fail(e, nil, label: "counter caches of #{child.name}")
           end
         end
       end

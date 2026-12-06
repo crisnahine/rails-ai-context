@@ -134,7 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists the `helper_method` names a gem declares (`can?`), leaving out Rails'
   own. `rails_validate` asks the running class before it reports a route's
   action as missing, and an action the running class defines nowhere keeps
-  its `Fix:` line even beside a module it could not read. Asked for `ApplicationController`,
+  its `Fix:` line even beside a module it could not read, unless its own
+  `action_missing` or a template in one of its view paths could answer the
+  route. Asked for `ApplicationController`,
   `rails_get_controllers` counts the filters its running chain holds that it
   does not declare, names the gems that added them, and lists the rescue
   handlers its running class holds. On the static tier, a controller whose
@@ -147,11 +149,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so `rails_get_controllers` showed the filter and no strong params. Both
   tiers now list it under its method, with its line and the call as written,
   secrets filtered, and say what it permits is not expanded;
-  `ApplicationController`'s answer lists it too. `rails_generate_test` does
-  not take it as the controller's create params. Booted, a controller built
-  at runtime with no file of its own (an ActiveAdmin resource) says where its
-  `permitted_params` is defined, the app file and line or the gem, and that
-  its params are not read.
+  `ApplicationController`'s answer lists it too, and the controllers below
+  it do not. `rails_generate_test` does not take it as the controller's
+  create params. Booted, a controller built at runtime with no file of its
+  own (an ActiveAdmin resource) says where its `permitted_params` is defined
+  and that the params are not read: the app file and line that sets them, or,
+  when a gem builds the method from the app's call, that gem and its line.
 - **Booted model details on Rails 7.0 no longer walk every model once per
   model.** The counter cache columns a child's `belongs_to` marks read-only
   are collected once per run.

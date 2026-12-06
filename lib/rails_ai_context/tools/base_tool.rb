@@ -626,19 +626,21 @@ module RailsAiContext
         private :constant_walk
 
         # The template file a partial name resolves to, or the folder a views
-        # path holds, across every view path Rails renders from. No template is read.
-        def runtime_view_path(logical, partial: false)
+        # path holds, across every view path Rails renders from; given
+        # `template_in:`, the template those view paths hold. No template is read.
+        def runtime_view_path(logical, partial: false, template_in: nil)
           logical = logical.to_s
           return nil if !booted_app? || !defined?(ActionController::Base) || name_too_long?(logical) ||
                         !logical.match?(RailsAiContext::ViewFile::LOGICAL_PATH)
 
-          paths = ActionController::Base.view_paths
-          unless partial
+          paths = template_in || ActionController::Base.view_paths
+          unless partial || template_in
             return paths.map { |resolver| File.join(resolver.to_s, logical) }.find { |dir| File.directory?(dir) }
           end
 
           prefix, _, name = logical.rpartition("/")
-          ActionView::LookupContext.new(paths).find_all(name.delete_prefix("_"), prefix.empty? ? [] : [ prefix ], true).first&.identifier
+          name = name.delete_prefix("_") if partial
+          ActionView::LookupContext.new(paths).find_all(name, prefix.empty? ? [] : [ prefix ], partial).first&.identifier
         rescue StandardError => e
           RailsAiContext.debug_fail(e, nil, label: "runtime_view_path")
         end
@@ -649,6 +651,8 @@ module RailsAiContext
         def draw_routes
           app = rails_app
           app.reload_routes_unless_loaded if app.respond_to?(:reload_routes_unless_loaded)
+        rescue StandardError, ScriptError => e
+          RailsAiContext.debug_fail(e, nil, label: "draw_routes")
         end
 
         # Where a view helper method is defined. Looked up, never called; a

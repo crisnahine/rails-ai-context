@@ -773,7 +773,7 @@ module RailsAiContext
         )
         missing = missing.reject do |route|
           action = route[:action].to_s
-          chain.defines?(action) || Introspectors::ActionPresence.template?(root, chain, action)
+          chain.defines?(action) || Introspectors::ActionPresence.template?(root, chain, action) || live_template?(ctrl_class, chain, action)
         end
         return warnings if missing.empty?
 
@@ -794,14 +794,36 @@ module RailsAiContext
         warnings
       end
 
-      # Booted, the running class says no method by that name is defined anywhere in its ancestors.
+      # Booted, the running class says no method by that name is defined anywhere in its ancestors,
+      # and no action_missing of its own or below Rails' base would answer for one.
       private_class_method def self.live_absent?(ctrl_class, action)
         return false if RailsAiContext.static_tier?
 
         klass = Introspectors::EagerLoad.constant(ctrl_class)
-        klass.is_a?(Class) && !klass.method_defined?(action.to_s) && !klass.private_method_defined?(action.to_s)
+        klass.is_a?(Class) && !klass.method_defined?(action.to_s) && !klass.private_method_defined?(action.to_s) && !own_action_missing?(klass)
       rescue StandardError => e
         RailsAiContext.debug_fail(e, false, label: "live_absent?")
+      end
+
+      private_class_method def self.own_action_missing?(klass)
+        return false unless klass.method_defined?(:action_missing) || klass.private_method_defined?(:action_missing)
+
+        ancestors = klass.ancestors
+        base = [ ActionController::Base, ActionController::API ].filter_map { |framework| ancestors.index(framework) }.min
+        owner = ancestors.index(klass.instance_method(:action_missing).owner)
+        base.nil? || owner.nil? || owner < base
+      end
+
+      # Booted, Rails renders a template any of the controller's view paths holds, a gem's included; it is looked up, not rendered.
+      private_class_method def self.live_template?(ctrl_class, chain, action)
+        return false if RailsAiContext.static_tier?
+
+        klass = Introspectors::EagerLoad.constant(ctrl_class)
+        return false unless klass.is_a?(Class) && klass.respond_to?(:view_paths)
+
+        chain.prefixes.any? { |prefix| runtime_view_path("#{prefix}/#{action}", template_in: klass.view_paths) }
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, false, label: "live_template?")
       end
 
       # Booted, the running class answers for an action the listing missed.

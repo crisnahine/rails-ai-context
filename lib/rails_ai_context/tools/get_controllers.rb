@@ -249,8 +249,8 @@ module RailsAiContext
         lines.push("", "## Filters", *filters.map { |f| filter_line(f) }) if filters.any?
         settings = RailsAiContext::Introspectors::ControllerSettings.resolve(ctx, child, root: root)[:settings].select { |s| s[:from].to_s == "ApplicationController" }
         lines.push("", "## Settings", *settings.map { |s| "- `#{s[:text]}`#{" _(through #{s[:via]})_" if s[:via]}" }) if settings.any?
-        as_written = Array(controllers[child][:strong_params]).select { |sp| sp.is_a?(Hash) && sp[:as_written] && sp[:from].to_s == "ApplicationController" }
-        lines.push("", "## Strong Params", *as_written.map { |sp| as_written_line(sp.except(:from)) }) if as_written.any?
+        as_written = Array(ctx.dig(:controllers, :base_as_written, "ApplicationController"))
+        lines.push("", "## Strong Params", *as_written.map { |sp| as_written_line(sp) }) if as_written.any?
         lines.push("", "_It declares no filter or setting the controllers below it inherit._") if filters.empty? && settings.empty?
         undeclared = undeclared_filters_line(filters.map { |f| f[:name].to_s })
         lines.push("", undeclared) if undeclared
@@ -570,7 +570,7 @@ module RailsAiContext
 
       private_class_method def self.params_unread_line(origin)
         if origin[:added_by]
-          "_A gem defines its params, #{origin[:added_by]} at `#{origin[:label]}`, and they are not read._"
+          "_Its `permitted_params` is built by #{origin[:added_by]} (`#{origin[:label]}`); the call that sets its params is not read._"
         else
           "_Its params are set by a call in `#{origin[:label]}` and are not read._"
         end
