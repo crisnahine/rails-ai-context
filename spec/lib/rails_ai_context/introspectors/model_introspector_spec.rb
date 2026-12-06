@@ -4,10 +4,9 @@ require "spec_helper"
 require "tmpdir"
 require "fileutils"
 
-# Ensure test app models are loaded
-require_relative "../../../internal/app/models/application_record"
-require_relative "../../../internal/app/models/user"
-require_relative "../../../internal/app/models/post"
+# Loaded through the autoloader, as the app loads them: on Ruby 3.1 a plain
+# require behind an autoload leaves the constant without a source location.
+%w[ApplicationRecord User Post].each { |name| Object.const_get(name) }
 
 RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
   let(:introspector) { described_class.new(Rails.application) }

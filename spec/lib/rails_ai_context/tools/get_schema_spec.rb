@@ -794,6 +794,20 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
         expect(described_class.call(table: "versions").content.first[:text]).not_to include("**Models:**")
       end
     end
+
+    # A class left under a removed namespace stays a descendant until it is collected.
+    it "still names it when another loaded model's table name raises" do
+      # Not a real model, so no second FakeGemSpace::Version is left among the descendants.
+      model = "module FakeGemSpace\n  class Version\n    def self.table_name\n      \"versions\"\n    end\n\n    def self.abstract_class?\n      false\n    end\n  end\nend\n"
+      with_fake_gem({ "lib/fake_gem_space/version.rb" => model }, constants: %w[FakeGemSpace]) do
+        allow(described_class).to receive(:cached_context).and_return(context)
+        orphan = double("orphaned model", name: "Gone::Item", abstract_class?: false)
+        allow(orphan).to receive(:table_name).and_raise(NameError, "uninitialized constant Gone")
+        allow(ActiveRecord::Base).to receive(:descendants).and_return([ orphan, FakeGemSpace::Version ])
+
+        expect(described_class.call(table: "versions").content.first[:text]).to include("**Models:** FakeGemSpace::Version (the fake_gem gem's)\n")
+      end
+    end
   end
 
   describe "a table whose quoted name holds a hyphen, a space or a quote" do

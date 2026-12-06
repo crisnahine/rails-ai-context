@@ -379,6 +379,9 @@ module RailsAiContext
           path = runtime_constant_path(model.name)
           spec = path && RailsAiContext::PortablePath.gem_file?(path, root) && owning_gem(path)
           "#{model.name} (the #{spec.name} gem's)" if spec
+        rescue => e
+          # A computed table name may be what raised, and it costs only that model.
+          RailsAiContext.debug_fail(e, nil, label: "gem_models_for_table")
         end.sort
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "gem_models_for_table")
