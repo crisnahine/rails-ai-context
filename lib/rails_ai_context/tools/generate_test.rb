@@ -2763,15 +2763,10 @@ module RailsAiContext
           false
         end
 
-        # The value an app wrote: an Array literal stays one, and a constant
-        # stays code. Anything else (`roles.keys`) is code in_array cannot take.
+        # Only a list of values; a constant's name or source text may not resolve where the spec runs.
         def inclusion_list(validation)
           value = validation.dig(:options, :in)
-          return nil if value.nil?
-          return value.inspect if value.is_a?(Array)
-
-          text = value.to_s
-          text if text.match?(/\A[A-Z][\w:]*\z/) || text.start_with?("[", "%w", "%i")
+          value.inspect if value.is_a?(Array)
         end
       end
     end

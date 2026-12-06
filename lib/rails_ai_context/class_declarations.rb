@@ -11,7 +11,6 @@ module RailsAiContext
     # What the walk could not read, and why: `:concern`, `:base`, or `:method` for a method a call reaches.
     Unread = Struct.new(:name, :reason)
     # `declarations` per key in run order, a base's naming it in `declared_in`; `files` by module name.
-    # `unread_calls`: each class-body call no reader expanded, { name:, line:, file:, text: }, `file` set for a base's.
     Result = Struct.new(:declarations, :unread, :hidden, :chain, :files, :class_methods, :origins, :unread_calls) do
       def origin(entry) = origins[entry]
     end
@@ -27,8 +26,7 @@ module RailsAiContext
     # Blocks the class body runs at once, so their calls are the class body's.
     BODY_BLOCKS = %i[included prepended concerning with_options].to_set.freeze
     # Gem macros a reader lists but does not expand into what they add.
-    LISTED_MACROS = (Introspectors::Listeners::MacrosListener::GEM_MACROS | [ :aasm ]).freeze
-    # Blocks whose bodies the listeners read.
+    LISTED_MACROS = (Introspectors::Listeners::MacrosListener::GEM_MACROS | Introspectors::Listeners::MacrosListener::READ_BLOCK_MACROS).freeze
     READ_BLOCKS = (Introspectors::Listeners::MethodsListener::OWN_BLOCKS | Introspectors::Listeners::WithOptionsScope::OWN_BLOCKS).freeze
 
     # Two runs of one line are two callbacks; any other entry placed twice is one declaration.
@@ -339,7 +337,8 @@ module RailsAiContext
 
       def unread_call?(node, read_lines, defined)
         return true if LISTED_MACROS.include?(node.name)
-        return false if PLAIN_CALLS.include?(node.name) || read_lines.include?(node.location.start_line) || defined.include?(node.name.to_s)
+        return false if PLAIN_CALLS.include?(node.name) || read_lines.include?(node.location.start_line) || defined.include?(node.name.to_s) ||
+                        node.name == Introspectors::Listeners::CallbacksListener::CHAIN_MACRO
 
         !(node.block.is_a?(Prism::BlockNode) && READ_BLOCKS.include?(node.name))
       end

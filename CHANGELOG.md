@@ -33,27 +33,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values. `rails_onboard` titles its encrypted-data section by the
   Active Record `encrypts` macro it reads. `rails_get_config(section:"api")`
   reads `Rack::Attack` and `Rack::Cors` from the middleware stack on a booted
-  app, and CORS rules from any initializer that inserts `Rack::Cors`, so an
-  initializer not named after the gem no longer reads as "not detected". The
-  payload marks a stack-only find with `in_stack: true`, and a static "not
-  detected" says that middleware a gem inserts at boot is not read.
+  app, `Rack::Attack` from any initializer whose code names it, and CORS rules
+  from any initializer that inserts `Rack::Cors`, so an initializer not named
+  after the gem no longer reads as "not detected". A `cors.rb` left fully
+  commented out is reported only when no other initializer and no booted
+  stack holds `Rack::Cors`. The payload marks a stack-only find with
+  `in_stack: true`, and a static "not detected" says that middleware a gem
+  inserts at boot is not read.
   `rails_get_helper_methods` drops its table of gem helpers, which named
   helpers some gem versions no longer have, and says gem helpers are not
-  listed. `rails_validate` drops its list of Devise route names: booted, the
-  app's `url_helpers` answer, and statically the warning says `devise_for` was
-  not expanded.
+  listed. `rails_validate` drops its list of Devise route names. Booted, the
+  app's `url_helpers` and view helpers answer, so Devise's
+  `session_path(resource_name)` and the like pass. Statically, those view
+  helpers pass when the lockfile has `devise`, and a missing route helper
+  says how many dynamic route constructs, such as `devise_for`, were not read.
+  The helper Rails names a mount by (`sidekiq_web_path` for
+  `mount Sidekiq::Web`, or the mount's `as:`) is no longer reported on the
+  static tier, and the routes payload carries a mount's `as:`.
 - **Derived tools no longer turn partial facts into conclusions.**
   `rails_generate_test` writes a skipping example for a length rule whose
   bound is a proc or a constant, where it wrote `.is_at_most((proc))`, which
   raised when the spec ran; integer bounds and a literal `in:` range keep the
-  matcher. Devise's `:validatable` read statically now carries the options
-  Devise declares, so its email uniqueness is a conditional `skip` and no
+  matcher. An inclusion list read as a constant's name (`in: STATUSES`) gets a
+  skipping example too, where it wrote `.in_array(STATUSES)`, which raised
+  `NameError` when the spec loaded. Devise's `:validatable` read statically
+  now carries the options Devise declares, so its email uniqueness is a conditional `skip` and no
   longer a plain `validate_uniqueness_of(:email)` that fails. Both model test
   generators end with a comment naming the class macros whose behaviour the
   cases do not cover. `rails_migration_advisor` names the table's class
   macros under the lines that name a dropped column, as it already did when
   no line names it. `rails_review_changes` warns on a removed class macro,
   such as `:validatable` cut from `devise` or a dropped `has_paper_trail`.
+  A macro counts as removed when no call of the same name on the new side
+  holds its symbol and string arguments, so editing a scope's lambda, adding
+  an `enum` value or moving a `serialize` coder to `coder:` does not warn.
   `rails_analyze_feature` and `rails_get_context` print a model's macros, and
   `rails_get_test_info` names the suite's shared examples.
 - **A lookup no longer says "not found" for what a gem defines.** On a booted

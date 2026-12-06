@@ -390,15 +390,19 @@ module RailsAiContext
       # ── CHECK 2: Route helpers (AST) ─────────────────────────────────
 
       ASSET_HELPER_PREFIXES = %w[image asset font stylesheet javascript audio video file compute_asset auto_discovery_link favicon].freeze
+      # Devise's view helpers take the scope as an argument (session_path(resource_name)) and are no route of the app.
+      DEVISE_VIEW_HELPERS = %w[
+        session new_session destroy_session password new_password edit_password
+        registration new_registration edit_registration cancel_registration
+        confirmation new_confirmation unlock new_unlock omniauth_authorize omniauth_callback
+      ].to_set.freeze
 
       # Rails' own engines name every route they draw `rails_*` (Active
       # Storage's rails_blob_url, Action Mailbox's rails_conductor_*), and a
       # static read of the app's route files sees none of them.
       FRAMEWORK_ROUTE_HELPER = /\A(?:(?:new|edit|update)_)?rails_\w+_(?:path|url)\z/
 
-      # Shared by the AST and regex passes: the route names this app defines,
-      # the helper-shaped names that are methods rather than routes - a
-      # column's reader, or a helper the app writes itself - and what the static read of the routes left out.
+      # The app's route names, the helper-shaped names that are methods, and what the static read of the routes left out.
       private_class_method def self.route_helper_scope(file, context)
         routes = Payload.section(context, :routes)
         return nil unless routes && routes[:by_controller]
@@ -407,7 +411,19 @@ module RailsAiContext
 
         dynamic = RailsAiContext.static_tier? ? routes[:dynamic_routes].to_i : 0
         unread = NegativeClaim.clause([ CountPhrase.call(dynamic, "dynamic route construct") ], "it may draw the route", count: dynamic) if dynamic.positive?
+        valid_names.merge(mount_route_names(routes[:mounted_engines])) if RailsAiContext.static_tier?
         [ valid_names.merge(direct_route_names), helper_shaped_columns(file, context) | app_helper_methods, unread.to_s ]
+      end
+
+      # Rails names a mount its as:, else its class underscored, or an engine's railtie name, which only the engine's file holds.
+      private_class_method def self.mount_route_names(mounts)
+        Array(mounts).flat_map do |mount|
+          next [ mount[:as] ] if mount[:as]
+          next [] unless mount[:engine].to_s.match?(/\A[A-Z][\w:]*\z/)
+
+          name = Introspectors::Listeners::RoutesDslListener.underscored(mount[:engine])
+          [ name, name.delete_suffix("_engine") ]
+        end
       end
 
       private_class_method def self.route_helper_warning(helper, valid_names, methods, unread)
@@ -416,9 +432,15 @@ module RailsAiContext
         name = helper.sub(/_(path|url)\z/, "")
         return nil if ASSET_HELPER_PREFIXES.any? { |p| name.start_with?(p) }
         return nil if %w[edit new polymorphic].include?(name)
-        return nil if valid_names.include?(name) || url_helper?(helper)
+        return nil if valid_names.include?(name) || url_helper?(helper) || view_helper?(helper, name)
 
         "#{helper} - route helper not found#{unread}"
+      end
+
+      private_class_method def self.view_helper?(helper, name)
+        return !runtime_helper_path(helper).nil? unless RailsAiContext.static_tier?
+
+        DEVISE_VIEW_HELPERS.include?(name) && RailsAiContext::GemLock.for(rails_app.root).present?("devise")
       end
 
       # Booted, the app's url_helpers answer for every helper its routes

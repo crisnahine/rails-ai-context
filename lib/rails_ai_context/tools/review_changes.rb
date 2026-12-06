@@ -44,7 +44,9 @@ module RailsAiContext
       DIFF = [ *GIT, "-c", "diff.suppressBlankEmpty=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short" ].freeze
       # A diff line opening with an ActiveModel or ActiveRecord validation macro; validate_x is none.
       # A diff is not Ruby and one line of it does not parse, so a regex reads it.
-      VALIDATION_LINE = /\A(?:validates!?|validate|validates_(?:\w+_of|with|each|associated))[\s(]/
+      VALIDATION_NAME = /validates!?|validate|validates_(?:\w+_of|with|each|associated)/
+      VALIDATION_LINE = /\A(?:#{VALIDATION_NAME})[\s(]/
+      VALIDATION_CALL = /\A(?:#{VALIDATION_NAME})\z/
       # Each schema method a migration names a table with - ActiveRecord's
       # SchemaStatements and its adapters', through Rails 8.1 - and how many
       # of its leading arguments are tables: the first, a rename's two, and
@@ -546,7 +548,7 @@ module RailsAiContext
         PLAIN_BODY_CALLS = (RailsAiContext::ClassDeclarations::PLAIN_CALLS | %i[attr_reader attr_writer attr_accessor]).freeze
         MIXIN_CALLS = %i[include extend prepend].freeze
 
-        # The old side's first line of each class-body call its class no longer makes with at least the same positional arguments.
+        # The old side's first line of each class-body call its class no longer makes with at least the same symbol and string arguments.
         def removed_macros(diff)
           old_side, new_side = diff_sides(diff)
           old_calls, new_calls = [ old_side, new_side ].map { |side| body_calls(side.join("\n")) }
@@ -559,7 +561,7 @@ module RailsAiContext
           end
         end
 
-        # { class name => [[call name, positional argument sources, line]] }, nil when the source does not parse.
+        # { class name => [[call name, symbol and string argument sources, line]] }, nil when the source does not parse.
         def body_calls(source)
           result = RailsAiContext::AstCache.parse_string(source)
           return nil unless result.success?
@@ -571,14 +573,14 @@ module RailsAiContext
             (found[name] ||= []).concat(statements.grep(Prism::CallNode).filter_map do |call|
               next if call.receiver || macro_skipped?(call)
 
-              args = Array(call.arguments&.arguments).reject { |arg| arg.is_a?(Prism::KeywordHashNode) }.map(&:slice)
+              args = Array(call.arguments&.arguments).select { |arg| arg.is_a?(Prism::SymbolNode) || arg.is_a?(Prism::StringNode) }.map(&:slice)
               [ call.name, args, call.location.start_line ]
             end)
           end
         end
 
         def macro_skipped?(call)
-          return true if PLAIN_BODY_CALLS.include?(call.name) || call.slice.match?(VALIDATION_LINE)
+          return true if PLAIN_BODY_CALLS.include?(call.name) || call.name.to_s.match?(VALIDATION_CALL)
 
           MIXIN_CALLS.include?(call.name) &&
             Array(call.arguments&.arguments).all? { |arg| arg.is_a?(Prism::ConstantReadNode) || arg.is_a?(Prism::ConstantPathNode) }

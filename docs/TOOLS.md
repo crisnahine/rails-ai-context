@@ -496,8 +496,11 @@ controller class has, is not reported as a missing action.
 On the static tier a callback
 method not found names such calls too, and a route helper not found says how
 many dynamic route constructs the static read of the routes did not expand
-(`devise_for` among them). Booted, a route helper is checked against the app's
-`url_helpers`, so a helper a gem's routes define is not reported, and neither
+(`devise_for` among them), and passes over the helper a mount is named by (its
+`as:`, else its class name) and, when the lockfile has `devise`, Devise's view
+helpers that take the scope as an argument (`session_path(resource_name)`).
+Booted, a route helper is checked against the app's `url_helpers` and view
+helpers, so a helper a gem defines is not reported, and neither
 is a partial a gem's views hold; on the static tier a partial not found says
 that only the app's own views are read and a gem may define it.
 
@@ -619,7 +622,7 @@ Auto-detects React/Vue/Svelte/Angular, Hotwire, TypeScript, Vite/Shakapacker, pa
 
 #### `api` (was `rails_get_api`)
 
-API layer: api_only mode, serialization strategy (Jbuilder, serializers), GraphQL, versioning, rate limiting, OpenAPI specs, CORS, pagination. CORS rules are read from the initializer named for CORS, else from any initializer that inserts `Rack::Cors` (`config/initializers/gems.rb`). Booted, a `Rack::Attack` or `Rack::Cors` in the middleware stack counts when no initializer names it, and "not detected" means the stack has none. On the static tier "not detected" names the files it read, since middleware a gem inserts at boot is not read without booting.
+API layer: api_only mode, serialization strategy (Jbuilder, serializers), GraphQL, versioning, rate limiting, OpenAPI specs, CORS, pagination. CORS rules are read from the initializer named for CORS, else from any initializer that inserts `Rack::Cors` (`config/initializers/gems.rb`); a fully commented-out `cors.rb` is reported only when nothing else holds `Rack::Cors`. `Rack::Attack` is read from the initializer named for it, else from any initializer whose code names it. Booted, a `Rack::Attack` or `Rack::Cors` in the middleware stack counts when no initializer names it, and "not detected" means the stack has none. On the static tier "not detected" names the files it read, since middleware a gem inserts at boot is not read without booting.
 
 #### `engines` (was `rails_get_engines`)
 

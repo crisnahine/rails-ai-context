@@ -7619,8 +7619,36 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
   end
 
   describe "macros_unread" do
-    it "is absent from every booted fixture model, none of which calls an unread macro" do
+    def write_models(dir, files)
+      files.each do |name, source|
+        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
+        File.write(File.join(dir, name), source)
+      end
+    end
+
+    it "names an unread macro on a booted model, and none on the fixture models, whose every call is read" do
+      Dir.mktmpdir do |dir|
+        write_models(dir, "app/models/listed.rb" => "class Listed < ApplicationRecord\n  acts_as_list scope: :user\n  has_many :comments\nend\n")
+        model = Class.new(ApplicationRecord) { self.table_name = "posts" }
+        model.define_singleton_method(:name) { "Listed" }
+
+        details = described_class.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
+
+        expect(details[:macros_unread].map { |call| call.slice(:name, :line) }).to eq([ { name: "acts_as_list", line: 2 } ])
+      end
       expect(introspector.call.values.filter_map { |model| model[:macros_unread] if model.is_a?(Hash) }).to eq([])
+    end
+
+    it "counts define_model_callbacks as read, since the callbacks listener reads the chains it makes" do
+      Dir.mktmpdir do |dir|
+        write_models(dir, "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+                          "app/models/report.rb" => "class Report < ApplicationRecord\n  define_model_callbacks :publish\n  after_publish :notify\nend\n")
+
+        report = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Report"]
+
+        expect(report[:callbacks]).to eq("after_publish" => [ "notify" ])
+        expect(report).not_to have_key(:macros_unread)
+      end
     end
 
     it "names only the static fixture models that call a gem macro" do

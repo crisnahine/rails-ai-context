@@ -746,7 +746,7 @@ module RailsAiContext
       # The unread class-body calls neither the Macros section nor a state machine section shows.
       private_class_method def self.other_macros(data)
         shown = Array(data[:gem_macros]).map { |gem_macro| gem_macro[:text].to_s[/\A\w+/] }
-        shown << "aasm" if Array(data[:state_machines]).any?
+        shown.concat(Introspectors::Listeners::MacrosListener::READ_BLOCK_MACROS.map(&:to_s)) if Array(data[:state_machines]).any?
         Array(data[:macros_unread]).reject { |call| shown.include?(call[:name]) }
       end
 

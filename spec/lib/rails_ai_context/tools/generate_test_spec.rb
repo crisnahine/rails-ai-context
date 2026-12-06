@@ -1516,16 +1516,6 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
         expect(text).to include("validate_length_of(:slug).is_at_most(20).is_at_least(3)")
       end
 
-      it "keeps a proc out of the numericality and inclusion matchers" do
-        text = account_test("rspec", [
-          { kind: "numericality", attributes: %w[age], options: { less_than: "(proc)" } },
-          { kind: "inclusion", attributes: %w[role], options: { in: "(proc)" } }
-        ])
-
-        expect(text).to include("validate_numericality_of(:age)", 'it "validates inclusion of role" do')
-        expect(code_outside_strings(text)).not_to include("(proc)")
-      end
-
       it "skips each devise :validatable rule the static tier reads" do
         Dir.mktmpdir do |dir|
           FileUtils.mkdir_p(File.join(dir, "app", "models"))
@@ -2140,9 +2130,13 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
         .to include(%(in_array(["draft", "sent", "paid"])))
     end
 
-    it "passes a constant as code" do
-      expect(generated_for({ in: "Orders::Constants::STATUSES" }))
-        .to include("in_array(Orders::Constants::STATUSES)")
+    it "skips a list read as a constant's name or as source text, which may not resolve where the spec runs" do
+      [ "STATUSES", "Orders::Constants::STATUSES", "%w[draft sent]" ].each do |list|
+        text = generated_for({ in: list })
+
+        expect(text).to include(%(it "validates inclusion of status" do\n      skip "TODO: set status to a value outside the inclusion list"))
+        expect(text).not_to include("in_array(")
+      end
     end
 
     it "carries allow_nil through" do

@@ -45,6 +45,9 @@ module RailsAiContext
           state_machine workflow has_attached_file
         ].to_set.freeze
 
+        # Macros whose block this listener reads into state_machines.
+        READ_BLOCK_MACROS = %i[aasm].freeze
+
         # Listed by the macro and its first argument: the options are lambdas that read as noise on one line.
         NAMED_ONLY_MACROS = %i[has_attached_file].to_set.freeze
 

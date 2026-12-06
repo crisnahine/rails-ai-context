@@ -456,6 +456,13 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
           expect(warnings_after(old_body, new_body)).to eq([])
         end
 
+        it "reads an edited lambda, an added enum value and a coder moved to a keyword as nothing removed" do
+          before = "class Post < ApplicationRecord\n  scope :live, -> { where(live: true) }\n  enum :status, { draft: 0 }\n  serialize :prefs, JSON\nend\n"
+          after = "class Post < ApplicationRecord\n  scope :live, -> { where(live: true).order(:id) }\n  enum :status, { draft: 0, live: 1 }\n  serialize :prefs, coder: JSON\nend\n"
+
+          expect(warnings_after(before, after)).to eq([])
+        end
+
         it "reads a deleted file as nothing removed" do
           expect(warnings_after(old_body, nil).grep(/class macro/)).to eq([])
         end

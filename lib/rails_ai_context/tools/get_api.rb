@@ -118,7 +118,7 @@ module RailsAiContext
         def rate_limiting_line(data)
           rate_limiting_label(data[:rate_limiting]) ||
             if RailsAiContext.static_tier?
-              "not detected (no Rack::Attack initializer, no rate_limit macro; #{BOOT_MIDDLEWARE_UNREAD})"
+              "not detected (no initializer names Rack::Attack, no rate_limit macro; #{BOOT_MIDDLEWARE_UNREAD})"
             else
               "not detected (no Rack::Attack in the middleware stack, no rate_limit macro)"
             end
@@ -237,9 +237,7 @@ module RailsAiContext
           nil
         end
 
-        # The introspector returns nil both when no initializer configures CORS
-        # and when cors.rb has no active origins call (Rails --api generates it
-        # fully commented out), so the empty state covers both.
+        # nil when no initializer configures CORS and the stack holds no Rack::Cors.
         def cors_line(cors)
           unless cors.is_a?(Hash)
             return RailsAiContext.static_tier? ? "not detected (no initializer inserts Rack::Cors; #{BOOT_MIDDLEWARE_UNREAD})" : "not detected (no Rack::Cors in the middleware stack)"

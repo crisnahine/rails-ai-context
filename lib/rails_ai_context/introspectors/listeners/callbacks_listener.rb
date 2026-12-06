@@ -45,6 +45,7 @@ module RailsAiContext
         # `before_<event>` on a chain `define_model_callbacks` makes; outside the file that defines it
         # (Paperclip's has_attached_file), only the booted model's chains say it is one.
         MODEL_CALLBACK = /\A(?:before|after|around)_(\w+)\z/
+        CHAIN_MACRO = :define_model_callbacks
 
         # `library_chains: true` also keeps a callback on a chain the file does not define, under
         # `library_chain`, for a caller that checks the model holds that chain.
@@ -57,7 +58,7 @@ module RailsAiContext
           return record_skip(node) if node.name == :skip_callback && in_scope?(node)
           return record_set_callback(node) if node.name == :set_callback && in_scope?(node)
           return record_broadcasts(node) if BROADCASTS.key?(node.name) && in_scope?(node)
-          return record_defined(node) if node.name == :define_model_callbacks && in_scope?(node)
+          return record_defined(node) if node.name == CHAIN_MACRO && in_scope?(node)
 
           standard = CALLBACK_METHODS.include?(node.name)
           chain = MODEL_CALLBACK.match(node.name.to_s)&.[](1) unless standard

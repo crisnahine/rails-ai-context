@@ -192,13 +192,12 @@ module RailsAiContext
         name.start_with?(":") ? name : ":#{name}"
       end
 
-      # Each class macro a model calls whose effect no reader expanded, as written.
-      # A known gem macro keeps its own text, which can name fewer arguments than the call.
+      # Each class macro a model calls whose effect no reader expanded, as written; a known gem macro by its own text.
       def model_macros(model_data)
         gem_texts = Array(model_data[:gem_macros]).map { |gem_macro| gem_macro[:text].to_s }
         names = gem_texts.map { |text| text[/\A\w+/] }
         texts = gem_texts + Array(model_data[:macros_unread]).reject { |call| names.include?(call[:name].to_s) }.map { |call| call[:text].to_s }
-        texts << "aasm" if Array(model_data[:state_machines]).any? && texts.none? { |text| text.match?(/\Aaasm\b/) }
+        texts.concat(Introspectors::Listeners::MacrosListener::READ_BLOCK_MACROS.map(&:to_s) - texts.map { |text| text[/\A\w+/] }) if Array(model_data[:state_machines]).any?
         texts.reject(&:empty?).uniq
       end
 

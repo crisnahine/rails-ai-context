@@ -487,6 +487,23 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
 
           expect(cors[:file]).to eq("config/initializers/cors.rb")
           expect(cors[:commented_out]).to be true
+          expect(introspector.cors_configured?).to be false
+        end
+
+        it "reads Rack::Cors from the booted stack before the commented-out file" do
+          allow(Rails.application).to receive(:middleware).and_return([ double(name: "Rack::Cors", klass: "Rack::Cors") ])
+
+          expect(result[:cors_config]).to eq({ in_stack: true, origins: [], allows: [] })
+          expect(introspector.cors_configured?).to be true
+        end
+
+        it "reads another initializer that inserts Rack::Cors before the commented-out file" do
+          other = File.join(Rails.root, "config/initializers/security.rb")
+          File.write(other, "Rails.application.config.middleware.insert_before 0, Rack::Cors do\n  allow do\n    origins \"https://app.example.com\"\n  end\nend\n")
+
+          expect(result[:cors_config]).to include(file: "config/initializers/security.rb", origins: [ "https://app.example.com" ])
+        ensure
+          FileUtils.rm_f(other)
         end
       end
 
@@ -760,7 +777,21 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
   end
 
   describe "#static_call" do
-    it "reads CORS rules from an initializer not named for CORS, and nothing from a stack it has not got" do
+    it "reads Rack::Attack from any initializer whose code names it, and not from a comment" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "config/initializers"))
+        File.write(File.join(root, "config/initializers/notes.rb"), "# Rack::Attack.throttle lives elsewhere\n")
+        File.write(File.join(root, "config/initializers/security.rb"), "Rack::Attack.throttle(\"req/ip\", limit: 5, period: 1) { |req| req.ip }\n")
+
+        result = described_class.new(RailsAiContext::StaticApp.new(root)).static_call
+        expect(result[:rate_limiting]).to eq({ rack_attack: true, file: "config/initializers/security.rb" })
+
+        File.delete(File.join(root, "config/initializers/security.rb"))
+        expect(described_class.new(RailsAiContext::StaticApp.new(root)).static_call[:rate_limiting]).to eq({})
+      end
+    end
+
+    it "reads CORS rules and Rack::Attack from an initializer not named for either, and nothing from a stack it has not got" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "config/initializers"))
         File.write(File.join(root, "config/initializers/gems.rb"), <<~RUBY)
@@ -778,7 +809,7 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
         result = described_class.new(RailsAiContext::StaticApp.new(root)).static_call
 
         expect(result[:cors_config]).to include(file: "config/initializers/gems.rb", origins: [ "https://app.example.com" ])
-        expect(result[:rate_limiting]).to eq({})
+        expect(result[:rate_limiting]).to eq({ rack_attack: true, file: "config/initializers/gems.rb" })
       end
     end
 

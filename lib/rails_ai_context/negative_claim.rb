@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
 module RailsAiContext
-  # What a claim of absence could not read. A suffix rather than a predicate,
-  # so a "not found" keeps its finding and only its wording weakens.
+  # What a claim of absence could not read, as a suffix: a "not found" keeps its finding and only its wording weakens.
   module NegativeClaim
     module_function
 

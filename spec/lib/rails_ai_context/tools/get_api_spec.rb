@@ -298,7 +298,7 @@ RSpec.describe RailsAiContext::Tools::GetApi do
         allow(RailsAiContext).to receive(:static_tier?).and_return(true)
         text = described_class.call(detail: "standard").content.first[:text]
 
-        expect(text).to include("**Rate limiting:** not detected (no Rack::Attack initializer, no rate_limit macro; " \
+        expect(text).to include("**Rate limiting:** not detected (no initializer names Rack::Attack, no rate_limit macro; " \
                                 "middleware a gem inserts at boot is not read without booting)")
         expect(text).to include("**CORS:** not detected (no initializer inserts Rack::Cors; " \
                                 "middleware a gem inserts at boot is not read without booting)")

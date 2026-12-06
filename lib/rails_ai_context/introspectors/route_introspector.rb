@@ -78,7 +78,7 @@ module RailsAiContext
           total_routes: RouteCoverage.dedupe_put_patch_routes(entries).size,
           by_controller: group_by_controller(entries),
           api_namespaces: api_namespaces(entries),
-          mounted_engines: mounts.map { |m| { engine: m[:engine], path: m[:path], condition: m[:condition] }.compact },
+          mounted_engines: mounts.map { |m| { engine: m[:engine], path: m[:path], condition: m[:condition], as: mount_as(m) }.compact },
           # Every mount parsed from routes.rb is controller-less by
           # construction, so the booted tier's count has a static answer too.
           unrouted_mounts: mounts.size,
@@ -215,6 +215,11 @@ module RailsAiContext
       def route_proxy(engine, mount)
         name = mount&.dig(:as) || engine_name(engine)
         [ mount&.dig(:name_prefix), name ].compact.join("_")
+      end
+
+      # The route name a mount's as: gives it, under the names of the scopes around it.
+      def mount_as(mount)
+        [ mount[:name_prefix], mount[:as] ].compact.join("_") if mount[:as]
       end
 
       # The engine's railtie name from its file; an engine outside the repo is read by its namespace.

@@ -176,6 +176,60 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       expect(warnings_for(app: app, files: files)).to eq("")
     end
 
+    describe "Devise's view helpers, which take the scope as an argument and draw no route" do
+      let(:files) { { "app/views/posts/show.html.erb" => "<%= form_for(resource, url: session_path(resource_name)) {} %>\n" } }
+      let(:lock) { { "Gemfile.lock" => "GEM\n  remote: https://rubygems.org/\n  specs:\n    devise (4.9.4)\n\nDEPENDENCIES\n  devise\n" } }
+      let(:app) { double(routes: double(url_helpers: Module.new), reload_routes_unless_loaded: true) }
+
+      it "asks the booted view helpers before reporting one" do
+        view_helpers = Object.new
+        def view_helpers.session_path(scope) = scope
+        allow(ActionController::Base).to receive(:helpers).and_return(view_helpers)
+
+        expect(warnings_for(app: app, files: files)).to eq("")
+      end
+
+      it "reports one nothing booted answers" do
+        expect(warnings_for(app: app, files: files)).to eq("session_path - route helper not found")
+      end
+
+      it "passes over one statically when the bundle locks devise" do
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+        expect(warnings_for(files: files.merge(lock))).to eq("")
+        expect(warnings_for(files: files.merge(lock, "app/views/posts/show.html.erb" => "<%= link_to 'x', new_session_path(:user) %>\n"))).to eq("")
+      end
+
+      it "reports one statically when the bundle has no devise" do
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+        expect(warnings_for(files: files)).to eq("session_path - route helper not found")
+      end
+    end
+
+    it "passes over the helper Rails names a mount by statically, from its as: or its class" do
+      routes_file = <<~RUBY
+        Rails.application.routes.draw do
+          resources :posts
+          mount Sidekiq::Web => "/sidekiq"
+          mount Blorgh::Engine, at: "/blog"
+          mount Flipper::UI.app(Flipper), at: "/flags", as: :flipper
+        end
+      RUBY
+      mounts = Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "config"))
+        File.write(File.join(root, "config/routes.rb"), routes_file)
+        RailsAiContext::Introspectors::RouteIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call[:mounted_engines]
+      end
+      view = "<%= link_to 'a', sidekiq_web_path %><%= link_to 'b', blorgh_path %><%= link_to 'c', blorgh_engine_url %>" \
+             "<%= link_to 'd', flipper_path %><%= link_to 'e', sidekiq_path %>\n"
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      text = warnings_for(files: { "config/routes.rb" => routes_file, "app/views/posts/show.html.erb" => view }, routes: { mounted_engines: mounts })
+
+      expect(text).to eq("sidekiq_path - route helper not found")
+    end
+
     it "still flags a rails_* helper the booted app does not define" do
       app = double(routes: double(url_helpers: Module.new), reload_routes_unless_loaded: true)
 

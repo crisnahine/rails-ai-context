@@ -334,14 +334,19 @@ module RailsAiContext
       # and an environment branch read as though all of its arms were live at
       # once.
       def detect_cors_config(stack)
-        cors_file_config || ({ in_stack: true, origins: [], allows: [] } if stack.include?("Rack::Cors"))
+        config = cors_file_config
+        return config if config && !config[:commented_out]
+
+        stack.include?("Rack::Cors") ? { in_stack: true, origins: [], allows: [] } : config
       end
 
-      # The initializer named for CORS first, then any other that inserts Rack::Cors.
+      # The initializer named for CORS first, then any other that inserts Rack::Cors; a commented-out named file comes last.
       def cors_file_config
         named = PathResolver.initializer_files(root, "cors").first
-        (named && cors_config_in(named, named: true)) ||
-          (PathResolver.initializer_paths(root) - [ named ]).lazy.filter_map { |path| cors_config_in(path, named: false) }.first
+        named_config = named && cors_config_in(named, named: true)
+        return named_config if named_config && !named_config[:commented_out]
+
+        (PathResolver.initializer_paths(root) - [ named ]).lazy.filter_map { |path| cors_config_in(path, named: false) }.first || named_config
       end
 
       def cors_config_in(cors_path, named:)
@@ -523,8 +528,7 @@ module RailsAiContext
       end
 
       def detect_rate_limiting(stack)
-        # Rack::Attack
-        init_path = PathResolver.initializer_files(root, "rack_attack").first
+        init_path = rack_attack_file
         return { rack_attack: true, file: init_path.sub("#{root}/", "") } if init_path
         return { rack_attack: true, in_stack: true } if stack.include?("Rack::Attack")
 
@@ -537,6 +541,18 @@ module RailsAiContext
         end
 
         {}
+      end
+
+      # The initializer named for Rack::Attack first, then any other whose code names it.
+      def rack_attack_file
+        PathResolver.initializer_files(root, "rack_attack").first ||
+          PathResolver.initializer_paths(root).find { |path| names_rack_attack?(path) }
+      end
+
+      def names_rack_attack?(path)
+        source = RailsAiContext::SafeFile.read(path)
+        node = source&.include?("Rack::Attack") && AstCache.parse_string(source)&.value
+        node && AstWalk.each(node).any? { |n| n.is_a?(Prism::ConstantPathNode) && n.slice.delete_prefix("::") == "Rack::Attack" }
       end
     end
   end
