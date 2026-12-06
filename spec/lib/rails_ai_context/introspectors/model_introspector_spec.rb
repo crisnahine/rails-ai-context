@@ -8015,6 +8015,37 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    it "lists a read-only column runtime code declares that a has_many's counter cache name matches" do
+      Dir.mktmpdir do |dir|
+        body = "  has_many :comments\n"
+        path = write_model(dir, "ZqReadonlyCount", body)
+
+        details = booted(dir, "ZqReadonlyCount") do |m|
+          m.class_eval(body, path, 2)
+          m.attr_readonly :comments_count
+        end
+
+        expect(details[:reflected_macros]).to eq([ { text: "attr_readonly :comments_count", reflection_only: true } ])
+      end
+    end
+
+    it "does not list a named counter cache column a child's belongs_to marks read-only on Rails 7.0" do
+      Dir.mktmpdir do |dir|
+        body = "  has_many :replies\n"
+        path = write_model(dir, "ZqNamedCounter", body)
+
+        details = booted(dir, "ZqNamedCounter") do |m|
+          m.class_eval(body, path, 2)
+          stub_const("ZqNamedCounter", m)
+          child = Class.new(ApplicationRecord) { self.table_name = "zq_registry_posts" }
+          child.define_singleton_method(:name) { "ZqNamedReply" }
+          child.belongs_to :zq_named_counter, counter_cache: :replies_total, optional: true
+        end
+
+        expect(details[:reflected_macros]).to be_nil
+      end
+    end
+
     [ true, false ].each do |other_first|
       it "matches a broadcast macro's lambdas only to the gem file that defines the macro (other gem #{other_first ? "first" : "last"})" do
         with_fake_gem(name: "broadcaster") do |macro_dir|

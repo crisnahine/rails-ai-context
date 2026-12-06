@@ -138,6 +138,8 @@ module RailsAiContext
 
         note = commit_order_note([ name ]) if data[:commit_order_unread]
         lines << "" << note if note
+        built = built_names_note(callbacks.values)
+        lines << "" << built if built
 
         # Which concern declared what. The callbacks themselves are already in
         # the execution-order list above, with their bodies at detail:full, so
@@ -252,8 +254,20 @@ module RailsAiContext
         unread = models_with_callbacks.select { |_, data| data[:commit_order_unread] }.keys
         note = commit_order_note(unread) unless detail == "summary"
         lines << "" << note if note
+        built = built_names_note(models_with_callbacks.values.flat_map { |data| data[:callbacks].values }) unless detail == "summary"
+        lines << "" << built if built
         lines << "" << unread_note if unread_note
         text_response(lines.join("\n"))
+      end
+
+      INTERPOLATED_NAME = /\A:?"[^"]*#\{/
+
+      # Static, a callback name built by interpolation is shown as the source writes it.
+      private_class_method def self.built_names_note(method_lists)
+        return unless RailsAiContext.static_tier?
+
+        built = method_lists.flatten.map(&:to_s).grep(INTERPOLATED_NAME).uniq
+        "_Built at runtime, so shown as written: #{built.map { |m| "`#{m}`" }.join(', ')}._" if built.any?
       end
 
       private_class_method def self.unread_macros_note(models)

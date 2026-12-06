@@ -191,13 +191,23 @@ module RailsAiContext
           serialized = m.attribute_types.select { |name, type| type.is_a?(ActiveRecord::Type::Serialized) && !m.stored_attributes.key?(name.to_sym) }
           serialized.keys.map { |name| "serialize :#{name}" }
         end,
-        lambda do |m|
-          # Rails 7.0's counter_cache marks the parent's cache column read-only.
-          counters = m.reflect_on_all_associations(:has_many).map { |r| r.counter_cache_column.to_s }
-          (m.readonly_attributes.to_a - ActiveRecord::Base.readonly_attributes.to_a - counters).map { |name| "attr_readonly :#{name}" }
-        end,
+        ->(m) { (m.readonly_attributes.to_a - ActiveRecord::Base.readonly_attributes.to_a - rails_readonly_counters(m)).map { |name| "attr_readonly :#{name}" } },
         ->(m) { m.respond_to?(:normalized_attributes) ? Array(m.normalized_attributes).map { |name| "normalizes :#{name}" } : [] }
       ].freeze
+
+      # Before Rails kept counter caches apart (7.1's _counter_cache_columns), a child's `belongs_to counter_cache:`
+      # marked the parent's column read-only, on the class its class_name names.
+      def rails_readonly_counters(model)
+        return [] if model.respond_to?(:_counter_cache_columns)
+
+        ActiveRecord::Base.descendants.flat_map do |child|
+          next [] unless child.respond_to?(:reflect_on_all_associations)
+
+          child.reflect_on_all_associations(:belongs_to).select do |r|
+            r.options[:counter_cache] && !r.polymorphic? && r.class_name.to_s.delete_prefix("::") == model.name
+          end.map { |r| r.counter_cache_column.to_s }
+        end
+      end
 
       def registry_macros(model)
         REGISTRY_MACROS.flat_map do |read|

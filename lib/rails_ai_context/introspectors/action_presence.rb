@@ -131,7 +131,56 @@ module RailsAiContext
           .map { |hit| hit[:args].first.to_s }.reject(&:empty?)
       end
 
-      private_class_method :read_class, :read_modules, :module_source, :public_names, :built_names
+      STRING_EVALS = %i[class_eval module_eval instance_eval].freeze
+      BUILT_WHY = "the methods built there are read only with the app booted"
+
+      # The calls in `class_name`'s body, outside any def, that build methods by a name or code
+      # only running them gives: `define_method` with a computed name, a `class_eval` given a string.
+      # @return [Array<String>] each as "`define_method` (line 2)"
+      def runtime_builders(source, class_name)
+        body = class_body(AstCache.parse_string(source.to_s)&.value, class_name.to_s.delete_prefix("::"), [])
+        return [] unless body
+
+        hits = []
+        visit = lambda do |node|
+          next if node.is_a?(Prism::DefNode) || node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode) ||
+                  node.is_a?(Prism::SingletonClassNode)
+
+          hits << node if node.is_a?(Prism::CallNode) && runtime_builder?(node)
+          node.compact_child_nodes.each(&visit)
+        end
+        visit.call(body)
+        hits.map { |node| "`#{node.name}` (line #{node.location.start_line})" }
+      end
+
+      def class_body(node, class_name, nesting)
+        return nil unless node
+
+        if node.is_a?(Prism::ClassNode) || node.is_a?(Prism::ModuleNode)
+          nesting = [ *nesting, node.constant_path.slice.delete_prefix("::") ]
+          return node.body if node.is_a?(Prism::ClassNode) && nesting.join("::") == class_name
+        end
+        node.compact_child_nodes.each do |child|
+          next if child.is_a?(Prism::DefNode)
+
+          found = class_body(child, class_name, nesting)
+          return found if found
+        end
+        nil
+      end
+
+      def runtime_builder?(node)
+        return false unless node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)
+
+        args = Array(node.arguments&.arguments)
+        if node.name == :define_method
+          args.any? && !(args.first.is_a?(Prism::SymbolNode) || args.first.is_a?(Prism::StringNode))
+        else
+          STRING_EVALS.include?(node.name) && args.any?
+        end
+      end
+
+      private_class_method :read_class, :read_modules, :module_source, :public_names, :built_names, :class_body, :runtime_builder?
     end
   end
 end

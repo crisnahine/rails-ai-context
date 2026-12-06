@@ -645,12 +645,19 @@ module RailsAiContext
 
         METHOD_NAME = /\A[a-z_]\w*[?!]?\z/
 
+        # Rails 8 draws routes on first use, and a route macro like devise_for defines helpers when drawn.
+        def draw_routes
+          app = rails_app
+          app.reload_routes_unless_loaded if app.respond_to?(:reload_routes_unless_loaded)
+        end
+
         # Where a view helper method is defined. Looked up, never called; a
         # `helper_method` is answered by the controller method it delegates to.
         def runtime_helper_path(method)
           method = method.to_s
           return nil if !booted_app? || !defined?(ActionController::Base) || name_too_long?(method) || !method.match?(METHOD_NAME)
 
+          draw_routes
           controller = ActionController::Base
           owner = if controller.respond_to?(:_helper_methods) && controller._helper_methods.include?(method.to_sym)
             controller.instance_method(method)

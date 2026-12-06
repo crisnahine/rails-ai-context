@@ -167,7 +167,7 @@ module RailsAiContext
         return nil if RailsAiContext::Introspectors::ActionSource.unlisted_action(rails_app.root, name, action.to_s,
                                                                                  file: Payload.controller_file(ctx, name), controllers: controllers)
 
-        GetControllers.missing_action_message(name, action, actions)
+        GetControllers.missing_action_message(name, action, actions, ctx)
       end
 
       # The templates for a controller, read from the directory Rails would

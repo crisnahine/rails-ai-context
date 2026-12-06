@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer reads as a gem. `rails_dependency_graph` and
   `rails_migration_advisor` name them too, and `rails_get_controllers` says
   that a gem's or an `on_load` hook's filters are read only with the app
-  booted.
+  booted, in the `ApplicationController` answer too. `rails_get_callbacks`
+  shows a callback name built by interpolation as written and says it is
+  built at runtime.
 - **Gem macros, middleware and helpers are no longer judged by a fixed list
   of gem names or file names.** `rails_get_model_details` lists every
   class-body call no reader expands under "Other class macros", as written
@@ -45,11 +47,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listed. `rails_validate` drops its list of Devise route names. Booted, the
   app's `url_helpers` and view helpers answer, so Devise's
   `session_path(resource_name)` and the like pass. Statically, those view
-  helpers pass when the lockfile has `devise`, and a missing route helper
+  helpers pass when the lockfile has `devise` and the call passes the scope;
+  a bare `new_session_path` is still reported. A missing route helper
   says how many dynamic route constructs, such as `devise_for`, were not read.
-  The helper Rails names a mount by (`sidekiq_web_path` for
-  `mount Sidekiq::Web`, or the mount's `as:`) is no longer reported on the
-  static tier, and the routes payload carries a mount's `as:`.
+  The helper Rails names a mount by is no longer reported on the static
+  tier: the mount's `as:` or its app's name (`sidekiq_web_path` for
+  `mount Sidekiq::Web`), under the names of the scopes around it
+  (`admin_sidekiq_web_path` inside `namespace :admin`), and an app engine's
+  `engine_name`. The routes payload carries those names in `mount_route_names`.
 - **Derived tools no longer turn partial facts into conclusions.**
   `rails_generate_test` writes a skipping example for a length rule whose
   bound is a proc or a constant, where it wrote `.is_at_most((proc))`, which
@@ -65,15 +70,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no line names it. `rails_review_changes` warns on a removed class macro,
   such as `:validatable` cut from `devise` or a dropped `has_paper_trail`.
   A macro counts as removed when no call of the same name on the new side
-  holds its symbol and string arguments, so editing a scope's lambda, adding
-  an `enum` value or moving a `serialize` coder to `coder:` does not warn.
+  holds its symbol, string and constant arguments, so dropping
+  `after_save AuditLogger` warns, while editing a scope's lambda, adding
+  an `enum` value or moving a `serialize` coder to `coder:` does not.
   `rails_analyze_feature` and `rails_get_context` print a model's macros, and
   `rails_get_test_info` names the suite's shared examples.
 - **A lookup no longer says "not found" for what a gem defines.** On a booted
   app, a model, concern, controller, mailer, view folder, partial or helper
   method the app's own files do not hold is looked up in the runtime, and the
   answer names the gem, its version and the file in it, such as
-  `Devise::SessionsController` or `link_to`. Nothing the gem holds is listed,
+  `Devise::SessionsController` or `link_to`. A helper method a route macro
+  defines, such as Devise's `current_user`, is found too: routes Rails 8
+  draws on first use are drawn before the lookup. Nothing the gem holds is listed,
   no gem file is read, and a constant still waiting on its autoload is
   answered from the file Ruby registered, without loading it. A name under a
   namespace still waiting on its autoload is "not found", and the answer says
@@ -90,7 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scope methods, `nested_attributes_options`, `encrypted_attributes`,
   `stored_attributes`, attribute aliases, non-column attributes, serialized
   columns, `readonly_attributes` and `normalized_attributes` with what the
-  source declared, and lists each extra. A callback or default scope is
+  source declared, and lists each extra. A counter cache column Rails 7.0
+  marks read-only for a child's `belongs_to` is left out, and a column runtime
+  code makes read-only is listed whatever its name. A callback or default scope is
   tagged with the gem that added it, or as read from the running app. A
   scope or macro is always tagged as read from the running app: a scope's
   method lives in Active Record's own file, and a macro's registry keeps no
@@ -102,12 +112,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its gems are left out. A gem's scope moves from Class methods to
   Scopes, and `rails_generate_test` only asserts that it exists.
   `rails_validate` asks the running class before reporting a missing column
-  or callback method, so a gem's `tag_list` is no longer "add migration",
+  or callback method, so a gem's `tag_list` is no longer "add migration", a
+  column the running class does not have keeps its `Fix:` line beside a macro
+  the source does not expand,
   and a missing callback method on a model that includes a module is
   reported again on a booted app; a method every object has, such as
   Kernel's `format`, does not count as the model's. `rails_get_model_details`
   says how many methods reflection reports for a model whose file defines
-  some, and lists the names the running class holds beyond the file. The
+  some, and lists the names the running class holds beyond the file. An
+  unread class macro, concern or base class no longer reads as leaving scopes
+  and callbacks unread, only the macros no registry records. The
   static tier's answers do not change.
 - **A booted controller answer reads its actions, rescue handlers and
   `helper_method` names from the running class, not only the source.** An
@@ -119,10 +133,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `on_load` hook adds are listed and tagged, and `rails_get_helper_methods`
   lists the `helper_method` names a gem declares (`can?`), leaving out Rails'
   own. `rails_validate` asks the running class before it reports a route's
-  action as missing. Asked for `ApplicationController`,
+  action as missing, and an action the running class defines nowhere keeps
+  its `Fix:` line even beside a module it could not read. Asked for `ApplicationController`,
   `rails_get_controllers` counts the filters its running chain holds that it
   does not declare, names the gems that added them, and lists the rescue
-  handlers its running class holds. The static tier's answers do not change.
+  handlers its running class holds. On the static tier, a controller whose
+  class body calls `define_method` with a computed name, or `class_eval` with
+  a string, names that call and its line where it lists actions, where an
+  action lookup misses, and in `rails_validate`'s note on a route's action.
 
 ## [5.39.1] - 2026-10-31
 

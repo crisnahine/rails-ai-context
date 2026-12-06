@@ -1638,15 +1638,14 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
       expect(text).to include("[UNAVAILABLE] 1 concern not read: Discard::Model")
     end
 
-    # Reflection already answered associations, validations and enums for the
-    # concern, so the bare line overstates the gap on this tier.
+    # Reflection and the registries already answered all but its macros, so the bare line overstates the gap on this tier.
     it "names the keys the gap covers on the booted tier" do
       allow(RailsAiContext).to receive(:static_tier?).and_return(false)
 
       text = described_class.call(model: "Widget", detail: "full").content.first[:text]
 
       expect(text).to include(
-        "[UNAVAILABLE] 1 concern not read for scopes, callbacks and macros: Discard::Model"
+        "[UNAVAILABLE] 1 concern not read for macros no registry records: Discard::Model"
       )
     end
   end
@@ -1710,6 +1709,14 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
     it "names a gem macro it did not expand" do
       expect(text_for("PtRec")).to include("[UNAVAILABLE] 1 class macro not read: `has_paper_trail` (line 2)")
+    end
+
+    it "claims no scopes or callbacks unread once booted, since the registries read them" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+
+      text = text_for("PtRec")
+      expect(text).to include("[UNAVAILABLE] 1 class macro not read for macros no registry records: `has_paper_trail` (line 2)")
+      expect(text).not_to include("scopes, callbacks")
     end
   end
 
@@ -1831,7 +1838,7 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
       text = described_class.call(model: "Article", detail: "full").content.first[:text]
 
       expect(text).to include(
-        "[UNAVAILABLE] 1 base class not read for scopes, callbacks and macros: Post"
+        "[UNAVAILABLE] 1 base class not read for macros no registry records: Post"
       )
     end
   end

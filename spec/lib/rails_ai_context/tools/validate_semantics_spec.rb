@@ -200,6 +200,16 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         expect(warnings_for(files: files.merge(lock, "app/views/posts/show.html.erb" => "<%= link_to 'x', new_session_path(:user) %>\n"))).to eq("")
       end
 
+      it "reports one statically called with no argument, which may be a missing route, even when the bundle locks devise" do
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        view = "<%= link_to 'x', new_session_path %><%= link_to 'y', new_session_path(:user) %><%= link_to 'z', new_session_path() %>\n"
+
+        expect(warnings_for(files: lock.merge("app/views/posts/show.html.erb" => view))).to eq("new_session_path - route helper not found")
+        allow(described_class).to receive(:parse_and_visit).and_return(nil)
+        expect(warnings_for(files: lock.merge("app/views/posts/show.html.erb" => view))).to eq("new_session_path - route helper not found")
+        expect(warnings_for(files: files.merge(lock))).to eq("")
+      end
+
       it "reports one statically when the bundle has no devise" do
         allow(RailsAiContext).to receive(:static_tier?).and_return(true)
 
@@ -219,15 +229,40 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       mounts = Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "config"))
         File.write(File.join(root, "config/routes.rb"), routes_file)
-        RailsAiContext::Introspectors::RouteIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call[:mounted_engines]
+        RailsAiContext::Introspectors::RouteIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call[:mount_route_names]
       end
       view = "<%= link_to 'a', sidekiq_web_path %><%= link_to 'b', blorgh_path %><%= link_to 'c', blorgh_engine_url %>" \
              "<%= link_to 'd', flipper_path %><%= link_to 'e', sidekiq_path %>\n"
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
 
-      text = warnings_for(files: { "config/routes.rb" => routes_file, "app/views/posts/show.html.erb" => view }, routes: { mounted_engines: mounts })
+      text = warnings_for(files: { "config/routes.rb" => routes_file, "app/views/posts/show.html.erb" => view }, routes: { mount_route_names: mounts })
 
       expect(text).to eq("sidekiq_path - route helper not found")
+    end
+
+    it "names a mount under its scope's prefix, and an app engine by the engine_name its file declares" do
+      routes_file = <<~RUBY
+        Rails.application.routes.draw do
+          namespace :admin do
+            mount Sidekiq::Web => "/sidekiq"
+          end
+          mount Knowledge::Engine, at: "/kb"
+        end
+      RUBY
+      engine = "module Knowledge\n  class Engine < ::Rails::Engine\n    engine_name \"kb\"\n  end\nend\n"
+      mounts = Dir.mktmpdir do |root|
+        FileUtils.mkdir_p([ File.join(root, "config"), File.join(root, "lib/knowledge") ])
+        File.write(File.join(root, "config/routes.rb"), routes_file)
+        File.write(File.join(root, "lib/knowledge/engine.rb"), engine)
+        RailsAiContext::Introspectors::RouteIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call[:mount_route_names]
+      end
+      view = "<%= link_to 'a', admin_sidekiq_web_path %><%= link_to 'b', sidekiq_web_path %><%= link_to 'c', kb_path %>" \
+             "<%= link_to 'd', knowledge_engine_path %>\n"
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      text = warnings_for(files: { "config/routes.rb" => routes_file, "app/views/posts/show.html.erb" => view }, routes: { mount_route_names: mounts })
+
+      expect(text).to eq("sidekiq_web_path - route helper not found\nknowledge_engine_path - route helper not found")
     end
 
     it "still flags a rails_* helper the booted app does not define" do
@@ -1066,6 +1101,16 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         expect(warnings.grep(/validates/)).to eq([ "validates :price - column \"price\" not found in products table, but `monetize` (line 2) is not read here (a macro may add the column)" ])
       end
 
+      it "keeps the plain finding once the loaded class says it has no such attribute" do
+        source = "class Product < ApplicationRecord\n  monetize :price_cents\n  validates :price, presence: true\nend\n"
+        allow(described_class).to receive(:live_method_defined?).and_return(false)
+
+        expect(warnings_for(source)).to eq([ "validates :price - column \"price\" not found in products table. " \
+                                             "Fix: add migration `rails g migration AddPriceToProducts price:string` or check concerns" ])
+        allow(described_class).to receive(:parse_and_visit).and_return(nil)
+        expect(warnings_for(source).grep(/validates/)).to eq([ "validates :price - column \"price\" not found in products table" ])
+      end
+
       it "names the macro beside a callback method it cannot find, and stays plain once the loaded class answers" do
         source = "class Product < ApplicationRecord\n  acts_as_list\n  before_save :check_top_position\nend\n"
 
@@ -1590,9 +1635,9 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
   end
 
   describe "a route to an action only the running class holds" do
-    def warnings_for(actions)
+    def warnings_for(actions, include: "")
       with_app_file("app/controllers/meta_controller.rb",
-                    "class MetaController < ApplicationController\n  %w[alpha beta].each { |a| define_method(a) { head :ok } }\nend\n") do |file, path|
+                    "class MetaController < ApplicationController\n  %w[alpha beta].each { |a| define_method(a) { head :ok } }\n#{include}end\n") do |file, path|
         root = path.delete_suffix(file)
         File.write(File.join(root, "app/controllers/application_controller.rb"), "class ApplicationController < ActionController::Base\nend\n")
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
@@ -1622,6 +1667,33 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
 
       expect(text).not_to include("alpha")
       expect(text).to include(gone)
+    end
+
+    it "names the define_method call in its hedge on the static tier" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      expect(warnings_for([])).to eq(
+        "routes to alpha, gone have no method in MetaController's own sources or ancestors and no template, " \
+        "but `define_method` (line 2) is not read here (a call that builds methods at runtime may define them)"
+      )
+    end
+
+    it "keeps the Fix line, unhedged, for an action the booted class defines nowhere beside an unread module" do
+      stub_const("MetaController", Class.new(ActionController::Base) { %w[alpha beta].each { |a| define_method(a) { head :ok } } })
+
+      text = warnings_for([], include: "  include Pundit::Authorization\n")
+
+      expect(text).to eq(gone)
+    end
+
+    it "keeps the hedge on the static tier beside an unread module" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      expect(warnings_for(%w[alpha beta], include: "  include Pundit::Authorization\n")).to eq(
+        "routes to gone have no method in MetaController's own sources or ancestors and no template, " \
+        "but Pundit::Authorization, `define_method` (line 2) are not read here " \
+        "(a gem or unread ancestor, or a call that builds methods at runtime may define them)"
+      )
     end
   end
 end

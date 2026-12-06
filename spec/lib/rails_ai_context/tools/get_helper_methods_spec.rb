@@ -333,6 +333,22 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
       expect(described_class.call(helper: "zzz_no_one_defines_this").content.first[:text]).to start_with("Helper 'zzz_no_one_defines_this' not found.")
     end
 
+    it "draws routes Rails draws on first use before asking, since a route macro can define a gem's helpers" do
+      skip "routes are drawn at boot before Rails 8" unless Rails.application.respond_to?(:reload_routes_unless_loaded)
+
+      with_fake_gem({ "lib/fake_gem/helpers.rb" => "module FakeGemRouteHelpers\n  def current_fake_gem_user; end\nend\n" },
+                    constants: [ :FakeGemRouteHelpers ]) do
+        drawn = false
+        view = Object.new.extend(FakeGemRouteHelpers)
+        allow(Rails.application).to receive(:reload_routes_unless_loaded) { drawn = true }
+        allow(ActionController::Base).to receive(:helpers) { drawn ? view : Object.new }
+
+        text = described_class.call(helper: "current_fake_gem_user").content.first[:text]
+        expect(text).to start_with("Helper 'current_fake_gem_user' is not in the app: the fake_gem gem (1.0) defines it, " \
+                                   "in `fake_gem-1.0/lib/fake_gem/helpers.rb`.")
+      end
+    end
+
     it "says not found, and that a gem may define it, static" do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(Rails.root.to_s))

@@ -191,6 +191,58 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
       allow(RailsAiContext).to receive(:static_tier?).and_return(false)
       expect(described_class.call(controller: "PostsController").content.first[:text]).not_to include("Static tier")
     end
+
+    it "says the same in the ApplicationController answer, and nothing once booted" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      text = described_class.call(controller: "ApplicationController").content.first[:text]
+      expect(text).to start_with("# ApplicationController\n\nThe base the app's controllers inherit from")
+      expect(text).to include(note)
+
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+      expect(described_class.call(controller: "ApplicationController").content.first[:text]).not_to include("Static tier")
+    end
+  end
+
+  describe "a controller whose class body builds its actions at runtime" do
+    around { |example| Dir.mktmpdir { |dir| @dir = dir and example.run } }
+
+    def answer(source, actions: [], **params)
+      FileUtils.mkdir_p(File.join(@dir, "app/controllers"))
+      File.write(File.join(@dir, "app/controllers/meta_controller.rb"), source)
+      ctx = { controllers: { controllers: { "MetaController" => { actions: actions, file: "app/controllers/meta_controller.rb" } } } }
+      [ described_class, RailsAiContext::Tools::GetContext ].each do |tool|
+        allow(tool).to receive_messages(cached_context: ctx, rails_app: RailsAiContext::StaticApp.new(@dir))
+      end
+      [ described_class.call(controller: "MetaController", detail: "full", **params),
+        RailsAiContext::Tools::GetContext.call(controller: "MetaController", **params) ].map { |r| r.content.first[:text] }
+    end
+
+    let(:meta) { "class MetaController < ApplicationController\n  %w[alpha beta].each { |a| define_method(a) { head :ok } }\nend\n" }
+    let(:clause) { ", but `define_method` (line 2) is not read here (the methods built there are read only with the app booted)" }
+
+    it "names the call on the static tier, in the actions and in an action lookup" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      controller, = answer(meta)
+      expect(controller).to include("## Actions\n(no public actions)#{clause}")
+      controller, = answer(meta.sub("end\n", "  def index; end\nend\n"), actions: %w[index])
+      expect(controller).to include("## Actions\n- `index`\n_Only the actions the source names#{clause}._")
+      answer(meta, action: "alpha").each do |text|
+        expect(text).to start_with("Action 'alpha' not found in MetaController#{clause}. Available: ")
+      end
+    end
+
+    it "adds nothing for plain defs, or once booted" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      answer("class MetaController < ApplicationController\n  def index; end\nend\n", action: "alpha").each do |text|
+        expect(text).to start_with("Action 'alpha' not found in MetaController. Available: ")
+      end
+
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+      controller, = answer(meta)
+      expect(controller).not_to include("define_method")
+      answer(meta, action: "alpha").each { |text| expect(text).to start_with("Action 'alpha' not found in MetaController. Available: ") }
+    end
   end
 
   describe "a controller a gem defines" do

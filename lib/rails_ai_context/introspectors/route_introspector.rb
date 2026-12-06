@@ -79,6 +79,8 @@ module RailsAiContext
           by_controller: group_by_controller(entries),
           api_namespaces: api_namespaces(entries),
           mounted_engines: mounts.map { |m| { engine: m[:engine], path: m[:path], condition: m[:condition], as: mount_as(m) }.compact },
+          # The route helpers Rails names the mounts by, which no row of the table above carries.
+          mount_route_names: mounts.flat_map { |m| mount_route_names(m) }.uniq,
           # Every mount parsed from routes.rb is controller-less by
           # construction, so the booted tier's count has a static answer too.
           unrouted_mounts: mounts.size,
@@ -220,6 +222,20 @@ module RailsAiContext
       # The route name a mount's as: gives it, under the names of the scopes around it.
       def mount_as(mount)
         [ mount[:name_prefix], mount[:as] ].compact.join("_") if mount[:as]
+      end
+
+      # The names Rails can give a mount's route, its as: or its app's name under the scopes around it;
+      # an engine whose file the app does not hold is named by its railtie name or its isolated namespace.
+      def mount_route_names(mount)
+        engine = mount[:engine].to_s
+        names = if mount[:as] then [ mount[:as] ]
+        elsif !engine.match?(/\A[A-Z][\w:]*\z/) then []
+        elsif (name = mount_name(engine)) then [ name ]
+        else
+          underscored = Listeners::RoutesDslListener.underscored(engine)
+          [ underscored, underscored.delete_suffix("_engine") ].uniq
+        end
+        names.map { |name| [ mount[:name_prefix], name ].compact.join("_") }
       end
 
       # The engine's railtie name from its file; an engine outside the repo is read by its namespace.

@@ -1516,6 +1516,13 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
         expect(text).to include("validate_length_of(:slug).is_at_most(20).is_at_least(3)")
       end
 
+      it "keeps a proc out of the numericality matcher" do
+        text = account_test("rspec", [ { kind: "numericality", attributes: %w[age], options: { less_than: "(proc)" } } ])
+
+        expect(text).to include("validate_numericality_of(:age)")
+        expect(code_outside_strings(text)).not_to include("(proc)")
+      end
+
       it "skips each devise :validatable rule the static tier reads" do
         Dir.mktmpdir do |dir|
           FileUtils.mkdir_p(File.join(dir, "app", "models"))

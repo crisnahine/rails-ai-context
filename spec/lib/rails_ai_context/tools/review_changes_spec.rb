@@ -463,6 +463,16 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
           expect(warnings_after(before, after)).to eq([])
         end
 
+        it "warns on a removed callback object beside a kept callback of the same kind" do
+          before = "class Post < ApplicationRecord\n  after_save :touch_parent\n  after_save AuditLogger\n  after_save Audit::Trail\nend\n"
+          after = "class Post < ApplicationRecord\n  after_save :touch_parent\nend\n"
+
+          expect(warnings_after(before, after)).to eq([
+            "- **Removed class macro**: `app/models/post.rb` - `after_save AuditLogger`",
+            "- **Removed class macro**: `app/models/post.rb` - `after_save Audit::Trail`"
+          ])
+        end
+
         it "reads a deleted file as nothing removed" do
           expect(warnings_after(old_body, nil).grep(/class macro/)).to eq([])
         end

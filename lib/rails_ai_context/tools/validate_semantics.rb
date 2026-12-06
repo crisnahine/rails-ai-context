@@ -96,6 +96,7 @@ module RailsAiContext
               @route_helper_calls << {
                 name: node.name.to_s,
                 line: node.location.start_line,
+                argued: !node.arguments.nil?,
                 scope: current_scope,
                 method_kind: current_method_kind
               }
@@ -411,48 +412,37 @@ module RailsAiContext
 
         dynamic = RailsAiContext.static_tier? ? routes[:dynamic_routes].to_i : 0
         unread = NegativeClaim.clause([ CountPhrase.call(dynamic, "dynamic route construct") ], "it may draw the route", count: dynamic) if dynamic.positive?
-        valid_names.merge(mount_route_names(routes[:mounted_engines])) if RailsAiContext.static_tier?
+        valid_names.merge(Array(routes[:mount_route_names])) if RailsAiContext.static_tier?
         [ valid_names.merge(direct_route_names), helper_shaped_columns(file, context) | app_helper_methods, unread.to_s ]
       end
 
-      # Rails names a mount its as:, else its class underscored, or an engine's railtie name, which only the engine's file holds.
-      private_class_method def self.mount_route_names(mounts)
-        Array(mounts).flat_map do |mount|
-          next [ mount[:as] ] if mount[:as]
-          next [] unless mount[:engine].to_s.match?(/\A[A-Z][\w:]*\z/)
-
-          name = Introspectors::Listeners::RoutesDslListener.underscored(mount[:engine])
-          [ name, name.delete_suffix("_engine") ]
-        end
-      end
-
-      private_class_method def self.route_helper_warning(helper, valid_names, methods, unread)
+      private_class_method def self.route_helper_warning(helper, valid_names, methods, unread, argued:)
         return nil if methods.include?(helper)
 
         name = helper.sub(/_(path|url)\z/, "")
         return nil if ASSET_HELPER_PREFIXES.any? { |p| name.start_with?(p) }
         return nil if %w[edit new polymorphic].include?(name)
-        return nil if valid_names.include?(name) || url_helper?(helper) || view_helper?(helper, name)
+        return nil if valid_names.include?(name) || url_helper?(helper) || view_helper?(helper, name, argued)
 
         "#{helper} - route helper not found#{unread}"
       end
 
-      private_class_method def self.view_helper?(helper, name)
+      # Static, a Devise name passes only when called with the scope it takes; bare, it may be a missing route.
+      private_class_method def self.view_helper?(helper, name, argued)
         return !runtime_helper_path(helper).nil? unless RailsAiContext.static_tier?
 
-        DEVISE_VIEW_HELPERS.include?(name) && RailsAiContext::GemLock.for(rails_app.root).present?("devise")
+        argued && DEVISE_VIEW_HELPERS.include?(name) && RailsAiContext::GemLock.for(rails_app.root).present?("devise")
       end
 
       # Booted, the app's url_helpers answer for every helper its routes
-      # define, a `direct` route and the ones Rails' engines draw included;
-      # Rails 8 draws routes on first use, so they are drawn first.
+      # define, a `direct` route and the ones Rails' engines draw included.
       private_class_method def self.url_helper?(helper)
         return helper.match?(FRAMEWORK_ROUTE_HELPER) if RailsAiContext.static_tier?
 
         app = rails_app
         return false unless app.respond_to?(:routes)
 
-        app.reload_routes_unless_loaded if app.respond_to?(:reload_routes_unless_loaded)
+        draw_routes
         app.routes.url_helpers.method_defined?(helper)
       rescue StandardError => e
         RailsAiContext.debug_fail(e, false, label: "url_helper?")
@@ -505,12 +495,12 @@ module RailsAiContext
         seen = Set.new
         visitor.route_helper_calls.filter_map do |call|
           helper = call[:name]
-          next if seen.include?(helper)
-          seen << helper
+          next if seen.include?([ helper, call[:argued] ])
+          seen << [ helper, call[:argued] ]
           next if visitor.local_route_method_defined?(helper, call[:scope], call[:method_kind])
 
-          route_helper_warning(helper, valid_names, methods, unread)
-        end
+          route_helper_warning(helper, valid_names, methods, unread, argued: call[:argued])
+        end.uniq
       end
 
       # Regex fallback
@@ -520,14 +510,15 @@ module RailsAiContext
 
         seen = Set.new
         local_method_names = local_route_like_method_names(content)
-        content.scan(/\b(\w+)_(path|url)\b/).filter_map do |name, suffix|
+        content.scan(/\b(\w+)_(path|url)\b(\(\s*[^\s)])?/).filter_map do |name, suffix, argument|
           helper = "#{name}_#{suffix}"
-          next if seen.include?(helper)
-          seen << helper
+          argued = !argument.nil?
+          next if seen.include?([ helper, argued ])
+          seen << [ helper, argued ]
           next if local_method_names.include?(helper)
 
-          route_helper_warning(helper, valid_names, methods, unread)
-        end
+          route_helper_warning(helper, valid_names, methods, unread, argued: argued)
+        end.uniq
       end
 
       # A column named `shared_inbox_url` reads as a receiverless call to a
@@ -575,10 +566,12 @@ module RailsAiContext
         visitor.validates_calls.each do |vc|
           vc[:columns].each do |col|
             next if visitor.virtual_attributes.include?(col) || methods.include?(col) || valid[:columns].include?(col)
-            next if live_method_defined?(valid[:model], col)
+            live = live_method_defined?(valid[:model], col)
+            next if live
 
             missing = "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table"
-            warnings << if unread.empty?
+            # Booted, the running class has every attribute a macro added.
+            warnings << if unread.empty? || !live.nil?
               "#{missing}. Fix: add migration `rails g migration Add#{col.camelize}To#{valid[:table].camelize} #{col}:string` or check concerns"
             else
               missing + unread
@@ -605,9 +598,10 @@ module RailsAiContext
             col = m[0]
             break if after.include?("#{col}:")
             next if col == col.capitalize || methods.include?(col) || valid[:columns].include?(col)
-            next if live_method_defined?(valid[:model], col)
+            live = live_method_defined?(valid[:model], col)
+            next if live
 
-            warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table#{unread}"
+            warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table#{unread if live.nil?}"
           end
         end
         warnings
@@ -773,9 +767,9 @@ module RailsAiContext
         return warnings if missing.empty?
 
         root = rails_app.root.to_s
+        source = SafeFile.read(File.join(root, "app/controllers/#{relative}_controller.rb"))
         chain = Introspectors::ActionPresence.read(
-          root, ctrl_class, SafeFile.read(File.join(root, "app/controllers/#{relative}_controller.rb")),
-          prefix: relative, lookup: Introspectors::ActionPresence.lookup(root, controllers[:controllers])
+          root, ctrl_class, source, prefix: relative, lookup: Introspectors::ActionPresence.lookup(root, controllers[:controllers])
         )
         missing = missing.reject do |route|
           action = route[:action].to_s
@@ -783,18 +777,31 @@ module RailsAiContext
         end
         return warnings if missing.empty?
 
-        unread = chain.unread
-        if unread.any?
-          names = missing.map { |route| route[:action].to_s }.uniq
-          return warnings << "routes to #{names.join(', ')} have no method in #{ctrl_class}'s own sources or ancestors and no " \
-                             "template#{NegativeClaim.clause(unread.uniq, 'a gem or unread ancestor may define them')}"
+        built = RailsAiContext.static_tier? ? Introspectors::ActionPresence.runtime_builders(source, ctrl_class) : []
+        hedged = chain.unread.any? || built.any? ? missing.reject { |route| live_absent?(ctrl_class, route[:action]) } : []
+        if hedged.any?
+          names = hedged.map { |route| route[:action].to_s }.uniq
+          why = [ ("a gem or unread ancestor" if chain.unread.any?), ("a call that builds methods at runtime" if built.any?) ].compact.join(", or ")
+          warnings << "routes to #{names.join(', ')} have no method in #{ctrl_class}'s own sources or ancestors and no " \
+                      "template#{NegativeClaim.clause(chain.unread.uniq + built, "#{why} may define them")}"
         end
+        missing -= hedged
 
         missing.each do |route|
           action = route[:action]
           warnings << "route #{route[:verb]} #{route[:path]} \u2192 #{action} - action not found in #{ctrl_class}. Fix: add `def #{action}; end` to #{ctrl_class} or remove the route"
         end
         warnings
+      end
+
+      # Booted, the running class says no method by that name is defined anywhere in its ancestors.
+      private_class_method def self.live_absent?(ctrl_class, action)
+        return false if RailsAiContext.static_tier?
+
+        klass = Introspectors::EagerLoad.constant(ctrl_class)
+        klass.is_a?(Class) && !klass.method_defined?(action.to_s) && !klass.private_method_defined?(action.to_s)
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, false, label: "live_absent?")
       end
 
       # Booted, the running class answers for an action the listing missed.

@@ -730,8 +730,8 @@ module RailsAiContext
         (written + generated).map { |m| Introspectors::ActionResolver.signature(m) }.uniq
       end
 
-      # On the booted tier reflection has already answered associations,
-      # validations and enums for the concern, so the bare line overstates
+      # On the booted tier reflection and the registries have already answered
+      # all but the concern's macros, so the bare line overstates
       # what an unread file costs.
       private_class_method def self.unread_concerns_line(unread)
         "#{RailsAiContext::Confidence::UNAVAILABLE} #{count_phrase(unread.size, "concern")} " \
@@ -756,12 +756,9 @@ module RailsAiContext
         Array(data[:macros_unread]).reject { |call| shown.include?(call[:name]) }
       end
 
+      # Booted, reflection and the running class's registries answer everything but a macro no registry records.
       private_class_method def self.unread_gap_label
-        return "" if RailsAiContext.static_tier?
-
-        keys = Introspectors::ModelIntrospector::MERGED_CONCERN_KEYS -
-          Introspectors::ModelIntrospector::REFLECTED_CONCERN_KEYS
-        " for #{keys.to_sentence(last_word_connector: " and ")}"
+        RailsAiContext.static_tier? ? "" : " for macros no registry records"
       end
 
       # Public method names from a concern's source file

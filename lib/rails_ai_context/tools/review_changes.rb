@@ -548,7 +548,10 @@ module RailsAiContext
         PLAIN_BODY_CALLS = (RailsAiContext::ClassDeclarations::PLAIN_CALLS | %i[attr_reader attr_writer attr_accessor]).freeze
         MIXIN_CALLS = %i[include extend prepend].freeze
 
-        # The old side's first line of each class-body call its class no longer makes with at least the same symbol and string arguments.
+        COMPARED_ARGS = [ Prism::SymbolNode, Prism::StringNode, Prism::ConstantReadNode, Prism::ConstantPathNode ].freeze
+
+        # The old side's first line of each class-body call its class no longer makes with at least the same
+        # symbol, string and constant arguments; a constant the new call passes as an option value counts as kept.
         def removed_macros(diff)
           old_side, new_side = diff_sides(diff)
           old_calls, new_calls = [ old_side, new_side ].map { |side| body_calls(side.join("\n")) }
@@ -556,12 +559,12 @@ module RailsAiContext
 
           old_calls.flat_map do |class_name, calls|
             kept = new_calls[class_name] or next []
-            calls.reject { |name, args, _| kept.any? { |other, other_args, _| other == name && (args - other_args).empty? } }
+            calls.reject { |name, args, _| kept.any? { |other, _, _, held| other == name && (args - held).empty? } }
                  .map { |_, _, line| old_side[line - 1].strip }
           end
         end
 
-        # { class name => [[call name, symbol and string argument sources, line]] }, nil when the source does not parse.
+        # { class name => [[call name, compared argument sources, line, those plus option-value constants]] }, nil when the source does not parse.
         def body_calls(source)
           result = RailsAiContext::AstCache.parse_string(source)
           return nil unless result.success?
@@ -573,8 +576,11 @@ module RailsAiContext
             (found[name] ||= []).concat(statements.grep(Prism::CallNode).filter_map do |call|
               next if call.receiver || macro_skipped?(call)
 
-              args = Array(call.arguments&.arguments).select { |arg| arg.is_a?(Prism::SymbolNode) || arg.is_a?(Prism::StringNode) }.map(&:slice)
-              [ call.name, args, call.location.start_line ]
+              all = Array(call.arguments&.arguments)
+              args = all.select { |arg| COMPARED_ARGS.any? { |type| arg.is_a?(type) } }.map(&:slice)
+              options = all.grep(Prism::KeywordHashNode).flat_map(&:elements).grep(Prism::AssocNode).map(&:value)
+              constants = options.select { |value| value.is_a?(Prism::ConstantReadNode) || value.is_a?(Prism::ConstantPathNode) }.map(&:slice)
+              [ call.name, args, call.location.start_line, args + constants ]
             end)
           end
         end

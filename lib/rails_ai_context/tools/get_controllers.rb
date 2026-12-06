@@ -266,6 +266,8 @@ module RailsAiContext
 
       # Booted: what the running chain holds beyond the filters the source declares, a gem's on_load hook's included.
       private_class_method def self.undeclared_filters_line(declared)
+        return STATIC_FILTERS if RailsAiContext.static_tier?
+
         base = live_application_controller or return nil
 
         root = rails_app.root.to_s
@@ -346,8 +348,19 @@ module RailsAiContext
         "#{" (`#{runtime[:label]}`)" if runtime[:label]}#{Serializers::SectionFacts.origin_tag(runtime)}"
       end
 
-      def self.missing_action_message(controller_name, action_name, actions)
-        "Action '#{echo_input(action_name)}' not found in #{controller_name}. Available: #{actions.join(', ')}"
+      def self.missing_action_message(controller_name, action_name, actions, ctx = cached_context)
+        "Action '#{echo_input(action_name)}' not found in #{controller_name}#{runtime_built_clause(ctx, controller_name)}. " \
+          "Available: #{actions.join(', ')}"
+      end
+
+      # Static, the calls in the controller's class body that build methods only running them names.
+      def self.runtime_built_clause(ctx, controller_name)
+        return "" unless RailsAiContext.static_tier?
+
+        file = RailsAiContext::Payload.controller_file(ctx, controller_name)
+        source = file && safe_read(rails_app.root.join(file).to_s)
+        RailsAiContext::NegativeClaim.clause(RailsAiContext::Introspectors::ActionPresence.runtime_builders(source, controller_name),
+                                             RailsAiContext::Introspectors::ActionPresence::BUILT_WHY)
       end
 
       private_class_method def self.format_action_source(controller_name, info, action_name)
@@ -674,11 +687,13 @@ module RailsAiContext
         lines << "**Layout:** #{RailsAiContext::Introspectors::ControllerSettings.layout_phrase(declared[:layout])}" if declared[:layout]
 
         lines << "" << "## Actions"
+        built = runtime_built_clause(ctx, name)
         lines << if info[:actions]&.any?
           info[:actions].map { |a| "- `#{a}`#{runtime_place(info, a)}" }.join("\n")
         else
-          Serializers::SectionFacts.actions_phrase(info)
+          "#{Serializers::SectionFacts.actions_phrase(info)}#{built}"
         end
+        lines << "_Only the actions the source names#{built}._" if info[:actions]&.any? && !built.empty?
 
         chain = RailsAiContext::ActionFilters.for_controller(ctx, name, root: rails_app.root.to_s)
         if chain.values.any?(&:any?)

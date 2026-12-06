@@ -53,6 +53,7 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
   describe "a model calling a class macro the static tier does not expand" do
     around do |example|
       Dir.mktmpdir do |dir|
+        @dir = dir
         FileUtils.mkdir_p(File.join(dir, "app", "models"))
         File.write(File.join(dir, "app", "models", "pt_rec.rb"), "class PtRec < ApplicationRecord\n  has_paper_trail\nend\n")
         File.write(File.join(dir, "app", "models", "plain.rb"), "class Plain < ApplicationRecord\nend\n")
@@ -73,6 +74,20 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
     it "names the macro where it would say the model has none" do
       expect(text_for(model: "PtRec")).to include("No callbacks defined, but `has_paper_trail` (line 2) is not read here (a macro may add callbacks).")
       expect(text_for(model: "Plain")).to include("No callbacks defined.\n")
+    end
+
+    it "keeps an interpolated callback name as written and says it is built at runtime" do
+      File.write(File.join(@dir, "app/models/meta_loop_rec.rb"),
+                 "class MetaLoopRec < ApplicationRecord\n  %w[a b].each { |n| before_save :\"norm_\#{n}\" }\nend\n")
+      @models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(@dir)).static_call
+      allow(described_class).to receive(:cached_context).and_return(models: @models)
+      note = "_Built at runtime, so shown as written: `:\"norm_\#{n}\"`._"
+
+      expect(text_for(model: "MetaLoopRec")).to include("- **before_save** → `:\"norm_\#{n}\"`", note)
+      expect(text_for(detail: "full")).to include(note)
+      expect(text_for(model: "Saver")).not_to include("Built at runtime")
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+      expect(text_for(model: "MetaLoopRec")).not_to include("Built at runtime")
     end
 
     it "lists the models with such a macro under the listing" do

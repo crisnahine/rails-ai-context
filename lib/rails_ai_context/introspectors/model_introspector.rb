@@ -1703,10 +1703,6 @@ module RailsAiContext
       # The model walks keep callbacks on a library's chains; class_declarations checks each against the model.
       LISTENERS = SourceIntrospector::LISTENER_MAP.merge(callbacks: -> { Listeners::CallbacksListener.new(library_chains: true) }).freeze
 
-      # Reflection answers these whether or not the concern's file was read,
-      # so on the booted tier an unread concern costs the other keys only.
-      REFLECTED_CONCERN_KEYS = %i[associations validations enums].freeze
-
       # The class's declarations through its concerns and its bases, as ClassDeclarations walks them,
       # merged the way a model reads them: [data, unread concerns, unread bases, hidden concerns, own body, unread class-body calls].
       # `chains` are the callback chains the booted model holds; nil keeps only the callbacks the source shows a chain for.

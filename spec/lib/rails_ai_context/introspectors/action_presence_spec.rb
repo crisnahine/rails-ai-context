@@ -15,6 +15,31 @@ RSpec.describe RailsAiContext::Introspectors::ActionPresence do
     end
   end
 
+  describe ".runtime_builders" do
+    it "names a computed define_method and a string eval in the class body, outside any def and any nested class" do
+      source = <<~RUBY
+        module Admin
+          class MetaController < ApplicationController
+            %w[alpha beta].each { |a| define_method(a) { head :ok } }
+            define_method(:literal) { head :ok }
+            class_eval "def gamma; end"
+            class_eval { def delta; end }
+            def later
+              define_method(name) { }
+            end
+            class Inner
+              define_method(name) { }
+            end
+          end
+        end
+      RUBY
+
+      expect(described_class.runtime_builders(source, "Admin::MetaController")).to eq([ "`define_method` (line 3)", "`class_eval` (line 5)" ])
+      expect(described_class.runtime_builders(source, "MetaController")).to eq([])
+      expect(described_class.runtime_builders("class PlainController < ApplicationController\n  def index; end\nend\n", "PlainController")).to eq([])
+    end
+  end
+
   let(:app_base) { { "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\n  def ping; end\nend\n" } }
 
   it "reads the controller, its ancestors and the modules they include" do
