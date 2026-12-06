@@ -589,9 +589,7 @@ module RailsAiContext
           "the #{spec.name} gem (#{spec.version}) defines" if spec
         end
 
-        def owning_gem(path)
-          Gem.loaded_specs.values.select { |s| path.to_s.start_with?("#{s.full_gem_path}/") }.max_by { |s| s.full_gem_path.length }
-        end
+        def owning_gem(path) = RailsAiContext::PortablePath.owning_gem(path)
 
         CONSTANT_PATH = /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/
 

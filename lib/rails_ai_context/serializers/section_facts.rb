@@ -28,6 +28,18 @@ module RailsAiContext
         notice ? [ notice, "" ] : []
       end
 
+      REFLECTION_ONLY = "reflection only: no line the source reader parses declares it"
+
+      # Where a booted fact the source does not declare comes from, for a validation, a callback, a scope or a macro alike.
+      def origin_tag(entry)
+        return "" unless entry.is_a?(Hash)
+
+        if entry[:added_by] then " _(added by #{entry[:added_by]})_"
+        elsif entry[:reflection_only] then " _(#{REFLECTION_ONLY})_"
+        else ""
+        end
+      end
+
       def models_line(ctx)
         models = Payload.models(ctx)
         models.any? ? "- Models: #{models.size}" : nil

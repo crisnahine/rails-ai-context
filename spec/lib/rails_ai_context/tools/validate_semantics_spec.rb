@@ -1018,6 +1018,23 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         allow(described_class).to receive(:live_method_defined?).and_return(false)
         expect(warnings_for(source)).to eq([ "before_save :check_top_position - method not found in Product" ])
       end
+
+      it "reports no missing column for an attribute the running class defines" do
+        source = "class Product < ApplicationRecord\n  acts_as_taggable_on :tags\n  validates :tag_list, presence: true\nend\n"
+        allow(described_class).to receive(:live_method_defined?).and_return(nil)
+        allow(described_class).to receive(:live_method_defined?).with("Product", "tag_list").and_return(true)
+
+        expect(warnings_for(source)).to eq([])
+      end
+
+      it "reports a callback method the running class lacks though the model includes a module, and stays silent statically" do
+        source = "class Product < ApplicationRecord\n  include GemTrail\n  before_save :nope\nend\n"
+
+        expect(warnings_for(source)).to eq([])
+
+        allow(described_class).to receive(:live_method_defined?).and_return(false)
+        expect(warnings_for(source)).to eq([ "before_save :nope - method not found in Product" ])
+      end
     end
 
     # The payload lists thirty instance methods, so a callback naming one the

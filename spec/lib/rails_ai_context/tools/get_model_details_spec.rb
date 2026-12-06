@@ -771,6 +771,36 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
   end
 
+  describe "what a booted model's registries hold that its source does not declare" do
+    it "tags a gem's callback and scope, lists the macros runtime code adds, and says reflection reports more methods" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          path = File.join(dir, "app", "models", "pt_rec.rb")
+          FileUtils.mkdir_p(File.dirname(path))
+          body = "  has_many :comments\n  def summary; end\n"
+          File.write(path, "class PtRec < ApplicationRecord\n#{body}end\n")
+          model = Class.new(ApplicationRecord) { self.table_name = "posts" }
+          model.define_singleton_method(:name) { "PtRec" }
+          model.class_eval(body, path, 2)
+          model.class_eval("def ignite; end\nbefore_save { true }\nscope :kept, -> { all }", File.join(gem_dir, "lib/x.rb"), 7)
+          model.class_eval("accepts_nested_attributes_for :comments", File.join(dir, "config/initializers/patch.rb"), 1)
+          details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
+          described_class.reset_cache!
+          allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
+          allow(described_class).to receive(:cached_context).and_return(models: { "PtRec" => details })
+
+          text = described_class.call(model: "PtRec").content.first[:text]
+
+          expect(text).to include("- `kept` _(reflection only: no line the source reader parses declares it)_",
+                                  "- `before_save`: fake_gem-1.0/lib/x.rb:8 _(added by fake_gem)_",
+                                  "- `accepts_nested_attributes_for :comments` _(reflection only: no line the source reader parses declares it)_",
+                                  "## Key instance methods\n- `summary`")
+          expect(text).to match(/_Reflection reports \d+ instance methods on PtRec; this list is the ones its source defines\._/)
+        end
+      end
+    end
+  end
+
   # Delegations and accessors sit at the top of a model, so listing them in
   # source order filled the 25-row cap before the first def.
   describe "a model whose generated methods outnumber the cap" do

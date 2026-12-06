@@ -6245,7 +6245,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
         booted = introspector.send(:extract_model_details, model)
 
-        expect(booted[:scopes].map { |s| s[:name] }).to eq([ "from_the_app" ])
+        # The gem's scope is read from the running class alone, with no body from its file.
+        expect(booted[:scopes]).to eq([ { name: "from_the_app", body: "all", required_params: [], confidence: "[VERIFIED]" },
+                                        { name: "from_the_gem", reflection_only: true } ])
         # The static tier keeps it as a model on the scope it declares, and reads the same one.
         expect(introspector.static_call["Widget"][:scopes].map { |s| s[:name] }).to eq([ "from_the_app" ])
       ensure
@@ -7629,6 +7631,299 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       expect(unread.transform_values { |model| model[:macros_unread].map { |call| call.slice(:name, :line, :file) } })
         .to eq("User" => [ { name: "devise", line: 4, file: nil } ], "Admin::User" => [ { name: "devise", line: 4, file: nil } ])
       expect(unread["User"][:macros_unread].first[:text]).to eq("devise :database_authenticatable, :registerable")
+    end
+  end
+
+  describe "what the booted registries hold that the source does not name" do
+    around do |example|
+      connection = ActiveRecord::Base.connection
+      connection.create_table(:zq_registry_posts, force: true) do |t|
+        t.string :title
+        t.text :body
+        t.string :canonical_url
+        t.boolean :published
+        t.integer :comments_count
+      end
+      example.run
+    ensure
+      connection&.drop_table(:zq_registry_posts, if_exists: true)
+    end
+
+    def write_model(dir, class_name, body = "")
+      path = File.join(dir, "app", "models", "#{class_name.underscore}.rb")
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, "class #{class_name} < ApplicationRecord\n#{body}end\n")
+      path
+    end
+
+    def booted(dir, class_name, parent: ApplicationRecord)
+      model = Class.new(parent) { self.table_name = "zq_registry_posts" }
+      model.define_singleton_method(:name) { class_name }
+      yield model if block_given?
+      described_class.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
+    end
+
+    it "lists a gem's block callback by its file and line, tagged with the gem" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          write_model(dir, "Audited")
+
+          details = booted(dir, "Audited") { |m| m.class_eval("before_save { true }", File.join(gem_dir, "lib/x.rb"), 7) }
+
+          expect(details[:callbacks]).to eq("before_save" => [ "fake_gem-1.0/lib/x.rb:7" ])
+          expect(details[:callback_origins]).to eq("before_save" => [ { added_by: "fake_gem", label: "fake_gem-1.0/lib/x.rb:7" } ])
+        end
+      end
+    end
+
+    it "lists a gem's symbol callback by name, tagged with the gem that defines the method" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          write_model(dir, "Audited")
+
+          details = booted(dir, "Audited") do |m|
+            m.class_eval("def audit_create; end\nafter_create :audit_create", File.join(gem_dir, "lib/x.rb"), 7)
+          end
+
+          expect(details[:callbacks]).to eq("after_create" => [ "audit_create" ])
+          expect(details[:callback_origins]).to eq("after_create" => [ { added_by: "fake_gem", label: "fake_gem-1.0/lib/x.rb:7" } ])
+        end
+      end
+    end
+
+    it "adds nothing for what Rails registers itself: dependent, touch and autosave" do
+      Dir.mktmpdir do |dir|
+        body = "  belongs_to :user, touch: true\n  has_many :comments, dependent: :destroy, autosave: true\n"
+        path = write_model(dir, "Article", body)
+
+        details = booted(dir, "Article") { |m| m.class_eval(body, path, 2) }
+
+        expect(details[:callbacks]).to eq({})
+        expect(details).not_to have_key(:callback_origins)
+      end
+    end
+
+    it "lists a callback the app declares once, a symbol and a block alike" do
+      Dir.mktmpdir do |dir|
+        body = "  def stamp; end\n  before_save :stamp\n  after_save do\n    true\n  end\n"
+        path = write_model(dir, "Stamped", body)
+
+        details = booted(dir, "Stamped") { |m| m.class_eval(body, path, 2) }
+
+        expect(details[:callbacks]).to eq("before_save" => [ "stamp" ], "after_save" => [ "[inline_block]" ])
+        expect(details).not_to have_key(:callback_origins)
+      end
+    end
+
+    it "lists the names a loop's interpolated callback produced, in place of its source text" do
+      Dir.mktmpdir do |dir|
+        body = "  %w[a b].each { |n| before_save :\"norm_\#{n}\" }\n"
+        path = write_model(dir, "Normed", body)
+
+        details = booted(dir, "Normed") { |m| m.class_eval(body, path, 2) }
+
+        expect(details[:callbacks]).to eq("before_save" => %w[norm_a norm_b])
+      end
+    end
+
+    it "places a gem's callback where Rails runs it among the app's, for before, around and after" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          app_lines = [ "before_save :a", "before_save :b", "around_save :e", "around_save :f", "after_save :c", "after_save :d" ]
+          path = write_model(dir, "Placed", app_lines.map { |line| "  #{line}\n" }.join)
+          gem_file = File.join(gem_dir, "lib/x.rb")
+
+          details = booted(dir, "Placed") do |m|
+            app_lines.each_slice(2).with_index do |(first, second), i|
+              m.class_eval(first, path, 2 + (i * 2))
+              kind = first.split("_").first
+              m.class_eval("#{kind}_save { |_r, blk = nil| blk&.call }", gem_file, 10 + i)
+              m.class_eval(second, path, 3 + (i * 2))
+            end
+          end
+
+          expect(details[:callbacks]).to eq("before_save" => [ "a", "fake_gem-1.0/lib/x.rb:10", "b" ],
+                                            "around_save" => [ "e", "fake_gem-1.0/lib/x.rb:11", "f" ],
+                                            "after_save" => [ "c", "fake_gem-1.0/lib/x.rb:12", "d" ])
+        end
+      end
+    end
+
+    it "keeps a gem callback's own kind: around_save stays around_save, after_commit on: :create stays after_commit" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          write_model(dir, "Kinded")
+
+          details = booted(dir, "Kinded") do |m|
+            m.class_eval("def wrap; yield; end\naround_save :wrap\ndef sync; end\nafter_commit :sync, on: :create", File.join(gem_dir, "lib/x.rb"), 1)
+          end
+
+          expect(details[:callbacks]).to eq("around_save" => [ "wrap" ], "after_commit" => [ "sync" ])
+        end
+      end
+    end
+
+    it "reads nothing from the validate chain" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          write_model(dir, "Checked")
+
+          details = booted(dir, "Checked") { |m| m.class_eval("validate { true }", File.join(gem_dir, "lib/x.rb"), 3) }
+
+          expect(details[:callbacks]).to eq({})
+        end
+      end
+    end
+
+    it "leaves out a callback from outside the app and its gems, so no label is an absolute path" do
+      Dir.mktmpdir do |dir|
+        write_model(dir, "Outside")
+
+        details = booted(dir, "Outside") { |m| m.class_eval("before_save { true }", "/opt/elsewhere/patch.rb", 4) }
+
+        expect(details[:callbacks]).to eq({})
+      end
+    end
+
+    it "lists an app callback the source walk did not name by its app-relative line, read from the running app" do
+      Dir.mktmpdir do |dir|
+        write_model(dir, "Prepared")
+
+        details = booted(dir, "Prepared") { |m| m.class_eval("before_save { true }", File.join(dir, "config/initializers/patch.rb"), 4) }
+
+        expect(details[:callbacks]).to eq("before_save" => [ "config/initializers/patch.rb:4" ])
+        expect(details[:callback_origins]).to eq("before_save" => [ { reflection_only: true, label: "config/initializers/patch.rb:4" } ])
+      end
+    end
+
+    it "does not repeat a parent model's gem callback as the subclass's own" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          write_model(dir, "Parent")
+          write_model(dir, "Child")
+          parent = Class.new(ApplicationRecord) { self.table_name = "zq_registry_posts" }
+          parent.define_singleton_method(:name) { "Parent" }
+          parent.class_eval("before_save { true }", File.join(gem_dir, "lib/x.rb"), 7)
+
+          expect(booted(dir, "Child", parent: parent)[:callbacks]).to eq({})
+          expect(booted(dir, "Child", parent: parent) { |m| m.class_eval("after_save { true }", File.join(gem_dir, "lib/x.rb"), 9) }[:callbacks])
+            .to eq("after_save" => [ "fake_gem-1.0/lib/x.rb:9" ])
+        end
+      end
+    end
+
+    it "lists a gem's default scope, tagged, beside the one the app declares" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          body = "  default_scope { order(:id) }\n"
+          path = write_model(dir, "Kept", body)
+
+          details = booted(dir, "Kept") do |m|
+            m.class_eval(body, path, 2)
+            m.class_eval("default_scope { where(published: true) }", File.join(gem_dir, "lib/x.rb"), 5)
+          end
+
+          expect(details[:default_scopes]).to eq([ { body: "order(:id)", confidence: "[VERIFIED]" },
+                                                   { added_by: "fake_gem", label: "fake_gem-1.0/lib/x.rb:5" } ])
+        end
+      end
+    end
+
+    it "lists a scope a gem defines among the scopes, read from the running class, and not among the class methods" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          body = "  scope :recent, -> { order(:id) }\n  enum :comments_count, { few: 0, many: 1 }\n"
+          path = write_model(dir, "Discarded", body)
+
+          details = booted(dir, "Discarded") do |m|
+            m.class_eval(body, path, 2)
+            m.class_eval("scope :kept, -> { where(published: true) }", File.join(gem_dir, "lib/x.rb"), 3)
+          end
+
+          expect(details[:scopes].map { |s| s.slice(:name, :reflection_only) }).to eq([ { name: "recent" }, { name: "kept", reflection_only: true } ])
+          expect(details[:class_methods]).not_to include("kept")
+        end
+      end
+    end
+
+    def reflected_macros(dir, class_name, source_body, runtime)
+      path = write_model(dir, class_name, source_body)
+      booted(dir, class_name) do |m|
+        m.class_eval(source_body, path, 2) unless source_body.empty?
+        m.class_eval(runtime, File.join(dir, "config/initializers/patch.rb"), 1)
+      end[:reflected_macros]
+    end
+
+    it "lists accepts_nested_attributes_for that runtime code outside the model file adds" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Nested", "  has_many :comments\n", "accepts_nested_attributes_for :comments"))
+          .to eq([ { text: "accepts_nested_attributes_for :comments", reflection_only: true } ])
+      end
+    end
+
+    it "lists nothing the source already names" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Nested", "  has_many :comments\n  accepts_nested_attributes_for :comments\n", "true")).to be_nil
+      end
+    end
+
+    it "lists encrypts that runtime code adds" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Secret", "", "encrypts :title")).to eq([ { text: "encrypts :title", reflection_only: true } ])
+      end
+    end
+
+    it "lists a store accessor that runtime code adds" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Stored", "", "store_accessor :body, :theme")).to eq([ { text: "store_accessor :body, :theme", reflection_only: true } ])
+      end
+    end
+
+    it "lists an attribute alias that runtime code adds" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Aliased", "", "alias_attribute :headline, :title"))
+          .to eq([ { text: "alias_attribute :headline, :title", reflection_only: true } ])
+      end
+    end
+
+    it "lists an attribute that is no column, which runtime code declares" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Attributed", "", "attribute :draft_note, :string"))
+          .to eq([ { text: "attribute :draft_note", reflection_only: true } ])
+      end
+    end
+
+    it "lists a serialized column that runtime code declares" do
+      Dir.mktmpdir do |dir|
+        declaration = ActiveRecord.version >= Gem::Version.new("7.1") ? "serialize :body, coder: JSON" : "serialize :body, JSON"
+        expect(reflected_macros(dir, "Serialized", "", declaration)).to eq([ { text: "serialize :body", reflection_only: true } ])
+      end
+    end
+
+    it "lists a read-only attribute that runtime code declares" do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Frozen", "", "attr_readonly :canonical_url"))
+          .to eq([ { text: "attr_readonly :canonical_url", reflection_only: true } ])
+      end
+    end
+
+    it "leaves the static tier's answer as the source gives it" do
+      Dir.mktmpdir do |dir|
+        write_model(dir, "Normed", "  %w[a b].each { |n| before_save :\"norm_\#{n}\" }\n  scope :recent, -> { order(:id) }\n")
+
+        static = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Normed"]
+
+        expect(static[:callbacks]).to eq("before_save" => [ ':"norm_#{n}"' ])
+        expect(static[:scopes]).to eq([ { name: "recent", body: "order(:id)", required_params: [], confidence: "[STATIC]" } ])
+        expect(static.keys).not_to include(:callback_origins, :reflected_macros)
+      end
+    end
+
+    it "lists a normalization that runtime code declares", if: ApplicationRecord.respond_to?(:normalizes) do
+      Dir.mktmpdir do |dir|
+        expect(reflected_macros(dir, "Normalized", "", "normalizes :title, with: ->(t) { t.strip }"))
+          .to eq([ { text: "normalizes :title", reflection_only: true } ])
+      end
     end
   end
 end

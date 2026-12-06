@@ -929,6 +929,9 @@ order (`load_defaults 7.1`). A method declared again shows once with the later
 declaration's conditions. A block or lambda callback shows its declaration at
 `detail: "full"`, and turbo-rails' broadcast macros (`broadcasts_refreshes`,
 `broadcasts_to` and the rest) are listed as the commit callbacks they declare.
+On a booted app the model's callback chains are read too, so a callback a gem
+or runtime code adds is listed where Rails runs it, tagged with the gem or as
+read from the running app; Rails' own callbacks are left out.
 
 ### rails_get_helper_methods
 
@@ -1756,7 +1759,7 @@ When running the MCP server via `rails ai:serve`, **live reload** notifies conne
 
 Answers never wait on it. Every tool call and resource read first checks the watched files, with `listen` or without it (a new Rails 8 app does not bundle it), and when one changed it reloads the app's code and drops the caches - so an answer sees every edit made before the call began, one made a moment earlier included, which `listen` would deliver only after its debounce. The check stats each watched directory and file and reads a directory again only when it changed: about a millisecond on a small app, about 30 ms at 10,000 files. Calls made at the same time, over HTTP, wait for one check together; calls one after another each check.
 
-A server whose app cannot reload code - `RAILS_ENV=test`, or production with eager loading, where `config.enable_reloading` is off - keeps the code it booted with. What reflection reads, such as associations and enums, then stays as of boot (validations and callbacks are read off the source, so they still follow the edit), and once a file under the app's autoload paths changes, every answer ends with a note naming it: restart the server to see the edit.
+A server whose app cannot reload code - `RAILS_ENV=test`, or production with eager loading, where `config.enable_reloading` is off - keeps the code it booted with. What reflection reads, such as associations and enums, then stays as of boot (validations and callbacks are read off the source, so they still follow the edit; one no source line declares is read from the running class and stays as of boot), and once a file under the app's autoload paths changes, every answer ends with a note naming it: restart the server to see the edit.
 
 One save a reload can miss: Bootsnap's compile cache knows a Ruby file by its size and the second of its mtime, so a file saved twice within one second at the same size can reload as the first save. Every answer then names the file until it is saved again a second later ([Known limits](COMPATIBILITY.md#known-limits)).
 

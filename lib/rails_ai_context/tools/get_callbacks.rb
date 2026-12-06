@@ -8,7 +8,9 @@ module RailsAiContext
         "Use when: understanding side effects, debugging callback chains, or checking what happens on save/create/destroy. " \
         "Specify model:\"User\" for one model's callbacks. detail:\"full\" includes callback method source code. " \
         "The list is what the model, its base classes and its concerns declare, and within one type the order is the order Rails runs them, " \
-        "a before_ or around_ callback with prepend: true first, and after_commit in the order the app's setting gives."
+        "a before_ or around_ callback with prepend: true first, and after_commit in the order the app's setting gives. " \
+        "With the app booted it also lists what the model's callback chains hold that no source line declares, " \
+        "tagged with the gem that added it or as read from the running app; Rails' own callbacks are left out."
 
       # `after_create_commit :x` and `after_commit :y, on: :create` run at the
       # same point and keep their own declared spellings, so the two sit
@@ -114,12 +116,13 @@ module RailsAiContext
           ordered.each do |type, methods|
             lines << "## #{callback_type_label(type)}"
             methods.each_with_index do |method_name, index|
-              source = callback_source(name, method_name, data, ctx, type, index)
+              origin = callback_origin(data, type, index)
+              source = callback_source(name, method_name, data, ctx, type, index) unless origin
               if source
                 lines << "### #{callback_target(method_name)} (#{source_location(source)})"
                 lines.concat(source_block(source)) << ""
               else
-                lines << "- `#{callback_target(method_name)}`"
+                lines << "- `#{callback_target(method_name)}`#{origin_place(origin, method_name)}#{Serializers::SectionFacts.origin_tag(origin)}"
               end
             end
           end
@@ -231,12 +234,14 @@ module RailsAiContext
             lines << "## #{name}"
             ordered.each do |type, methods|
               methods.each_with_index do |method_name, index|
-                source = callback_source(name, method_name, data, ctx, type, index)
+                origin = callback_origin(data, type, index)
+                source = callback_source(name, method_name, data, ctx, type, index) unless origin
                 if source
                   lines << "### #{callback_type_label(type)} #{callback_target(method_name)} (#{source_location(source)})"
                   lines.concat(source_block(source)) << ""
                 else
-                  lines << "- **#{callback_type_label(type)}** → `#{callback_target(method_name)}`"
+                  lines << "- **#{callback_type_label(type)}** → `#{callback_target(method_name)}`#{origin_place(origin, method_name)}" \
+                           "#{Serializers::SectionFacts.origin_tag(origin)}"
                 end
               end
             end
@@ -332,12 +337,22 @@ module RailsAiContext
         "#{prefix}lines #{source[:start_line]}-#{source[:end_line]}"
       end
 
-      # The conditions arrive in step with the names, one entry per callback.
+      # The conditions and origins arrive in step with the names, one entry per callback.
       private_class_method def self.format_targets(methods, data = nil, type = nil)
         per_type = Array(((data && data[:callback_conditions]) || {})[type.to_s])
         methods.each_with_index.map do |m, i|
-          "`#{callback_target(m.to_s)}`#{callback_condition_tail(per_type[i])}"
+          "`#{callback_target(m.to_s)}`#{callback_condition_tail(per_type[i])}#{Serializers::SectionFacts.origin_tag(callback_origin(data, type, i))}"
         end.join(", ")
+      end
+
+      # Who added a callback the source does not declare; nil for a declared one.
+      private_class_method def self.callback_origin(data, type, index)
+        Array(((data && data[:callback_origins]) || {})[type.to_s])[index]
+      end
+
+      # A method a gem defines is named by its file and line, which no source read here can show.
+      private_class_method def self.origin_place(origin, method_name)
+        origin && origin[:label] != method_name.to_s ? " (#{origin[:label]})" : ""
       end
 
       # The introspector already walks the concern files and tags what it

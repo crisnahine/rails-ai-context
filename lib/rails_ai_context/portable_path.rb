@@ -157,6 +157,11 @@ module RailsAiContext
         .map { |dir| File.join(dir, "gems") + File::SEPARATOR }
     end
 
+    # The loaded gem whose folder holds `path`, the innermost where one sits inside another.
+    def owning_gem(path)
+      Gem.loaded_specs.values.select { |s| path.to_s.start_with?("#{s.full_gem_path}/") }.max_by { |s| s.full_gem_path.length }
+    end
+
     # A file a loaded gem ships. A `path:` gem kept in the repo, or a gem the
     # app sits inside (an engine's dummy app), is the app's own source; a
     # bundle installed under the root (vendor/bundle, .bundle) is still the gems'.

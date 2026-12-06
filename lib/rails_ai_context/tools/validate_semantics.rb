@@ -553,6 +553,7 @@ module RailsAiContext
         visitor.validates_calls.each do |vc|
           vc[:columns].each do |col|
             next if visitor.virtual_attributes.include?(col) || methods.include?(col) || valid[:columns].include?(col)
+            next if live_method_defined?(valid[:model], col)
 
             missing = "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table"
             warnings << if unread.empty?
@@ -581,9 +582,10 @@ module RailsAiContext
           after.scan(/:(\w+)/).each do |m|
             col = m[0]
             break if after.include?("#{col}:")
-            next if col == col.capitalize || methods.include?(col)
+            next if col == col.capitalize || methods.include?(col) || valid[:columns].include?(col)
+            next if live_method_defined?(valid[:model], col)
 
-            warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table#{unread}" unless valid[:columns].include?(col)
+            warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table#{unread}"
           end
         end
         warnings
@@ -686,7 +688,7 @@ module RailsAiContext
         model_name, model_data = model
         return warnings if model_data.nil? || visitor.callback_registrations.empty?
 
-        # Skip check if model has concerns (method may be in concern)
+        # Statically a concern may define the method; booted, the running class answers.
         has_concerns = (model_data[:concerns] || []).any?
         # The payload's list is capped, so past the cap an inherited method
         # is not in it and its absence says nothing.
@@ -695,11 +697,10 @@ module RailsAiContext
         visitor.callback_registrations.each do |reg|
           reg[:methods].each do |method_name|
             next if known.include?(method_name)
-            next if has_concerns # uncertain - method may come from concern
 
             live = live_method_defined?(model_name, method_name)
-            # Unread on the static tier, a parent the walk could not follow may define it.
-            next if live || (live.nil? && (truncated || !reaches_base))
+            # Unread on the static tier, a concern or a parent the walk could not follow may define it.
+            next if live || (live.nil? && (has_concerns || truncated || !reaches_base))
 
             unread = live.nil? ? NegativeClaim.clause(NegativeClaim.macros(model_data), "a macro may define the method") : ""
             warnings << "#{reg[:type]} :#{method_name} - method not found in #{model_name}#{unread}"

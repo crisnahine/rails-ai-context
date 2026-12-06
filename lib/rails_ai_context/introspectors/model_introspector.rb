@@ -4,7 +4,8 @@ module RailsAiContext
   module Introspectors
     # Extracts ActiveRecord model metadata using a hybrid approach:
     # - Rails reflection for runtime data (associations, validations, enums, table info)
-    # - Prism AST for source-level declarations (scopes, callbacks, macros, methods)
+    # - Prism AST for source-level declarations (scopes, callbacks, macros, methods),
+    #   with what the booted registries hold beyond them added and tagged
     #
     # The AST layer replaces all regex/scan/match? source parsing with
     # Prism::Dispatcher-based single-pass extraction via SourceIntrospector.
@@ -648,6 +649,7 @@ module RailsAiContext
         data, unread, bases_unread, hidden, _, calls_unread = class_declarations(model.name, own_path, booted_declaring_bases(model),
                                                                                  read: ->(path, _source, _name) { path == own_path ? introspect_source(model) : cached_walk(path) },
                                                                                  commits_in_order: booted_commits_in_order, chains: model.__callbacks.keys.map(&:to_s))
+        data, reflected_macros = runtime_registries(model, data)
         facts = record_facts(data, unread, bases_unread, hidden, own_path, relative_to_root(own_path), calls_unread)
         concerns = booted_concerns(model, data[:mixins])
         ModelRecord.build(facts, ModelRecord::Reflection.new(
@@ -668,8 +670,31 @@ module RailsAiContext
                                    parent_model: concrete_parent(model),
                                    ignored_columns: model.ignored_columns.map(&:to_s).presence,
                                    # Reflection answers here, over an `establish_connection` the source walk read.
-                                   own_connection: (true if own_connection?(model, facts.macros))
+                                   own_connection: (true if own_connection?(model, facts.macros)),
+                                   reflected_macros: reflected_macros
                                  ))
+      end
+
+      # Booted only: what the class's registries hold that the walk did not name, tagged with its origin.
+      # A registry that cannot be read leaves the walk's answer as it is.
+      def runtime_registries(model, data)
+        root = app.root.to_s
+        callbacks = begin
+          RuntimeRegistries.callbacks(model, data[:callbacks], root)
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, data[:callbacks], label: "runtime callbacks for #{model.name}")
+        end
+        scopes = begin
+          RuntimeRegistries.named_scopes(model, RuntimeRegistries.default_scopes(model, data[:scopes], root))
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, data[:scopes], label: "runtime scopes for #{model.name}")
+        end
+        macros = begin
+          RuntimeRegistries.macros(model, data[:macros])
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, nil, label: "runtime macros for #{model.name}")
+        end
+        [ data.merge(callbacks: callbacks, scopes: scopes), macros ]
       end
 
       # What both tiers read off the walked source the same way.

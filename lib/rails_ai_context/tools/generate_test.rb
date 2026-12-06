@@ -315,6 +315,10 @@ module RailsAiContext
             lines << "  describe \"scopes\" do"
             scopes.each do |s|
               scope_name = s.is_a?(Hash) ? s[:name] : s
+              if s.is_a?(Hash) && (s[:reflection_only] || s[:added_by])
+                lines << "    it { expect(described_class).to respond_to(:#{scope_name}) }"
+                next
+              end
               lines << "    describe \".#{scope_name}\" do"
               lines << "      it \"returns expected records\" do"
               lines << "        # TODO: create test data and verify scope behavior"
@@ -491,13 +495,14 @@ module RailsAiContext
             scope_name = s.is_a?(Hash) ? s[:name] : s
             scope_body = s.is_a?(Hash) ? s[:body] : nil
             required_params = (s.is_a?(Hash) && s[:required_params]) || []
-            if required_params.any?
+            # A scope read from the running class has arguments nobody read.
+            if required_params.any? || (s.is_a?(Hash) && (s[:reflection_only] || s[:added_by]))
               # Calling an arg-taking scope bare raises ArgumentError, and the
               # right argument value can't be guessed - assert it exists and
               # leave a runnable call site for the developer to fill in.
               lines << "  test \"scope .#{scope_name} is defined\" do"
               lines << "    assert_respond_to #{name}, :#{scope_name}"
-              lines << "    # #{name}.#{scope_name}(#{required_params.join(', ')}) - fill in real values to assert results"
+              lines << "    # #{name}.#{scope_name}(#{required_params.join(', ')}) - fill in real values to assert results" if required_params.any?
               lines << "  end"
               lines << ""
               next

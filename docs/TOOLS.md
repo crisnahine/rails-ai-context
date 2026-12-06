@@ -235,6 +235,18 @@ its line instead, so no call shows twice. On the static tier a model with no dec
 associations says that such a call may add some, in place of the general
 note about gems.
 
+On a booted app the answer also reads the model's runtime registries and lists
+what they hold that no source line declares: a callback or a default scope a
+gem adds, named by the gem and its `file:line` inside it; a scope only the
+running class defines; and `accepts_nested_attributes_for`, `encrypts`, store
+accessors, attribute aliases, `attribute`, `serialize`, `attr_readonly` and
+`normalizes` that code outside the model file adds. Each one is tagged
+`(added by <gem>)` or `(reflection only: no line the source reader parses
+declares it)`, as validations already were. What Rails adds itself
+(autosave, `dependent:`, `touch:`, Active Storage) is left out, and so is
+anything from outside the app and its gems. A method list read from the
+model's file also says how many methods the running class reports.
+
 ### `rails_get_callbacks`
 
 Callbacks grouped by type, in Rails event order, with source code at
@@ -257,8 +269,16 @@ the method each one runs. The order is read from source in both tiers,
 and dynamic dispatch is not evaluated: a callback registered through
 `send(:before_save, ...)`, through a method called with `send` or defined with
 `define_singleton_method`, or through a module included in `class << self` is
-not read, so the list can miss it or show the definition it replaces. On the
-static tier, "No callbacks defined" names any class-body call no reader
+not read from source, so on the static tier the list can miss it or show the
+definition it replaces. On a booted app the model's callback chains are read
+too: a callback no source line declares (a gem's, one a `to_prepare` block
+adds) is listed where Rails runs it, a block by its `file:line`, and tagged
+with the gem that added it or as read from the running app. A gem's
+`around_save` keeps its kind, and its `after_commit on: :create` lists as
+`after_commit`. A loop's `before_save :"norm_#{n}"` lists the names it made.
+Rails' own callbacks (autosave, `dependent:`, `touch:`, Active Storage), the
+`validate` chain, anything from outside the app and its gems, and a parent
+model's gem callbacks on its subclass are left out. On the static tier, "No callbacks defined" names any class-body call no reader
 expanded (`has_paper_trail` (line 2)), and the listing ends with the models
 that have one, since their callbacks may be missing.
 
@@ -454,7 +474,10 @@ A missing column, callback method or route helper is still reported when the
 tool could not read everything that may define it, and the warning says what
 it did not read. A `validates` on a column the table lacks drops its
 `Fix: add migration` line when the model calls a macro no reader expands
-(`monetize :price_cents`), and names that call. On the static tier a callback
+(`monetize :price_cents`), and names that call. Booted, the running class is
+asked first, so an attribute a gem defines (`tag_list`) is not reported, and a
+callback method it lacks is reported even when the model includes a module.
+On the static tier a callback
 method not found names such calls too, and a route helper not found says how
 many dynamic route constructs the static read of the routes did not expand
 (`devise_for` among them). Booted, a route helper is checked against the app's

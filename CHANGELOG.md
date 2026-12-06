@@ -68,6 +68,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hold on a booted app, and statically says a gem may define one.
   `rails_get_mailers` says that its listing leaves out gem mailers, and
   `rails_get_schema` names a gem's loaded model on a table no app model reads.
+- **A booted model answer reads the registries Rails keeps, not only the
+  source.** Callbacks, default scopes, scopes and first-party macros that a
+  gem or runtime code adds were denied ("No callbacks defined.") or dropped.
+  The booted tier now compares the model's callback chains, `default_scopes`,
+  scope methods, `nested_attributes_options`, `encrypted_attributes`,
+  `stored_attributes`, attribute aliases, non-column attributes, serialized
+  columns, `readonly_attributes` and `normalized_attributes` with what the
+  source declared, and lists each extra tagged with the gem that added it or
+  as read from the running app. A gem's block callback is named by its
+  `file:line` inside the gem, callbacks sit where Rails runs them, and a
+  loop's interpolated callback name lists the names it made. What Rails adds
+  itself, the `validate` chain, and anything from outside the app and its
+  gems are left out. A gem's scope moves from Class methods to Scopes, and
+  `rails_generate_test` only asserts that it exists. `rails_validate` asks
+  the running class before reporting a missing column or callback method,
+  so a gem's `tag_list` is no longer "add migration", and a missing callback
+  method on a model that includes a module is reported again on a booted
+  app. `rails_get_model_details` says how many methods reflection reports
+  for a model whose file defines some. The static tier's answers do not
+  change.
 
 ## [5.39.1] - 2026-10-31
 

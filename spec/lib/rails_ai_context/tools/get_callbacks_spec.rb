@@ -115,6 +115,37 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
     end
   end
 
+  describe "a model whose only callbacks a gem adds at boot" do
+    def details_for(dir, gem_dir)
+      FileUtils.mkdir_p(File.join(dir, "app", "models"))
+      File.write(File.join(dir, "app", "models", "pt_rec.rb"), "class PtRec < ApplicationRecord\nend\n")
+      model = Class.new(ApplicationRecord) { self.table_name = "posts" }
+      model.define_singleton_method(:name) { "PtRec" }
+      model.class_eval("def record_create; end\nafter_create :record_create\nbefore_save { true }", File.join(gem_dir, "lib/x.rb"), 7)
+      RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
+    end
+
+    it "lists them, each tagged with the gem, for the model and in the full listing" do
+      with_fake_gem do |gem_dir|
+        Dir.mktmpdir do |dir|
+          details = details_for(dir, gem_dir)
+          described_class.reset_cache!
+          allow(described_class).to receive(:cached_context).and_return(models: { "PtRec" => details, "Plain" => { callbacks: {} } })
+
+          standard = described_class.call(model: "PtRec").content.first[:text]
+          full = described_class.call(model: "PtRec", detail: "full").content.first[:text]
+          listing = described_class.call(detail: "full").content.first[:text]
+
+          expect(standard).not_to include("No callbacks defined")
+          expect(standard).to include("- **before_save** → `fake_gem-1.0/lib/x.rb:9` _(added by fake_gem)_",
+                                      "- **after_create** → `:record_create` _(added by fake_gem)_")
+          expect(full).to include("- `:record_create` (fake_gem-1.0/lib/x.rb:7) _(added by fake_gem)_")
+          expect(listing).to include("# Model Callbacks (1 model)", "- **before_save** → `fake_gem-1.0/lib/x.rb:9` _(added by fake_gem)_")
+        end
+      end
+    end
+  end
+
   describe "a conditional callback" do
     before do
       described_class.reset_cache!

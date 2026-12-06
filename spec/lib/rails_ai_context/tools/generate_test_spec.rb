@@ -70,6 +70,22 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       expect(text).to include(".active")
     end
 
+    it "only asserts that a scope read from the running class exists, since its arguments are unknown" do
+      %w[minitest rspec].each do |framework|
+        described_class.reset_cache!
+        allow(described_class).to receive(:cached_context).and_return({
+          tests: { framework: framework, factories: { count: 0 }, factory_names: {} },
+          models: { "Post" => { associations: [], validations: [], enums: {}, callbacks: {},
+                                scopes: [ { name: "kept", reflection_only: true } ] } }
+        })
+
+        text = described_class.call(model: "Post").content.first[:text]
+
+        expect(text).to include(framework == "rspec" ? "expect(described_class).to respond_to(:kept)" : "assert_respond_to Post, :kept")
+        expect(text).not_to include("Post.kept\n", "results = Post.kept")
+      end
+    end
+
     it "heads the generated file with its path, fence and helper require" do
       allow(described_class).to receive(:cached_context).and_return({
         tests: { framework: "rspec", factories: { count: 0 }, factory_names: {} },

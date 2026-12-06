@@ -119,6 +119,8 @@ module RailsAiContext
       # total separately.
       PAGE_METHOD_CAP = 25
 
+      OWN_SOURCE = "this list is the ones its source defines"
+
       # One method list: the heading counts what this page prints against the
       # list it printed from, and the model's own total - a wider set, taken
       # by reflection before the payload's cap and this page's filter - is
@@ -126,7 +128,7 @@ module RailsAiContext
       # different number.
       #
       # @param reflected [Array(Integer, String, String), nil] the payload's
-      #   count, the noun it counts, and what this list leaves out of it
+      #   count, the noun it counts, and what this list is beside that count
       private_class_method def self.method_section(methods, kind:, reflected: nil, model: nil)
         listed = methods.first(PAGE_METHOD_CAP)
         heading = methods.size > listed.size ? "## #{kind} (#{listed.size} of #{methods.size})" : "## #{kind}"
@@ -135,7 +137,7 @@ module RailsAiContext
         total, noun, omitted = reflected
         if total.is_a?(Integer) && total > methods.size
           source = RailsAiContext.static_tier? ? "The source defines" : "Reflection reports"
-          lines << "" << "_#{source} #{count_phrase(total, noun)} on #{model}; this list is what the payload carries, #{omitted}._"
+          lines << "" << "_#{source} #{count_phrase(total, noun)} on #{model}; #{omitted}._"
         end
         lines
       end
@@ -316,9 +318,7 @@ module RailsAiContext
 
             implicit_label = if v[:implicit_if] then " _(implicit from belongs_to when #{v[:implicit_if]})_"
             elsif v[:implicit] then " _(implicit from belongs_to)_"
-            elsif v[:added_by] then " _(added by #{v[:added_by]})_"
-            elsif v[:reflection_only] then " _(reflection only: no line the source reader parses declares it)_"
-            else ""
+            else Serializers::SectionFacts.origin_tag(v)
             end
 
             if v[:options]&.any?
@@ -383,12 +383,14 @@ module RailsAiContext
           lines << "" << "## Scopes"
           Array(data[:default_scopes]).each do |s|
             tail = s[:all_queries] ? " (all_queries: #{s[:all_queries]})" : ""
-            lines << "- `default_scope` → #{s[:body] || Confidence::INFERRED}#{tail} _(applies to every query on #{name})_"
+            body = !s[:body] && s[:label] ? " (#{s[:label]})" : " → #{s[:body] || Confidence::INFERRED}"
+            lines << "- `default_scope`#{body}#{tail} _(applies to every query on #{name})_#{Serializers::SectionFacts.origin_tag(s)}"
           end
           Array(data[:scopes]).each do |s|
             if s.is_a?(Hash)
               tag = s[:confidence] ? " #{s[:confidence]}" : ""
-              lines << "- `#{s[:name]}` → #{s[:body]}#{tag}"
+              origin = Serializers::SectionFacts.origin_tag(s)
+              lines << (origin.empty? ? "- `#{s[:name]}` → #{s[:body]}#{tag}" : "- `#{s[:name]}`#{origin}")
             else
               lines << "- `#{s}`"
             end
@@ -399,10 +401,12 @@ module RailsAiContext
         if data[:callbacks]&.any?
           lines << "" << "## Callbacks"
           conditions = data[:callback_conditions] || {}
+          origins = data[:callback_origins] || {}
           data[:callbacks].each do |type, methods|
             per_type = Array(conditions[type.to_s])
+            from = Array(origins[type.to_s])
             targets = methods.each_with_index.map do |m, i|
-              "#{callback_target(m.to_s)}#{callback_condition_tail(per_type[i])}"
+              "#{callback_target(m.to_s)}#{callback_condition_tail(per_type[i])}#{Serializers::SectionFacts.origin_tag(from[i])}"
             end
             lines << "- `#{callback_type_label(type)}`: #{targets.join(', ')}"
           end
@@ -449,6 +453,7 @@ module RailsAiContext
           adds = Array(gem_macro[:adds]).map { |name| "`#{name}`" }
           macro_lines << "- `#{gem_macro[:text]}`#{" (adds #{adds.join(', ')})" if adds.any?}"
         end
+        Array(data[:reflected_macros]).each { |m| macro_lines << "- `#{m[:text]}`#{Serializers::SectionFacts.origin_tag(m)}" }
         if macro_lines.any?
           lines << "" << "## Macros"
           lines.concat(macro_lines)
@@ -553,22 +558,24 @@ module RailsAiContext
         # Class methods - only show methods defined in the actual model file
         source_class_methods = extract_source_class_methods(name)
         if source_class_methods&.any?
-          lines.concat(method_section(source_class_methods, kind: "Class methods"))
+          lines.concat(method_section(source_class_methods, kind: "Class methods",
+            reflected: [ data[:class_method_count], "class method", OWN_SOURCE ], model: name))
         elsif data[:class_methods]&.any?
           # Fallback: filter obvious framework methods
           app_class_methods = data[:class_methods].reject { |m| m.match?(/\A(find_for_|find_or_|devise_|new_with_session|http_auth|params_auth|case_insensitive|expire_all|extend_remember|strip_whitespace|email_regexp|omniauth_providers)/) }
           if app_class_methods.any?
             lines.concat(method_section(app_class_methods, kind: "Class methods",
-              reflected: [ data[:class_method_count], "class method", "minus framework ones" ], model: name))
+              reflected: [ data[:class_method_count], "class method", "this list is what the payload carries, minus framework ones" ], model: name))
           end
         end
 
         # Key instance methods - only from source file, not framework-inherited.
-        # Its own total, not the payload's: the file's methods, where the
-        # payload count includes the ones reflection found on top of them.
+        # The heading counts the file's methods; the payload's count, which adds
+        # the ones reflection found on top of them, is its own line.
         source_instance_methods = extract_method_signatures(name)
         if source_instance_methods&.any?
-          lines.concat(method_section(source_instance_methods, kind: "Key instance methods"))
+          lines.concat(method_section(source_instance_methods, kind: "Key instance methods",
+            reflected: [ data[:instance_method_count], "instance method", OWN_SOURCE ], model: name))
         elsif data[:instance_methods]&.any?
           # Fallback: filter association-generated and framework methods
           assoc_names = (data[:associations] || []).flat_map do |a|
@@ -579,7 +586,7 @@ module RailsAiContext
           filtered = data[:instance_methods].reject { |m| assoc_names.include?(m) || m.end_with?("=") }
           if filtered.any?
             lines.concat(method_section(filtered, kind: "Key instance methods",
-              reflected: [ data[:instance_method_count], "instance method", "minus association and writer methods" ], model: name))
+              reflected: [ data[:instance_method_count], "instance method", "this list is what the payload carries, minus association and writer methods" ], model: name))
           end
         end
 

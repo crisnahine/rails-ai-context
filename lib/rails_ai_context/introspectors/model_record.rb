@@ -15,7 +15,8 @@ module RailsAiContext
 
       # The keys a tier answers. `table` is a TableName::Answer; each method list is uncapped.
       TIER_KEYS = %i[confidence table associations validations enums concerns concern_sources class_methods instance_methods
-                     source_instance_methods sti parent_model patches_unread commit_order_unread ignored_columns own_connection].freeze
+                     source_instance_methods sti parent_model patches_unread commit_order_unread ignored_columns own_connection
+                     reflected_macros].freeze
 
       Reflection = Struct.new(*TIER_KEYS, keyword_init: true)
 
@@ -34,6 +35,9 @@ module RailsAiContext
       PAYLOAD_METHOD_CAP = 30
 
       CONDITION_KEYS = %i[if unless].freeze
+
+      # What a booted registry entry the source did not name carries: who added it, or that only reflection read it.
+      ORIGIN_KEYS = %i[added_by reflection_only label].freeze
 
       DECLARATION_KEYS = %i[declaration receiver condition from_concern].freeze
 
@@ -61,6 +65,7 @@ module RailsAiContext
           callbacks: group_callbacks_by_type(data[:callbacks]),
           callback_conditions: callback_conditions(data[:callbacks]),
           callback_sources: callback_sources(data[:callbacks]),
+          callback_origins: callback_origins(data[:callbacks]),
           concerns: adapter.concerns,
           concern_sources: adapter.concern_sources,
           concerns_hidden: (facts.hidden.size if facts.hidden.any?),
@@ -88,19 +93,21 @@ module RailsAiContext
         record.merge!(facts.macros || {})
         record[:ignored_columns] = adapter.ignored_columns
         record[:own_connection] = adapter.own_connection
+        record[:reflected_macros] = adapter.reflected_macros
         record = record.compact
         adapter.respond_to?(:finish) ? adapter.finish(record) : record
       end
 
       def scopes(data)
         Array(data[:scopes]).reject { |s| s[:default] }.map do |s|
-          { name: s[:name], body: source_slice(s[:body]), required_params: s[:required_params] || [], confidence: s[:confidence] }.compact
+          { name: s[:name], body: source_slice(s[:body]), required_params: s[:required_params] || ([] unless s[:reflection_only]),
+            confidence: s[:confidence], **s.slice(*ORIGIN_KEYS) }.compact
         end
       end
 
       # Base first, as Rails stacks them; each one filters every query.
       def default_scopes(data)
-        Array(data[:scopes]).select { |s| s[:default] }.map { |s| source_slices(s.slice(:body, :all_queries, :confidence)) }.presence
+        Array(data[:scopes]).select { |s| s[:default] }.map { |s| source_slices(s.slice(:body, :all_queries, :confidence)).merge(s.slice(*ORIGIN_KEYS)) }.presence
       end
 
       # `validate :method` is not a validator; both tiers report it once, here.
@@ -171,6 +178,15 @@ module RailsAiContext
                                     from_concern: cb[:from_concern], runs: cb[:runs] }.compact
           (hash[cb[:type].to_s] ||= []) << source
         end.reject { |_, list| list.none? }
+      end
+
+      # Where a callback the source did not name comes from, in step with the name list, nil for a declared one.
+      def callback_origins(callbacks)
+        Array(callbacks).each_with_object({}) do |cb, hash|
+          next unless cb.is_a?(Hash) && cb[:type]
+
+          (hash[cb[:type].to_s] ||= []) << cb[:origin]
+        end.reject { |_, list| list.none? }.presence
       end
 
       def concern_callbacks(callbacks)
