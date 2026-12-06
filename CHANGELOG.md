@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The HTTP transport starts on Puma 8.1.4.** Puma 8.1.4 gave its launcher's
+  `setup_signals` an argument, and the server's own stop handling took none,
+  so `serve --transport http` died at start with "wrong number of arguments
+  (given 1, expected 0)". It now passes Puma's arguments through, on every
+  Puma version.
 - **A "none" or "not found" names the class macros it could not read.** On
   the static tier a model that calls a macro no reader expands
   (`has_paper_trail`, `monetize`, `acts_as_list`, a `class_eval` string) got

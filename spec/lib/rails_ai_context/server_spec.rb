@@ -738,6 +738,30 @@ RSpec.describe RailsAiContext::Server do
         expect(launcher.stops).to eq(1)
         expect(exits).to eq([ 1 ])
       end
+
+      # The stand-in above cannot follow Puma's signature: 8.1.4 gave
+      # setup_signals an argument, and the override's arity killed the server.
+      it "takes over the stop handlers of Puma's own launcher" do
+        require "puma/launcher"
+        others = %w[USR1 USR2 HUP INFO PWR].select { |name| Signal.list.key?(name) }
+        saved = others.to_h { |name| [ name, Signal.trap(name, "DEFAULT") ] }
+        launcher = ::Puma::Launcher.allocate
+        launcher.instance_variable_set(:@events, ::Puma::Events.new)
+        stops = 0
+        launcher.define_singleton_method(:stop) { stops += 1 }
+
+        s.send(:stop_outside_signal_handler, launcher)
+        # Puma passes jruby_sigterm, false off JRuby, where it takes one.
+        launcher.send(:setup_signals, *Array.new(::Puma::Launcher.instance_method(:setup_signals).arity, false))
+        Signal.trap("TERM", "DEFAULT").call
+        events = launcher.events
+        events.public_send(events.respond_to?(:fire_after_booted!) ? :fire_after_booted! : :fire_on_booted!)
+        wait_for { stops == 1 }
+
+        expect(stops).to eq(1)
+      ensure
+        saved&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
+      end
     end
 
     it "passes the options to the handler it resolved" do

@@ -529,12 +529,12 @@ module RailsAiContext
       # Replaced where Puma installs its own handlers, which is before it
       # binds the port, so no signal reaches Puma's. setup_signals is private
       # but has kept its name since Puma 2; without it, the handlers are
-      # replaced once Puma has booted.
+      # replaced once Puma has booted. Puma 8.1.4 gave it an argument.
       replaced = launcher.respond_to?(:setup_signals, true)
       if replaced
         launcher.singleton_class.prepend(Module.new do
-          define_method(:setup_signals) do
-            super()
+          define_method(:setup_signals) do |*args|
+            super(*args)
             trap_stops.call
           end
           private :setup_signals
