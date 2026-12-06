@@ -739,14 +739,15 @@ RSpec.describe RailsAiContext::Server do
         expect(exits).to eq([ 1 ])
       end
 
-      # The stand-in above cannot follow Puma's signature: 8.1.4 gave
-      # setup_signals an argument, and the override's arity killed the server.
-      it "takes over the stop handlers of Puma's own launcher" do
+      def stop_through_puma
+        require "puma/configuration"
         require "puma/launcher"
         others = %w[USR1 USR2 HUP INFO PWR].select { |name| Signal.list.key?(name) }
         saved = others.to_h { |name| [ name, Signal.trap(name, "DEFAULT") ] }
-        launcher = ::Puma::Launcher.allocate
-        launcher.instance_variable_set(:@events, ::Puma::Events.new)
+        env = ENV.to_h
+        log_writer = ::Puma::LogWriter.strings
+        # Built as Puma's Rack handler builds it, log writer included; it sets RACK_ENV.
+        launcher = ::Puma::Launcher.new(::Puma::Configuration.new({ config_files: [ "-" ] }, {}), log_writer: log_writer)
         stops = 0
         launcher.define_singleton_method(:stop) { stops += 1 }
 
@@ -757,10 +758,26 @@ RSpec.describe RailsAiContext::Server do
         events = launcher.events
         events.public_send(events.respond_to?(:fire_after_booted!) ? :fire_after_booted! : :fire_on_booted!)
         wait_for { stops == 1 }
+        [ stops, log_writer.stdout.string ]
+      ensure
+        ENV.replace(env) if env
+        saved&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
+      end
+
+      # The stand-in above cannot follow Puma's signature: 8.1.4 gave
+      # setup_signals an argument, and the override's arity killed the server.
+      it "takes over the stop handlers of Puma's own launcher" do
+        expect(stop_through_puma.first).to eq(1)
+      end
+
+      it "takes over the stop handlers where Puma's restart signal is unsupported, as on Windows" do
+        allow(Signal).to receive(:trap).and_call_original
+        allow(Signal).to receive(:trap).with("SIGUSR2").and_raise(ArgumentError, "unsupported signal 'SIGUSR2'")
+
+        stops, log = stop_through_puma
 
         expect(stops).to eq(1)
-      ensure
-        saved&.each { |name, handler| Signal.trap(name, handler || "DEFAULT") }
+        expect(log).to include("SIGUSR2 not implemented")
       end
     end
 
