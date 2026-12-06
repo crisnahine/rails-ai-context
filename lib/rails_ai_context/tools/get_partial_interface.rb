@@ -78,8 +78,10 @@ module RailsAiContext
 
         unless located
           available = view_dirs.flat_map { |dir| find_available_partials(dir, root) }.uniq.sort.first(30)
-          return not_found_response("Partial", partial, available,
-            recovery_tool: call_pointer("rails_get_view", %(detail:"summary"), "to see all views and partials"), note: static_engine_views_note)
+          return gem_lookup_response("Partial", partial, runtime_view_path(partial, partial: true)) ||
+            not_found_response("Partial", partial, available,
+              recovery_tool: call_pointer("rails_get_view", %(detail:"summary"), "to see all views and partials"),
+              note: [ static_engine_views_note, static_gem_note ].compact.join("\n\n").presence)
         end
 
         file_path = located.realpath

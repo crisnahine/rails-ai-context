@@ -368,6 +368,22 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, [], label: "models_for_table")
       end
 
+      # Booted, the loaded models a gem defines on the table, as "Name (the x gem's)". Loads no class.
+      private_class_method def self.gem_models_for_table(table_names)
+        return [] unless booted_app? && defined?(ActiveRecord::Base)
+
+        root = rails_app.root.to_s
+        ActiveRecord::Base.descendants.filter_map do |model|
+          next if model.name.nil? || model.abstract_class? || !Array(table_names).compact.include?(model.table_name)
+
+          path = runtime_constant_path(model.name)
+          spec = path && RailsAiContext::PortablePath.gem_file?(path, root) && owning_gem(path)
+          "#{model.name} (the #{spec.name} gem's)" if spec
+        end.sort
+      rescue => e
+        RailsAiContext.debug_fail(e, [], label: "gem_models_for_table")
+      end
+
       # The pending migrations named after the table, or all of them when none
       # is: a migration that adds a table is not always named for it.
       private_class_method def self.pending_for_table(schema, table)
@@ -612,7 +628,8 @@ module RailsAiContext
 
         model_refs = models_for_table([ name, listed_as ], models, schema: schema, database: database)
         lines = [ "## #{RELATION_KINDS.fetch(data[:kind].to_s, "Table")}: #{name}", "" ]
-        lines << "**Models:** #{model_refs.join(', ')}" if model_refs.any?
+        shown_refs = model_refs.any? ? model_refs : gem_models_for_table([ name, listed_as ])
+        lines << "**Models:** #{shown_refs.join(', ')}" if shown_refs.any?
         # The listing marks these [encrypted]; a column the database holds as
         # ciphertext reads differently from what the model hands back.
         column_names = columns.map { |c| c[:name].to_s }

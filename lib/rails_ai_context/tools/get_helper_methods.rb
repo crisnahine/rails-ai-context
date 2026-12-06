@@ -112,8 +112,9 @@ module RailsAiContext
 
         unless file_path
           available = helper_files.map { |f| module_name_for(f, helper_dirs) }.uniq
-          return not_found_response("Helper", name, available,
-            recovery_tool: "Call rails_get_helper_methods() to see all helpers")
+          return gem_lookup_response("Helper", name, runtime_helper_path(name) || runtime_constant_path(name)) ||
+            not_found_response("Helper", name, available,
+              recovery_tool: "Call rails_get_helper_methods() to see all helpers", note: static_gem_note(name))
         end
 
         if File.size(file_path) > max_size

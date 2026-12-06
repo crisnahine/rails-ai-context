@@ -56,6 +56,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `:validatable` cut from `devise` or a dropped `has_paper_trail`.
   `rails_analyze_feature` and `rails_get_context` print a model's macros, and
   `rails_get_test_info` names the suite's shared examples.
+- **A lookup no longer says "not found" for what a gem defines.** On a booted
+  app, a model, concern, controller, mailer, view folder, partial or helper
+  method the app's own files do not hold is looked up in the runtime, and the
+  answer names the gem, its version and the file in it, such as
+  `Devise::SessionsController` or `link_to`. Nothing the gem holds is listed,
+  no gem file is read, and a constant still waiting on its autoload is
+  answered from the file Ruby registered, without loading it. On the static
+  tier the "not found" says that only the app's own files are read and a gem
+  may define it. `rails_validate` no longer reports a partial a gem's views
+  hold on a booted app, and statically says a gem may define one.
+  `rails_get_mailers` says that its listing leaves out gem mailers, and
+  `rails_get_schema` names a gem's loaded model on a table no app model reads.
 
 ## [5.39.1] - 2026-10-31
 

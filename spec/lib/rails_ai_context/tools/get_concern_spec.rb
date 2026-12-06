@@ -384,6 +384,24 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
         expect(text).to include("Searchable")
       end
 
+      it "says which gem defines a module the app's concerns do not hold" do
+        with_fake_gem({ "lib/fake_gem/trackable.rb" => "module FakeGemSpace\n  module Trackable\n  end\nend\n" }, constants: %w[FakeGemSpace]) do
+          text = described_class.call(name: "FakeGemSpace::Trackable").content.first[:text]
+
+          expect(text).to start_with("Concern 'FakeGemSpace::Trackable' is not in the app: the fake_gem gem (1.0) defines it, " \
+                                     "in `fake_gem-1.0/lib/fake_gem/trackable.rb`.")
+        end
+      end
+
+      it "says plain not found for a namespace the autoloader made for an app folder" do
+        Object.const_get(:Api)
+        text = described_class.call(name: "Api").content.first[:text]
+
+        expect(text).to start_with("Concern 'Api' not found.")
+        expect(text).not_to include("zeitwerk")
+        expect(text).not_to include("a gem may define it")
+      end
+
       it "omits the dangling 'Available:' line when no concerns exist to suggest" do
         empty_dir = Dir.mktmpdir
         FileUtils.mkdir_p(File.join(empty_dir, "app", "models", "concerns"))

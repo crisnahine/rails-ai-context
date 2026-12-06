@@ -168,8 +168,9 @@ module RailsAiContext
 
           # Build available list for fuzzy match
           available = collect_concern_names(concern_dirs, real_root, outside)
-          return not_found_response("Concern", name, available,
-            recovery_tool: "Call rails_get_concern() to see all concerns")
+          return gem_lookup_response("Concern", name, runtime_constant_path(name)) ||
+            not_found_response("Concern", name, available,
+              recovery_tool: "Call rails_get_concern() to see all concerns", note: static_gem_note(name))
         end
 
         source = sources[file_path]

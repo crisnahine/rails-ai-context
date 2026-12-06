@@ -268,6 +268,25 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
       expect(described_class.call.content.first[:text]).to include("_No mailers found._")
     end
 
+    it "says which gem defines a mailer the app does not have, booted, and that a gem may, static" do
+      with_fake_gem({ "app/mailers/fake_gem_space/mailer.rb" => "module FakeGemSpace\n  class Mailer < ActionMailer::Base\n  end\nend\n" },
+                    constants: %w[FakeGemSpace]) do
+        expect(described_class.call(mailer: "FakeGemSpace::Mailer").content.first[:text]).to start_with(
+          "Mailer 'FakeGemSpace::Mailer' is not in the app: the fake_gem gem (1.0) defines it, in `fake_gem-1.0/app/mailers/fake_gem_space/mailer.rb`."
+        )
+
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        expect(described_class.call(mailer: "FakeGemSpace::Mailer").content.first[:text]).to include(
+          "Mailer 'FakeGemSpace::Mailer' not found.", "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
+        )
+      end
+    end
+
+    it "says the listing leaves out a mailer a gem defines" do
+      expect(described_class.call.content.first[:text]).to include("_Only the app's own mailers are listed; a mailer a gem defines is not._")
+      expect(described_class.call(mailer: "UserMailer").content.first[:text]).not_to include("a mailer a gem defines")
+    end
+
     it "lists all mailers with actions and delivery methods" do
       text = described_class.call.content.first[:text]
       expect(text).to include("# Mailers")

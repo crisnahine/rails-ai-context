@@ -53,7 +53,10 @@ module RailsAiContext
             # The listing offers a base by name, so its name answers too.
             base = !match && find_exact_match(mailer, base_names)
             return text_response(base_page(bases.find { |b| b[:name] == base })) if base
-            return not_found_response("Mailer", mailer, names, recovery_tool: "omit `mailer` for all mailers") unless match
+            unless match
+              return gem_lookup_response("Mailer", mailer, runtime_constant_path(mailer)) ||
+                not_found_response("Mailer", mailer, names, recovery_tool: "omit `mailer` for all mailers", note: static_gem_note(mailer))
+            end
 
             mailers = mailers.select { |m| m[:name] == match }
           end
@@ -79,6 +82,7 @@ module RailsAiContext
             lines << "_No mailers found#{" matching '#{echo_input(mailer)}'" if mailer}._"
           end
 
+          lines << "" << NOT_LISTED if mailer.nil? && !past_end
           lines.concat(mailbox_lines(Payload.section(cached_context, :action_mailbox))) if mailer.nil? && page[:offset].zero?
           lines << "" << page[:hint] unless page[:hint].empty?
           text_response(lines.join("\n"))
@@ -86,6 +90,7 @@ module RailsAiContext
       end
 
       HEIRS_SHOWN = 12
+      NOT_LISTED = "_Only the app's own mailers are listed; a mailer a gem defines is not._"
 
       private_class_method def self.settings_lines(settings)
         return [] unless settings.is_a?(Hash) && settings.any?

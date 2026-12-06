@@ -126,6 +126,25 @@ RSpec.describe RailsAiContext::Tools::GetView do
       expect(text).to include("No views for")
     end
 
+    it "says which gem's views hold a folder the app's do not, booted, and that a gem may, static" do
+      with_fake_gem({ "app/views/fake_gem_space/sessions/new.html.erb" => "<%= raise 'read' %>\n" }) do |dir|
+        saved = ActionController::Base.view_paths
+        ActionController::Base.append_view_path(File.join(dir, "app/views"))
+
+        expect(described_class.call(controller: "fake_gem_space/sessions").content.first[:text]).to start_with(
+          "View folder 'fake_gem_space/sessions' is not in the app: the fake_gem gem (1.0) defines it, " \
+          "in `fake_gem-1.0/app/views/fake_gem_space/sessions`."
+        )
+
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        text = described_class.call(controller: "fake_gem_space/sessions").content.first[:text]
+        expect(text).to include("No views for 'fake_gem_space/sessions'.",
+                                "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._")
+      ensure
+        ActionController::Base.view_paths = saved
+      end
+    end
+
     it "returns standard detail with partial and stimulus refs" do
       result = described_class.call(controller: "posts", detail: "standard")
       text = result.content.first[:text]

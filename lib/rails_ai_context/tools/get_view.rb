@@ -91,7 +91,10 @@ module RailsAiContext
             else
               " No view directories found (API-only apps typically have none)."
             end
-            return empty_response([ "No views for '#{echo_input(controller)}'.#{hint}#{dirs_note}", static_engine_views_note ].compact.join("\n\n"))
+            gem_answer = gem_lookup_response("View folder", controller, runtime_view_path(ctrl_lower))
+            return gem_answer if gem_answer
+
+            return empty_response([ "No views for '#{echo_input(controller)}'.#{hint}#{dirs_note}", static_engine_views_note, static_gem_note ].compact.join("\n\n"))
           end
 
           templates = filtered_templates

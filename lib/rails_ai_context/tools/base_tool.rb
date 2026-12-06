@@ -564,6 +564,110 @@ module RailsAiContext
           empty_response(lines.join("\n"))
         end
 
+        # After the app's own files missed: the gem a booted app runs it from, and where. Nil when no gem owns `path`.
+        def gem_lookup_response(type, name, path)
+          return nil if path.nil? || !booted_app?
+
+          root = rails_app.root.to_s
+          shown = RailsAiContext::PortablePath.portable(path, root)
+          owner = gem_defines(path)
+          return nil unless shown && owner && RailsAiContext::PortablePath.gem_file?(path, root)
+
+          empty_response("#{type} '#{echo_input(name)}' is not in the app: #{owner} it, in `#{shown}`. What it holds is not listed here.")
+        end
+
+        # Booted, said only of a `constant` the runtime could not settle without loading a file.
+        def static_gem_note(constant = nil)
+          return nil if booted_app? && !(constant && constant_walk(constant)&.last)
+
+          "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
+        end
+
+        # "the devise gem (4.9.4) defines", for a file a loaded gem ships.
+        def gem_defines(path)
+          spec = owning_gem(path)
+          "the #{spec.name} gem (#{spec.version}) defines" if spec
+        end
+
+        def owning_gem(path)
+          Gem.loaded_specs.values.select { |s| path.to_s.start_with?("#{s.full_gem_path}/") }.max_by { |s| s.full_gem_path.length }
+        end
+
+        CONSTANT_PATH = /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/
+
+        # The file a constant comes from, read without loading anything: a
+        # registered autoload is answered by the file it names, never run.
+        def runtime_constant_path(name)
+          constant_walk(name)&.first
+        end
+
+        # [file or nil, whether the walk stopped at an autoload it would have had to run].
+        def constant_walk(name)
+          name = name.to_s
+          return nil if !booted_app? || name_too_long?(name) || !name.match?(CONSTANT_PATH)
+
+          segments = name.split("::")
+          scope = Object
+          segments.each_with_index do |segment, index|
+            last = index == segments.size - 1
+            pending = scope.autoload?(segment, false)
+            return (last && File.file?(pending.to_s) ? [ pending, false ] : [ nil, true ]) if pending
+            return nil unless scope.const_defined?(segment, false)
+            return [ own_source(scope, segment), false ] if last
+
+            scope = scope.const_get(segment, false)
+            return nil unless scope.is_a?(Module)
+          end
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, nil, label: "runtime_constant_path")
+        end
+        private :constant_walk
+
+        # The template file a partial name resolves to, or the folder a views
+        # path holds, across every view path Rails renders from. No template is read.
+        def runtime_view_path(logical, partial: false)
+          logical = logical.to_s
+          return nil if !booted_app? || !defined?(ActionController::Base) || name_too_long?(logical) ||
+                        !logical.match?(RailsAiContext::ViewFile::LOGICAL_PATH)
+
+          paths = ActionController::Base.view_paths
+          unless partial
+            return paths.map { |resolver| File.join(resolver.to_s, logical) }.find { |dir| File.directory?(dir) }
+          end
+
+          prefix, _, name = logical.rpartition("/")
+          ActionView::LookupContext.new(paths).find_all(name.delete_prefix("_"), prefix.empty? ? [] : [ prefix ], true).first&.identifier
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, nil, label: "runtime_view_path")
+        end
+
+        METHOD_NAME = /\A[a-z_]\w*[?!]?\z/
+
+        # Where a view helper method is defined. Looked up, never called; a
+        # `helper_method` is answered by the controller method it delegates to.
+        def runtime_helper_path(method)
+          method = method.to_s
+          return nil if !booted_app? || !defined?(ActionController::Base) || name_too_long?(method) || !method.match?(METHOD_NAME)
+
+          controller = ActionController::Base
+          owner = if controller.respond_to?(:_helper_methods) && controller._helper_methods.include?(method.to_sym)
+            controller.instance_method(method)
+          elsif controller.helpers.respond_to?(method)
+            controller.helpers.method(method)
+          end
+          owner&.source_location&.first
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, nil, label: "runtime_helper_path")
+        end
+
+        # A namespace Zeitwerk made for a directory has no file; its location is Zeitwerk's own.
+        def own_source(scope, segment)
+          path = scope.const_source_location(segment, false)&.first
+          zeitwerk = Gem.loaded_specs["zeitwerk"]&.full_gem_path
+          path unless path.to_s.empty? || (zeitwerk && path.start_with?("#{zeitwerk}/"))
+        end
+        private :own_source
+
         # Unbooted, a test/dummy's enclosing engine is not a views root.
         def static_engine_views_note
           root = rails_app.root.to_s

@@ -109,8 +109,9 @@ module RailsAiContext
           models = cached_context[:models] || {}
           key = fuzzy_find_key(models.keys, model_name)
           unless key
-            return not_found_response("Model", model_name, models.keys.sort,
-              recovery_tool: call_pointer("rails_get_model_details", %(detail:"summary"), "to see all models"))
+            return gem_lookup_response("Model", model_name, runtime_constant_path(model_name)) ||
+              not_found_response("Model", model_name, models.keys.sort,
+                recovery_tool: call_pointer("rails_get_model_details", %(detail:"summary"), "to see all models"), note: static_gem_note(model_name))
           end
 
           data = models[key]
@@ -553,12 +554,14 @@ module RailsAiContext
           # does.
           known = RailsAiContext::Payload.controllers(cached_context)
           ctrl_class = RailsAiContext::Payload.find_controller(cached_context, ctrl_name)
+          constant = ctrl_name.end_with?("Controller") ? ctrl_name : "#{ctrl_name.camelize}Controller"
           if known.any? && ctrl_class.nil?
-            return not_found_response("Controller", ctrl_name, known.keys.sort,
-              recovery_tool: call_pointer("rails_get_controllers", %(detail:"summary"), "to see all controllers"))
+            return gem_lookup_response("Controller", ctrl_name, runtime_constant_path(constant)) ||
+              not_found_response("Controller", ctrl_name, known.keys.sort,
+                recovery_tool: call_pointer("rails_get_controllers", %(detail:"summary"), "to see all controllers"), note: static_gem_note(constant))
           end
 
-          ctrl_class ||= ctrl_name.end_with?("Controller") ? ctrl_name : "#{ctrl_name.camelize}Controller"
+          ctrl_class ||= constant
 
           snake = RailsAiContext::Payload.controller_route_key(cached_context, ctrl_class)
 

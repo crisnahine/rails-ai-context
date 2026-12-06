@@ -5,6 +5,28 @@ require "spec_helper"
 RSpec.describe RailsAiContext::Tools::GetPartialInterface do
   before { described_class.reset_cache! }
 
+  describe "a partial a gem's views hold" do
+    it "says which gem defines it and where, booted, and that a gem may, static" do
+      with_fake_gem({ "app/views/fake_gem_space/shared/_links.html.erb" => "<%= raise 'read' %>\n" }) do |dir|
+        saved = ActionController::Base.view_paths
+        ActionController::Base.append_view_path(File.join(dir, "app/views"))
+
+        expect(described_class.call(partial: "fake_gem_space/shared/links").content.first[:text]).to start_with(
+          "Partial 'fake_gem_space/shared/links' is not in the app: the fake_gem gem (1.0) defines it, " \
+          "in `fake_gem-1.0/app/views/fake_gem_space/shared/_links.html.erb`."
+        )
+
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(Rails.root.to_s))
+        text = described_class.call(partial: "fake_gem_space/shared/links").content.first[:text]
+        expect(text).to include("Partial 'fake_gem_space/shared/links' not found.",
+                                "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._")
+      ensure
+        ActionController::Base.view_paths = saved
+      end
+    end
+  end
+
   # A partial's name was globbed as written: `{a,b}` was a choice, and each one doubled the lookups.
   describe "a name holding glob characters" do
     it "reads it as a name" do

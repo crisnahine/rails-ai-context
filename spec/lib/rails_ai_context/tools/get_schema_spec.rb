@@ -777,6 +777,25 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
     end
   end
 
+  describe "a table only a gem's model reads" do
+    let(:context) do
+      tables = { "versions" => { columns: [ { name: "id", type: "integer", null: false }, { name: "item_type", type: "string" } ] } }
+      { schema: { adapter: "sqlite3", tables: tables, total_tables: 1 }, models: { "Post" => { table_name: "posts" } } }
+    end
+
+    it "names the gem's loaded model, marked as the gem's, booted only" do
+      with_fake_gem({ "lib/fake_gem_space/version.rb" => "module FakeGemSpace\n  class Version < ActiveRecord::Base\n    self.table_name = \"versions\"\n  end\nend\n" },
+                    constants: %w[FakeGemSpace]) do
+        allow(described_class).to receive(:cached_context).and_return(context)
+
+        expect(described_class.call(table: "versions").content.first[:text]).to include("**Models:** FakeGemSpace::Version (the fake_gem gem's)\n")
+
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        expect(described_class.call(table: "versions").content.first[:text]).not_to include("**Models:**")
+      end
+    end
+  end
+
   describe "a table whose quoted name holds a hyphen, a space or a quote" do
     let(:sql) do
       <<~SQL

@@ -365,6 +365,82 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
     end
   end
 
+  describe "a constant the app's own files do not hold" do
+    def gem_answer(type, name)
+      response = described_class.gem_lookup_response(type, name, described_class.runtime_constant_path(name))
+      response&.content&.first&.dig(:text)
+    end
+
+    it "names the gem that defines it, its version and its file in the gem" do
+      with_fake_gem({ "lib/fake_gem/record.rb" => "module FakeGemSpace\n  class Record\n  end\nend\n" }, constants: %w[FakeGemSpace]) do
+        expect(gem_answer("Model", "FakeGemSpace::Record")).to eq(
+          "Model 'FakeGemSpace::Record' is not in the app: the fake_gem gem (1.0) defines it, " \
+          "in `fake_gem-1.0/lib/fake_gem/record.rb`. What it holds is not listed here."
+        )
+      end
+    end
+
+    it "answers nothing for the app's own class, a name that is no constant path, or one too long" do
+      expect(described_class.runtime_constant_path("Post")).to end_with("app/models/post.rb")
+      expect(gem_answer("Model", "Post")).to be_nil
+      %w[post Post:: ::Post::comment Post.destroy_all].each do |name|
+        expect(described_class.runtime_constant_path(name)).to be_nil
+      end
+      expect(described_class.runtime_constant_path("A#{"b" * 300}")).to be_nil
+      expect(described_class.gem_lookup_response("Model", "Nope", nil)).to be_nil
+    end
+
+    it "names the file a registered autoload would load, and loads nothing" do
+      body = "$rac_gem_autoload_ran = true\nraise 'loaded'\n"
+      with_fake_gem({ "lib/fake_lazy/thing.rb" => body, "lib/fake_lazy_top.rb" => body }, load: false) do |dir|
+        stub_const("FakeLazy", Module.new)
+        FakeLazy.autoload(:Thing, File.join(dir, "lib/fake_lazy/thing.rb"))
+        Object.autoload(:FakeLazyTop, File.join(dir, "lib/fake_lazy_top.rb"))
+
+        expect(gem_answer("Concern", "FakeLazy::Thing")).to include("in `fake_gem-1.0/lib/fake_lazy/thing.rb`")
+        expect(gem_answer("Model", "FakeLazyTop")).to include("in `fake_gem-1.0/lib/fake_lazy_top.rb`")
+        expect(described_class.runtime_constant_path("FakeLazyTop::Child")).to be_nil
+        expect(described_class.runtime_constant_path("FakeLazy::Thing::Child")).to be_nil
+        expect(described_class.static_gem_note("FakeLazy::Thing::Child")).to include("a gem may define it")
+        expect(described_class.static_gem_note("FakeLazy::Nothing")).to be_nil
+        expect($rac_gem_autoload_ran).to be_nil
+        expect(FakeLazy.autoload?(:Thing)).to eq(File.join(dir, "lib/fake_lazy/thing.rb"))
+      ensure
+        Object.send(:remove_const, :FakeLazyTop) if Object.autoload?(:FakeLazyTop)
+      end
+    end
+
+    it "answers nothing for a gem kept in the app's repository" do
+      Dir.mktmpdir do |root|
+        dir = File.join(root, "gems", "inhouse")
+        FileUtils.mkdir_p(dir)
+        File.write(File.join(dir, "inhouse_record.rb"), "class InhouseRecord\nend\n")
+        load File.join(dir, "inhouse_record.rb")
+        spec = double("inhouse spec", full_gem_path: dir, name: "inhouse", version: Gem::Version.new("0.1"),
+                      full_name: "inhouse-0.1", default_gem?: false, source: Bundler::Source::Path.new("path" => "gems/inhouse"))
+        allow(Gem).to receive(:loaded_specs).and_return(Gem.loaded_specs.merge("inhouse" => spec))
+        allow(RailsAiContext).to receive(:default_app).and_return(Struct.new(:root).new(Pathname.new(root)))
+
+        expect(described_class.runtime_constant_path("InhouseRecord")).to eq(File.join(dir, "inhouse_record.rb"))
+        expect(gem_answer("Model", "InhouseRecord")).to be_nil
+      ensure
+        Object.send(:remove_const, :InhouseRecord) if Object.const_defined?(:InhouseRecord, false)
+      end
+    end
+
+    it "answers nothing on the static tier, where a gem may still define it" do
+      expect(described_class.static_gem_note).to be_nil
+      with_fake_gem({ "lib/fake_gem_static.rb" => "class FakeGemStatic\nend\n" }, constants: %w[FakeGemStatic]) do
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+        expect(described_class.runtime_constant_path("FakeGemStatic")).to be_nil
+        expect(described_class.static_gem_note).to eq(
+          "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
+        )
+      end
+    end
+  end
+
   describe ".empty_response and .empty?" do
     it "marks an answer that found nothing without changing what the reader sees" do
       response = described_class.empty_response("No views found for posts.")

@@ -193,6 +193,29 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
     end
   end
 
+  describe "a controller a gem defines" do
+    let(:source) { "module FakeGemSpace\n  class SessionsController < ActionController::Base\n    def new; end\n  end\nend\n" }
+
+    it "says which gem defines it and where, booted, by its class or its path name" do
+      with_fake_gem({ "app/controllers/fake_gem_space/sessions_controller.rb" => source }, constants: %w[FakeGemSpace]) do
+        %w[FakeGemSpace::SessionsController fake_gem_space/sessions].each do |name|
+          text = described_class.call(controller: name).content.first[:text]
+
+          expect(text).to start_with("Controller '#{name}' is not in the app: the fake_gem gem (1.0) defines it, " \
+                                     "in `fake_gem-1.0/app/controllers/fake_gem_space/sessions_controller.rb`.")
+        end
+      end
+    end
+
+    it "says not found, and that a gem may define it, static" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      text = described_class.call(controller: "FakeGemSpace::SessionsController").content.first[:text]
+
+      expect(text).to include("Controller 'FakeGemSpace::SessionsController' not found.")
+      expect(text).to include("_Only the app's own files are read here; a gem may define it, which is read only with the app booted._")
+    end
+  end
+
   describe ".call with controller not found" do
     it "returns a not-found response with suggestions" do
       result = described_class.call(controller: "NonexistentController")

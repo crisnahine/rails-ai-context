@@ -1405,6 +1405,25 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       expect(partial_warnings(views)).to match_array(expected)
     end
 
+    it "is no finding when a gem's views hold it, booted, and the finding says a gem may, static" do
+      with_fake_gem({ "app/views/fake_gem_space/shared/_links.html.erb" => "links\n" }) do |dir|
+        saved = ActionController::Base.view_paths
+        ActionController::Base.append_view_path(File.join(dir, "app/views"))
+        views = { "posts/edit.html.erb" => %(<%= render "fake_gem_space/shared/links" %>\n<%= render "posts/gone" %>\n) }
+
+        expect(partial_warnings(views)).to eq([ %(render "posts/gone" - partial not found (checked: posts/_gone)) ])
+
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        expect(partial_warnings(views)).to eq([
+          %(render "fake_gem_space/shared/links" - partial not found (checked: fake_gem_space/shared/_links); ) +
+            "only the app's own views are read here, and a gem may define it",
+          %(render "posts/gone" - partial not found (checked: posts/_gone); only the app's own views are read here, and a gem may define it)
+        ])
+      ensure
+        ActionController::Base.view_paths = saved
+      end
+    end
+
     it "is a template in any handler where a controller renders a path by name" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app", "views", "posts"))

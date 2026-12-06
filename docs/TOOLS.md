@@ -176,7 +176,8 @@ named as a migration that has not run, and the listing header says when the
 two table counts disagree. Where two databases both dump to `db/schema.rb` (the
 first one and the one named `primary`), the file may hold the other one's
 tables, so such a table is named as not in the connected database, with no
-word of a migration.
+word of a migration. Booted, a table no app model reads names a loaded model a gem defines on it, as
+`PaperTrail::Version (the paper_trail gem's)`.
 
 The other databases are listed after the primary's tables: every database any
 environment in `config/database.yml` configures, so a Rails 8 app's queue,
@@ -212,7 +213,7 @@ composite unique index; `[in index after x]` marks a column that only trails
 
 ### `rails_get_model_details`
 
-AST-parsed model internals. The model heading and each scope carry a confidence tag: `[VERIFIED]` or `[INFERRED]` on a booted app, `[STATIC]` without a boot. The method list says how many of the model's methods it is showing. On the static tier a model of the primary database whose table db/schema.rb does not declare says so: "`widgets` missing from db/schema.rb".
+AST-parsed model internals. The model heading and each scope carry a confidence tag: `[VERIFIED]` or `[INFERRED]` on a booted app, `[STATIC]` without a boot. The method list says how many of the model's methods it is showing. On the static tier a model of the primary database whose table db/schema.rb does not declare says so: "`widgets` missing from db/schema.rb". Booted, a model only a gem defines (`PaperTrail::Version`) is answered with the gem, its version and the file in it, and nothing it holds; on the static tier "not found" says a gem may define it.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -274,7 +275,9 @@ validator rather than a concern, and its users are the models that name it in
 `validates_with`. The rule reads the class the file is named for, so a concern
 that nests its own validator class stays a concern. Every concern is named by
 the constant its file declares, so an app inflection (`sdg/tag_list.rb`
-declaring `SDG::TagList`) is answered under the name the app has.
+declaring `SDG::TagList`) is answered under the name the app has. Booted, a
+module only a gem defines is answered with the gem, its version and the file in
+it, and nothing it holds; on the static tier "not found" says a gem may define it.
 
 The private methods are listed under their own heading, since an includer
 gets them too, and the listing counts them apart from the public ones. The
@@ -297,7 +300,7 @@ defined, so was never mixed in.
 
 ### `rails_get_controllers`
 
-Controller actions with inherited filters, render map, strong params. Includes schema hints for referenced models. On the static tier the filters are the ones the source declares, and the answer says that a filter a gem or an `on_load` hook adds is read only with the app booted.
+Controller actions with inherited filters, render map, strong params. Includes schema hints for referenced models. On the static tier the filters are the ones the source declares, and the answer says that a filter a gem or an `on_load` hook adds is read only with the app booted. Booted, a controller only a gem defines (`Devise::SessionsController`) is answered with the gem, its version and the file in it, and nothing it holds; on the static tier "not found" says a gem may define it.
 
 Strong params are the methods that return permitted params. A method named `*_params` counts when it calls `permit`, `permit!` or `expect` on params (directly, through a local or an ivar, on each item a block walks, or on `ActionController::Parameters.new`), or when what it returns comes from `super` (`super.merge(...)`), another strong params method (a call runs the nearest class's method of that name, so one the controller or a parent class defines counts whatever its name, such as `params_slice(:min_id)`; any other named `*_params` or `permitted_*`, such as a concern's or Pundit's `permitted_attributes(@post)`; and Devise's `devise_parameter_sanitizer`), or a call given the whole params (`Filter.new(params).call`), so a `before_action` that writes into another one's params is not one; a method of another name counts only when it returns the permitted params themselves. A parent controller's strong params are listed with the parent named unless the controller defines an instance method of that name itself, `permit!` is marked, and an action that permits inline is not one. A file that names another controller (`GoogleController = OAuth2Controller`) is listed as its alias, with that controller's actions. [ADR-0006](adr/0006-strong-params-resolve-as-ruby-runs.md) records why a call is read as the nearest class's method.
 
@@ -347,7 +350,7 @@ searches every route, so `controller:"devise/sessions"` or
 
 ### `rails_get_view`
 
-View templates with instance variables, Turbo frames, Stimulus controllers, partial locals. Includes schema hints for detected ivars. At `standard` detail the listing opens with the form builders the views call, each with its count (`form_with (2)`), and the ViewComponents they render, from the `views` introspector of the default `full` preset. In an ERB or Ruby template (Phlex, jbuilder) only the Ruby it runs counts, so a render or a helper call inside a comment, a string or page text is not listed. A template directly under `app/views` is grouped as `(app/views root)`, which `path:` reaches and `controller:` does not.
+View templates with instance variables, Turbo frames, Stimulus controllers, partial locals. Includes schema hints for detected ivars. At `standard` detail the listing opens with the form builders the views call, each with its count (`form_with (2)`), and the ViewComponents they render, from the `views` introspector of the default `full` preset. In an ERB or Ruby template (Phlex, jbuilder) only the Ruby it runs counts, so a render or a helper call inside a comment, a string or page text is not listed. A template directly under `app/views` is grouped as `(app/views root)`, which `path:` reaches and `controller:` does not. Booted, a `controller:` whose views only a gem holds (`devise/sessions`) is answered with the gem and the folder in it, and nothing it holds; on the static tier "No views" says a gem may hold them.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -391,7 +394,7 @@ outlet the controller reads.
 
 ### `rails_get_partial_interface`
 
-What locals to pass to a partial and what methods are called on them. Render sites are `render` calls, a `partial:` passed to a Turbo Stream action (`turbo_stream.prepend`) or a broadcast (`broadcast_prepend_to` in a model, controller, job or channel), and jbuilder's `json.partial!` and `json.array! ..., partial:`. A site counts only where Rails would render this file: `_post.html.erb` gets the html, Turbo Stream and broadcast sites and `_post.json.jbuilder` the jbuilder ones, and `render "comments/form"` names comments' form, never the one beside the view. A bare name is looked up in the view's own folder, then in `application/`, as a controller's prefixes are. A `collection:` or `object:` hands the partial its record under the `as:` name or the partial's own (`item`), and a collection adds `item_counter` and `item_iteration`. A call that names `formats:` among the options it renders with - beside `partial:` (`render partial: "posts/post", formats: [:json]`), or among `json.partial!`'s keywords - counts for those formats. Rails reads no other key as one: a `format:` is a local, as is any key inside `locals:`, and `render "shared/date", date: d, format: :short` passes every key as a local. In a controller or helper a call inside `format.json { }` counts for json, and any other renders the request's format, so it counts for both. A jbuilder partial's locals are the bare names it reads; a helper, a route helper or a call with parentheses is not a local.
+What locals to pass to a partial and what methods are called on them. Render sites are `render` calls, a `partial:` passed to a Turbo Stream action (`turbo_stream.prepend`) or a broadcast (`broadcast_prepend_to` in a model, controller, job or channel), and jbuilder's `json.partial!` and `json.array! ..., partial:`. A site counts only where Rails would render this file: `_post.html.erb` gets the html, Turbo Stream and broadcast sites and `_post.json.jbuilder` the jbuilder ones, and `render "comments/form"` names comments' form, never the one beside the view. A bare name is looked up in the view's own folder, then in `application/`, as a controller's prefixes are. A `collection:` or `object:` hands the partial its record under the `as:` name or the partial's own (`item`), and a collection adds `item_counter` and `item_iteration`. A call that names `formats:` among the options it renders with - beside `partial:` (`render partial: "posts/post", formats: [:json]`), or among `json.partial!`'s keywords - counts for those formats. Rails reads no other key as one: a `format:` is a local, as is any key inside `locals:`, and `render "shared/date", date: d, format: :short` passes every key as a local. In a controller or helper a call inside `format.json { }` counts for json, and any other renders the request's format, so it counts for both. A jbuilder partial's locals are the bare names it reads; a helper, a route helper or a call with parentheses is not a local. Booted, a partial only a gem's views hold (`devise/shared/links`) is answered with the gem and the file in it, which is not read; on the static tier "not found" says a gem may define it.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -428,7 +431,7 @@ At `standard` and `full` detail it names the shared examples and shared contexts
 
 ### `rails_generate_test`
 
-Test scaffolding that matches your project's patterns (fixtures vs factories, RSpec vs Minitest).
+Test scaffolding that matches your project's patterns (fixtures vs factories, RSpec vs Minitest). Booted, a model or controller only a gem defines gets no test, and the answer names the gem, its version and the file in it; on the static tier "not found" says a gem may define it.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -455,7 +458,9 @@ it did not read. A `validates` on a column the table lacks drops its
 method not found names such calls too, and a route helper not found says how
 many dynamic route constructs the static read of the routes did not expand
 (`devise_for` among them). Booted, a route helper is checked against the app's
-`url_helpers`, so a helper a gem's routes define is not reported.
+`url_helpers`, so a helper a gem's routes define is not reported, and neither
+is a partial a gem's views hold; on the static tier a partial not found says
+that only the app's own views are read and a gem may define it.
 
 JavaScript (`.js`, `.mjs`, `.cjs`) is parsed by `node --check` as the module system Node would load it with: the extension, else the nearest `package.json`'s `type`, else a module when CommonJS rejects only its `import`/`export` (a Stimulus controller). A failure names the line and column node reports. A file node cannot judge is listed as skipped with the reason, not as passed, so the pre-commit hook never stops a commit for syntax the app's own toolchain compiles: JSX or a decorator (`@observable`, `export @controller class`), named by the line node stopped at; a file that declares Flow (`// @flow`), or one Babel compiles - a `babel.config.*` or `.babelrc*` file, or a `"babel"` key in `package.json`, in its folder or one above it, up to the top of the app's repository - where node's error is named beside the skip, since it may be the toolchain's syntax or the file's own mistake; or no `node` on the PATH, where only an unmatched bracket still fails. Type annotations in a `.js` file nothing compiles still fail, as TypeScript and esbuild refuse them there too.
 
@@ -611,7 +616,7 @@ I18n setup: default/available locales, backend, locale files with key counts, pe
 
 ### `rails_get_helper_methods`
 
-The app's helper modules and the helpers controllers declare with `helper_method`, with view cross-references at `detail:"full"`. Helpers that gems or `on_load` hooks add are not listed, and `detail:"full"` says so.
+The app's helper modules and the helpers controllers declare with `helper_method`, with view cross-references at `detail:"full"`. Helpers that gems or `on_load` hooks add are not listed, and `detail:"full"` says so. Booted, a `helper` the app does not have is tried as a helper method and a module name, so `link_to` is answered with the gem that defines it, its version and the file in it; on the static tier "not found" says a gem may define it.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -687,7 +692,7 @@ ViewComponent/Phlex components: props, slots, previews, sidecar assets, usage ex
 
 ### `rails_get_mailers`
 
-ActionMailer mailers: every mailer class with its delivery actions and delivery method. The actions include the public methods a mailer inherits from the app's own mailers below `ApplicationMailer`, on both tiers. A mailer that declares no action of its own - one taking them from a gem base or a mixin, or one called through class methods - is listed with where its actions come from when that is a gem base it reaches without passing `ApplicationMailer`, such as `Devise::Mailer`, and never Rails' own base. A base other mailers inherit from is not one: it leaves the listing, and a line above names the ones left out. Asked for by name, a base answers with what every mailer below it inherits - its layout, helpers, defaults, callbacks and mixins as the app wrote them, the methods it defines - and which mailers inherit it.
+ActionMailer mailers: every mailer class with its delivery actions and delivery method. The actions include the public methods a mailer inherits from the app's own mailers below `ApplicationMailer`, on both tiers. A mailer that declares no action of its own - one taking them from a gem base or a mixin, or one called through class methods - is listed with where its actions come from when that is a gem base it reaches without passing `ApplicationMailer`, such as `Devise::Mailer`, and never Rails' own base. A base other mailers inherit from is not one: it leaves the listing, and a line above names the ones left out. Asked for by name, a base answers with what every mailer below it inherits - its layout, helpers, defaults, callbacks and mixins as the app wrote them, the methods it defines - and which mailers inherit it. The listing says that a mailer a gem defines is not listed; booted, asked for by name, one (`Devise::Mailer`) is answered with the gem, its version and the file in it, and on the static tier "not found" says a gem may define it.
 
 Each mailer also shows its own `default`, `layout`, `helper` and action and
 deliver callbacks as written, the template formats of each action under

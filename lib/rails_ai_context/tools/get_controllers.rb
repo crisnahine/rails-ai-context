@@ -58,9 +58,13 @@ module RailsAiContext
             unless info
               return text_response(application_controller_answer(ctx, controllers)) if key.casecmp?("ApplicationController")
 
+              constant = controller.end_with?("Controller") ? controller : "#{controller.camelize}Controller"
+              gem_answer = gem_lookup_response("Controller", controller, runtime_constant_path(constant))
+              return gem_answer if gem_answer
+
               recovery = "Call rails_get_controllers(detail:\"summary\") to see all controllers"
               return not_found_response("Controller", controller, app_controller_names,
-                recovery_tool: data[:unread_engine] ? "#{unread_engine_line(data)} #{recovery}" : recovery)
+                recovery_tool: data[:unread_engine] ? "#{unread_engine_line(data)} #{recovery}" : recovery, note: static_gem_note(constant))
             end
             return text_response("Error inspecting #{key}: #{info[:error]}") if info[:error]
 

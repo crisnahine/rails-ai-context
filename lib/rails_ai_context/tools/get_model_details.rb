@@ -46,8 +46,9 @@ module RailsAiContext
               reason = RailsAiContext::AppKind.without_active_record(rails_app.root)
               return empty_response("No Active Record model named #{echo_input(model)}: #{reason}.") if reason && models.empty?
 
-              return not_found_response("Model", model, models.keys.sort,
-                recovery_tool: "Call rails_get_model_details(detail:\"summary\") to see all models")
+              return gem_lookup_response("Model", model, runtime_constant_path(model)) ||
+                not_found_response("Model", model, models.keys.sort,
+                  recovery_tool: "Call rails_get_model_details(detail:\"summary\") to see all models", note: static_gem_note(model))
             end
             return text_response("Error inspecting #{key}: #{data[:error]}") if data[:error]
             return text_response(format_model(key, data))

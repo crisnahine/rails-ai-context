@@ -2175,6 +2175,40 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
     end
   end
 
+  describe "a controller or a model a gem defines" do
+    let(:files) do
+      {
+        "app/controllers/fake_gem_space/sessions_controller.rb" =>
+          "module FakeGemSpace\n  class SessionsController < ActionController::Base\n    def new; end\n  end\nend\n",
+        "lib/fake_gem_space/version.rb" =>
+          "module FakeGemSpace\n  class Version < ActiveRecord::Base\n    self.table_name = \"versions\"\n  end\nend\n"
+      }
+    end
+
+    it "writes no test, and says which gem defines it, booted" do
+      with_fake_gem(files, constants: %w[FakeGemSpace]) do
+        controller = described_class.call(controller: "FakeGemSpace::SessionsController").content.first[:text]
+        model = described_class.call(model: "FakeGemSpace::Version").content.first[:text]
+
+        expect(controller).to start_with("Controller 'FakeGemSpace::SessionsController' is not in the app: the fake_gem gem (1.0) defines it, " \
+                                         "in `fake_gem-1.0/app/controllers/fake_gem_space/sessions_controller.rb`.")
+        expect(model).to start_with("Model 'FakeGemSpace::Version' is not in the app: the fake_gem gem (1.0) defines it, " \
+                                    "in `fake_gem-1.0/lib/fake_gem_space/version.rb`.")
+      end
+    end
+
+    it "says not found, and that a gem may define it, static" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      allow(described_class).to receive(:cached_context).and_return(
+        models: { "Post" => { table_name: "posts" } }, controllers: { controllers: { "PostsController" => { actions: %w[index] } } }
+      )
+      note = "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
+
+      expect(described_class.call(controller: "FakeGemSpace::SessionsController").content.first[:text]).to include("not found", note)
+      expect(described_class.call(model: "FakeGemSpace::Version").content.first[:text]).to include("not found", note)
+    end
+  end
+
   describe "the short name of a namespaced controller" do
     let(:context) do
       {

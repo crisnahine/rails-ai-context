@@ -375,8 +375,8 @@ module RailsAiContext
             # required for it (see EagerLoad).
             path = Introspectors::EagerLoad.constant(name) && (Object.const_source_location(name) rescue nil)&.first
             if path
-              spec = Gem.loaded_specs.values.find { |s| path.start_with?("#{s.full_gem_path}/") }
-              return "the #{spec.name} gem (#{spec.version}) defines" if spec
+              owner = gem_defines(path)
+              return owner if owner
 
               root = "#{rails_app.root}/"
               return "this app defines in `#{path.delete_prefix(root)}`" if path.start_with?(root)

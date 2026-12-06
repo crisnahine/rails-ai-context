@@ -349,9 +349,11 @@ module RailsAiContext
           # (only `partial:` has partial semantics there), so accept either.
           template_semantics = qualified_only && !rc[:explicit_partial]
           next if template_semantics && template_exists?(ref)
+          next if runtime_view_path(key.delete_prefix("./"), partial: true)
 
           label = template_semantics ? "template/partial not found" : "partial not found"
-          "render \"#{ref}\" - #{label} (checked: #{File.join(File.dirname(key), "_#{File.basename(key)}").delete_prefix("./")})"
+          unread = "; only the app's own views are read here, and a gem may define it" if static_gem_note
+          "render \"#{ref}\" - #{label} (checked: #{File.join(File.dirname(key), "_#{File.basename(key)}").delete_prefix("./")})#{unread}"
         end
       end
 

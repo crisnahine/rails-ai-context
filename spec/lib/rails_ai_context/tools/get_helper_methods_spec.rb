@@ -324,6 +324,24 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
       expect(text).to include("ApplicationHelper")
     end
 
+    it "says which gem defines a helper method the app's helpers do not, booted" do
+      version = Gem.loaded_specs["actionview"].version
+      text = described_class.call(helper: "link_to").content.first[:text]
+
+      expect(text).to start_with("Helper 'link_to' is not in the app: the actionview gem (#{version}) defines it, " \
+                                 "in `actionview-#{version}/lib/action_view/helpers/url_helper.rb`.")
+      expect(described_class.call(helper: "zzz_no_one_defines_this").content.first[:text]).to start_with("Helper 'zzz_no_one_defines_this' not found.")
+    end
+
+    it "says not found, and that a gem may define it, static" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(Rails.root.to_s))
+
+      expect(described_class.call(helper: "link_to").content.first[:text]).to include(
+        "Helper 'link_to' not found.", "_Only the app's own files are read here; a gem may define it, which is read only with the app booted._"
+      )
+    end
+
     it "reads an invalid detail level as the default, and says so" do
       text = described_class.call(detail: "bogus").content.first[:text]
 

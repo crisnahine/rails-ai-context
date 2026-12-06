@@ -142,6 +142,33 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
   end
 
+  describe "a model a gem defines" do
+    let(:source) { "module FakeGemSpace\n  class Version < ActiveRecord::Base\n    self.table_name = \"versions\"\n  end\nend\n" }
+
+    it "says which gem defines it and where, booted" do
+      with_fake_gem({ "lib/fake_gem/version.rb" => source }, constants: %w[FakeGemSpace]) do
+        text = described_class.call(model: "FakeGemSpace::Version").content.first[:text]
+
+        expect(text).to start_with("Model 'FakeGemSpace::Version' is not in the app: the fake_gem gem (1.0) defines it, " \
+                                   "in `fake_gem-1.0/lib/fake_gem/version.rb`. What it holds is not listed here.")
+        expect(text).not_to include("Did you mean")
+      end
+    end
+
+    it "says not found, and that a gem may define it, static" do
+      with_fake_gem({ "lib/fake_gem/version.rb" => source }, constants: %w[FakeGemSpace]) do
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        allow(described_class).to receive(:cached_context).and_return(models: { "Post" => { table_name: "posts" } })
+
+        text = described_class.call(model: "FakeGemSpace::Version").content.first[:text]
+
+        expect(text).to include("Model 'FakeGemSpace::Version' not found.")
+        expect(text).to include("_Only the app's own files are read here; a gem may define it, which is read only with the app booted._")
+        expect(text).not_to include("fake_gem")
+      end
+    end
+  end
+
   describe ".call with model not found" do
     it "returns a not-found response with available models" do
       result = described_class.call(model: "Nonexistent")
