@@ -213,7 +213,7 @@ module RailsAiContext
       # One walk over every model per run, keyed by the parent class name.
       def counter_columns_by_parent
         RunCache.fetch([ :rails_readonly_counters ]) do
-          ActiveRecord::Base.descendants.each_with_object(Hash.new { |h, k| h[k] = [] }) do |child, by_parent|
+          DeclaredConstant.carried(ActiveRecord::Base.descendants).each_with_object(Hash.new { |h, k| h[k] = [] }) do |child, by_parent|
             next unless child.respond_to?(:reflect_on_all_associations)
 
             child.reflect_on_all_associations(:belongs_to).each do |r|

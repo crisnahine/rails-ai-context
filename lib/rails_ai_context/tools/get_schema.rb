@@ -373,7 +373,7 @@ module RailsAiContext
         return [] unless booted_app? && defined?(ActiveRecord::Base)
 
         root = rails_app.root.to_s
-        ActiveRecord::Base.descendants.filter_map do |model|
+        Introspectors::DeclaredConstant.carried(ActiveRecord::Base.descendants).filter_map do |model|
           next if model.name.nil? || model.abstract_class? || !Array(table_names).compact.include?(model.table_name)
 
           path = runtime_constant_path(model.name)

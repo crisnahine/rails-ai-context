@@ -8022,6 +8022,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
           stub_const("ZqCountered", m)
           child = Class.new(ApplicationRecord) { self.table_name = "zq_registry_posts" }
           child.define_singleton_method(:name) { "ZqCountedComment" }
+          stub_const("ZqCountedComment", child)
           child.belongs_to :zq_countered, counter_cache: :comments_count, optional: true
         end
 
@@ -8053,6 +8054,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
           stub_const("ZqNamedCounter", m)
           child = Class.new(ApplicationRecord) { self.table_name = "zq_registry_posts" }
           child.define_singleton_method(:name) { "ZqNamedReply" }
+          stub_const("ZqNamedReply", child)
           child.belongs_to :zq_named_counter, counter_cache: :replies_total, optional: true
         end
 
@@ -8071,9 +8073,22 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
     it "keeps the Rails 7.0 read-only counter cache columns of every model when one model raises in the walk" do
       reflection = double(class_name: "ZqParent", counter_cache_column: "kids_count", options: { counter_cache: true }, polymorphic?: false)
-      broken = double(name: "ZqBroken")
+      broken = stub_const("ZqBroken", double(name: "ZqBroken"))
       allow(broken).to receive(:reflect_on_all_associations).and_raise(ActiveRecord::TableNotSpecified)
-      allow(ActiveRecord::Base).to receive(:descendants).and_return([ broken, double(reflect_on_all_associations: [ reflection ]) ])
+      allow(ActiveRecord::Base).to receive(:descendants).and_return([ broken, stub_const("ZqKid", double(name: "ZqKid", reflect_on_all_associations: [ reflection ])) ])
+
+      counters = RailsAiContext::RunCache.around do
+        RailsAiContext::Introspectors::RuntimeRegistries.rails_readonly_counters(Struct.new(:name).new("ZqParent"))
+      end
+
+      expect(counters).to eq([ "kids_count" ])
+    end
+
+    it "reads the Rails 7.0 read-only counter cache columns only from a child its constant still names" do
+      reflection = ->(column) { double(class_name: "ZqParent", counter_cache_column: column, options: { counter_cache: true }, polymorphic?: false) }
+      stale = double(name: "ZqKid", reflect_on_all_associations: [ reflection.call("old_kids_count") ])
+      live = stub_const("ZqKid", double(name: "ZqKid", reflect_on_all_associations: [ reflection.call("kids_count") ]))
+      allow(ActiveRecord::Base).to receive(:descendants).and_return([ stale, live ])
 
       counters = RailsAiContext::RunCache.around do
         RailsAiContext::Introspectors::RuntimeRegistries.rails_readonly_counters(Struct.new(:name).new("ZqParent"))

@@ -795,15 +795,29 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
       end
     end
 
-    # A class left under a removed namespace stays a descendant until it is collected.
+    # Not real models, so no second FakeGemSpace::Version is left among the descendants.
+    let(:plain_model) do
+      "module FakeGemSpace\n  class Version\n    def self.table_name\n      \"versions\"\n    end\n\n    def self.abstract_class?\n      false\n    end\n  end\n\n" \
+        "  class Broken\n    def self.table_name\n      raise NameError, \"uninitialized constant Gone\"\n    end\n\n    def self.abstract_class?\n      false\n    end\n  end\nend\n"
+    end
+
     it "still names it when another loaded model's table name raises" do
-      # Not a real model, so no second FakeGemSpace::Version is left among the descendants.
-      model = "module FakeGemSpace\n  class Version\n    def self.table_name\n      \"versions\"\n    end\n\n    def self.abstract_class?\n      false\n    end\n  end\nend\n"
-      with_fake_gem({ "lib/fake_gem_space/version.rb" => model }, constants: %w[FakeGemSpace]) do
+      with_fake_gem({ "lib/fake_gem_space/version.rb" => plain_model }, constants: %w[FakeGemSpace]) do
         allow(described_class).to receive(:cached_context).and_return(context)
-        orphan = double("orphaned model", name: "Gone::Item", abstract_class?: false)
-        allow(orphan).to receive(:table_name).and_raise(NameError, "uninitialized constant Gone")
-        allow(ActiveRecord::Base).to receive(:descendants).and_return([ orphan, FakeGemSpace::Version ])
+        allow(ActiveRecord::Base).to receive(:descendants).and_return([ FakeGemSpace::Broken, FakeGemSpace::Version ])
+
+        expect(described_class.call(table: "versions").content.first[:text]).to include("**Models:** FakeGemSpace::Version (the fake_gem gem's)\n")
+      end
+    end
+
+    # A reloaded class, or one whose constant was removed, stays a descendant until it is collected.
+    it "names a model once when a class its constant no longer names is still a descendant" do
+      with_fake_gem({ "lib/fake_gem_space/version.rb" => plain_model }, constants: %w[FakeGemSpace]) do |dir|
+        allow(described_class).to receive(:cached_context).and_return(context)
+        stale = FakeGemSpace::Version
+        FakeGemSpace.send(:remove_const, :Version)
+        Kernel.load(File.join(dir, "lib/fake_gem_space/version.rb"))
+        allow(ActiveRecord::Base).to receive(:descendants).and_return([ stale, FakeGemSpace::Version ])
 
         expect(described_class.call(table: "versions").content.first[:text]).to include("**Models:** FakeGemSpace::Version (the fake_gem gem's)\n")
       end
