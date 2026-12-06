@@ -228,6 +228,20 @@ RSpec.describe "rails_get_config sections" do
     end
   end
 
+  describe "the api section" do
+    it "says rate limiting and CORS come from the middleware stack when no initializer names them" do
+      RailsAiContext::Tools::GetApi.reset_cache!
+      allow(RailsAiContext::Tools::GetApi).to receive(:cached_context).and_return(
+        api: { api_only: false, rate_limiting: { rack_attack: true, in_stack: true }, cors_config: { in_stack: true, origins: [], allows: [] } }
+      )
+
+      answer = text(RailsAiContext::Tools::GetConfig.call(section: "api"))
+
+      expect(answer).to include("**Rate limiting:** Rack::Attack (in the middleware stack; no initializer read for it)")
+      expect(answer).to include("**CORS:** Rack::Cors (in the middleware stack; no initializer read for it)")
+    end
+  end
+
   describe "the pointer helper" do
     it "renders a retired name as its section call, and nothing when the section is off" do
       expect(RailsAiContext::Tools::BaseTool.pointer("rails_get_env_config", 'environment:"..."', "shows options."))

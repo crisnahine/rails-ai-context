@@ -152,7 +152,9 @@ each with its arguments, description and file: the first 15 at `standard`,
 every one at `full`. Then the app's own generators under `lib/generators` (the
 `bin/rails generate` command and its USAGE line), the `lib/templates` files
 that replace a built-in generator's template, and the Railties under `lib/`
-with their initializers.
+with their initializers. At `full`, the "Encrypted Data (Active Record
+`encrypts`)" section lists the columns `encrypts` declares; a column a gem
+such as `attr_encrypted` or `lockbox` encrypts is not in it.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -221,9 +223,12 @@ Returns: associations, validations, scopes, enums, callbacks, macros, methods, c
 What the included concerns declare is merged in, so the answer does not stop
 at the model file. A concern whose file could not be read is named under
 Concerns as `[UNAVAILABLE]` rather than dropped. A class-body call no reader
-expands, such as a gem macro (`has_paper_trail`, `monetize`) or a
-`class_eval` string, is named as `[UNAVAILABLE]` with its line, since what it
-adds is missing here. On the static tier a model with no declared
+expands, such as a gem macro (`rolify`, `paginates_per 25`) or a
+`class_eval` string, is listed under "Other class macros" as written, with its
+line and its arguments redacted, so `enumerize :status, in: %w[a b]` shows its
+values. What such a call adds is not read. A gem macro the Macros section
+already lists (`has_paper_trail`, `monetize`) is named as `[UNAVAILABLE]` with
+its line instead, so no call shows twice. On the static tier a model with no declared
 associations says that such a call may add some, in place of the general
 note about gems.
 
@@ -442,7 +447,9 @@ it did not read. A `validates` on a column the table lacks drops its
 `Fix: add migration` line when the model calls a macro no reader expands
 (`monetize :price_cents`), and names that call. On the static tier a callback
 method not found names such calls too, and a route helper not found says how
-many dynamic route constructs the static read of the routes did not expand.
+many dynamic route constructs the static read of the routes did not expand
+(`devise_for` among them). Booted, a route helper is checked against the app's
+`url_helpers`, so a helper a gem's routes define is not reported.
 
 JavaScript (`.js`, `.mjs`, `.cjs`) is parsed by `node --check` as the module system Node would load it with: the extension, else the nearest `package.json`'s `type`, else a module when CommonJS rejects only its `import`/`export` (a Stimulus controller). A failure names the line and column node reports. A file node cannot judge is listed as skipped with the reason, not as passed, so the pre-commit hook never stops a commit for syntax the app's own toolchain compiles: JSX or a decorator (`@observable`, `export @controller class`), named by the line node stopped at; a file that declares Flow (`// @flow`), or one Babel compiles - a `babel.config.*` or `.babelrc*` file, or a `"babel"` key in `package.json`, in its folder or one above it, up to the top of the app's repository - where node's error is named beside the skip, since it may be the toolchain's syntax or the file's own mistake; or no `node` on the PATH, where only an unmatched bracket still fails. Type annotations in a `.js` file nothing compiles still fail, as TypeScript and esbuild refuse them there too.
 
@@ -562,7 +569,7 @@ Auto-detects React/Vue/Svelte/Angular, Hotwire, TypeScript, Vite/Shakapacker, pa
 
 #### `api` (was `rails_get_api`)
 
-API layer: api_only mode, serialization strategy (Jbuilder, serializers), GraphQL, versioning, rate limiting, OpenAPI specs, CORS, pagination.
+API layer: api_only mode, serialization strategy (Jbuilder, serializers), GraphQL, versioning, rate limiting, OpenAPI specs, CORS, pagination. CORS rules are read from the initializer named for CORS, else from any initializer that inserts `Rack::Cors` (`config/initializers/gems.rb`). Booted, a `Rack::Attack` or `Rack::Cors` in the middleware stack counts when no initializer names it, and "not detected" means the stack has none. On the static tier "not detected" names the files it read, since middleware a gem inserts at boot is not read without booting.
 
 #### `engines` (was `rails_get_engines`)
 
@@ -598,7 +605,7 @@ I18n setup: default/available locales, backend, locale files with key counts, pe
 
 ### `rails_get_helper_methods`
 
-Application and framework helpers, with view cross-references at `detail:"full"`.
+The app's helper modules and the helpers controllers declare with `helper_method`, with view cross-references at `detail:"full"`. Helpers that gems or `on_load` hooks add are not listed, and `detail:"full"` says so.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|

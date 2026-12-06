@@ -932,14 +932,14 @@ declaration's conditions. A block or lambda callback shows its declaration at
 
 ### rails_get_helper_methods
 
-Get Rails helper modules: method signatures, framework helpers in use, and which views call each helper. Specify a helper for full detail, or omit to list all helpers with method counts.
+Get the app's Rails helper modules: method signatures, the view helpers controllers declare with `helper_method`, and which views call each helper. Helpers that gems or `on_load` hooks add are not listed. Specify a helper for full detail, or omit to list all helpers with method counts.
 
 **Parameters:**
 
 | Param | Type | Description |
 |-------|------|-------------|
 | `helper` | string | Helper module name (e.g. `ApplicationHelper`, `UsersHelper`). Omit to list all helpers. |
-| `detail` | string | `summary` / `standard` (default) / `full`. summary: names + method counts. standard: names + method signatures. full: method signatures + view cross-references + framework helpers. |
+| `detail` | string | `summary` / `standard` (default) / `full`. summary: names + method counts. standard: names + method signatures. full: method signatures + view cross-references. |
 | `limit` | integer | Max helpers to return. Default: 50. |
 | `offset` | integer | Skip this many helpers for pagination. Default: 0. |
 
@@ -953,10 +953,10 @@ rails_get_helper_methods(helper: "ApplicationHelper")
   → Full detail: method signatures, included modules
 
 rails_get_helper_methods(detail: "full")
-  → All helpers with method signatures + detected framework helpers (Devise, Pagy, Turbo, etc.)
+  → All helpers with method signatures, and a note that gem helpers are not listed
 ```
 
-**Returns:** Helper module listing or full detail including file path, method signatures, included modules, and (at full detail) which views reference each helper method. Detects usage of framework helpers from Devise, Pagy, Turbo, Pundit, CanCanCan, Kaminari, SimpleForm, and others.
+**Returns:** Helper module listing or full detail including file path, method signatures, included modules, and (at full detail) which views reference each helper method. It names no gem's helpers: a fixed list of them goes stale when a gem renames or drops one.
 
 ### rails_get_service_pattern
 

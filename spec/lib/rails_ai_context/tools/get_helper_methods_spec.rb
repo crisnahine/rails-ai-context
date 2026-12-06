@@ -31,40 +31,15 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
       expect(text).to include("post_excerpt")
     end
 
-    it "shows framework helper detection for detail:full" do
-      result = described_class.call(detail: "full")
-      text = result.content.first[:text]
-      expect(text).to include("ApplicationHelper")
-      expect(text).to include("page_title")
-    end
-
-    context "framework helper detection" do
+    context "at detail:full in an app whose Gemfile names helper gems its views call" do
       around do |example|
-        Dir.mktmpdir("helper-frameworks") do |dir|
+        Dir.mktmpdir("helper-gems") do |dir|
           @root = dir
           FileUtils.mkdir_p(File.join(dir, "app/views/posts"))
           FileUtils.mkdir_p(File.join(dir, "app/helpers"))
-          File.write(File.join(dir, "app/helpers/application_helper.rb"),
-                     "module ApplicationHelper\n  def page_title = \"t\"\nend\n")
-          File.write(File.join(dir, "Gemfile"), <<~GEMFILE)
-            gem "devise"
-            gem "turbo-rails"
-            gem "will_paginate"
-            gem "simple_form"
-            gem "inline_svg"
-            gem "meta-tags"
-            gem "pagy"
-            # gem "pundit"
-          GEMFILE
-          File.write(File.join(dir, "app/views/posts/index.html.erb"), <<~ERB)
-            <%= current_user %>
-            <%= turbo_frame_tag "posts" %>
-            <%= will_paginate @posts %>
-            <%= simple_form_for @post %>
-            <%= inline_svg_tag "logo.svg" %>
-            <%= display_meta_tags %>
-          <%= policy(@post) %>
-          ERB
+          File.write(File.join(dir, "app/helpers/application_helper.rb"), "module ApplicationHelper\n  def page_title = \"t\"\nend\n")
+          File.write(File.join(dir, "Gemfile"), %(gem "devise"\ngem "pagy"\n))
+          File.write(File.join(dir, "app/views/posts/index.html.erb"), "<%= current_user %> <%= pagy_nav(@pagy) %>\n")
           example.run
         end
       end
@@ -74,36 +49,13 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
         allow(described_class).to receive(:cached_context).and_return({})
       end
 
-      it "names the gems whose Gemfile entry does not match the library name" do
+      it "lists the app's helpers and names no gem's, saying those are not listed" do
         text = described_class.call(detail: "full").content.first[:text]
 
-        expect(text).to include("**Devise:** current_user")
-        expect(text).to include("**Turbo:** turbo_frame_tag")
-        expect(text).to include("**WillPaginate:** will_paginate")
-        expect(text).to include("**SimpleForm:** simple_form_for")
-        expect(text).to include("**InlineSvg:** inline_svg_tag")
-        expect(text).to include("**MetaTags:** display_meta_tags")
-      end
-
-      it "reads no helper name across the end of one file and the start of the next" do
-        File.write(File.join(@root, "Gemfile"), %(gem "devise"\n))
-        File.write(File.join(@root, "app/views/posts/index.html.erb"), "<p>current_")
-        File.write(File.join(@root, "app/helpers/application_helper.rb"), "user = nil\nmodule ApplicationHelper\n  def page_title = \"t\"\nend\n")
-
-        expect(described_class.call(detail: "full").content.first[:text]).not_to include("**Devise:**")
-      end
-
-      it "counts a framework helper only where it is called by its own name" do
-        File.write(File.join(@root, "Gemfile"), %(gem "devise"\n))
-        File.write(File.join(@root, "app/views/posts/index.html.erb"), %(<%= @current_user_id %> <%= link_to "x", current_user_path %>\n))
-
-        expect(described_class.call(detail: "full").content.first[:text]).not_to include("**Devise:**")
-      end
-
-      it "leaves out a gem the Gemfile only names in a comment" do
-        text = described_class.call(detail: "full").content.first[:text]
-
-        expect(text).not_to include("**Pundit:**")
+        expect(text).to include("## ApplicationHelper", "- `page_title`")
+        expect(text).to include("_Helpers that gems or on_load hooks add are not listed here._")
+        expect(text).not_to include("Framework Helpers")
+        expect(text).not_to include("pagy_nav")
       end
     end
 
@@ -245,10 +197,9 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
         allow(described_class).to receive(:cached_context).and_return({})
       end
 
-      it "reads it for view references and framework helpers" do
+      it "reads it for view references" do
         helper = described_class.call(helper: "ApplicationHelper", detail: "full").content.first[:text]
         expect(helper).to include("`page_title` used in: posts/index.html.erb")
-        expect(described_class.call(detail: "full").content.first[:text]).to include("**Devise:** current_user")
       end
 
       it "leaves out a class kept under app/helpers, which no view mixes in" do

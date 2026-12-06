@@ -184,7 +184,7 @@ module RailsAiContext
         # all, so this stands outside that section.
         bases_unread = data[:bases_unread]
         lines << unread_bases_line(bases_unread) if bases_unread&.any?
-        if (macros = NegativeClaim.macros(data)).any?
+        if (macros = NegativeClaim.macros(macros_unread: Array(data[:macros_unread]) - other_macros(data))).any?
           lines << "#{Confidence::UNAVAILABLE} #{count_phrase(macros.size, "class macro")} not read#{unread_gap_label}: #{macros.join(', ')}"
         end
         if (patches = data[:patches_unread])&.any?
@@ -451,6 +451,10 @@ module RailsAiContext
         if macro_lines.any?
           lines << "" << "## Macros"
           lines.concat(macro_lines)
+        end
+        if (other = other_macros(data)).any?
+          lines << "" << "## Other class macros" << "_#{Confidence::UNAVAILABLE} As written; what each adds#{unread_gap_label} is not read._"
+          other.each { |call| lines << "- `#{call[:text]}` (#{call[:file] ? "#{call[:file]}:#{call[:line]}" : "line #{call[:line]}"})" }
         end
 
         Array(data[:state_machines]).each do |machine|
@@ -729,6 +733,13 @@ module RailsAiContext
         tail = RailsAiContext.static_tier? ? ". The static tier cannot follow the chain past a file it could not read" : ""
         "#{RailsAiContext::Confidence::UNAVAILABLE} #{count_phrase(unread.size, "base class")} " \
           "not read#{unread_gap_label}: #{unread.join(', ')}#{tail}"
+      end
+
+      # The unread class-body calls neither the Macros section nor a state machine section shows.
+      private_class_method def self.other_macros(data)
+        shown = Array(data[:gem_macros]).map { |gem_macro| gem_macro[:text].to_s[/\A\w+/] }
+        shown << "aasm" if Array(data[:state_machines]).any?
+        Array(data[:macros_unread]).reject { |call| shown.include?(call[:name]) }
       end
 
       private_class_method def self.unread_gap_label

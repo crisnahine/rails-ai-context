@@ -321,7 +321,9 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     expect(text).to include("- `after_save`: AuditTrail")
     expect(text).to include("- `tier`: low(0) [integer] methods: [INFERRED] (the prefix or suffix is computed)")
     expect(text).not_to include("- `alias_attribute`")
-    expect(text).to match(/3 class macros not read[^:\n]*: `alias_attribute` \(line 2\), `skip_callback` \(line 3\), `skip_callback` \(line 4\)$/)
+    expect(text).to include("## Other class macros\n_[UNAVAILABLE] As written; what each adds")
+    expect(text).to include("- `alias_attribute :lonely` (line 2)\n- `skip_callback` (line 3)\n- `skip_callback :save` (line 4)")
+    expect(text).not_to include("class macros not read")
   end
 
   it "names the methods a prefixed delegate defines, and marks a private one" do

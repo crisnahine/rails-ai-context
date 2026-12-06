@@ -155,6 +155,25 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       expect(warnings_for(files: files, routes: { dynamic_routes: 1 })).to eq("new_devise_user_session_path - route helper not found")
     end
 
+    it "hedges a route helper devise_for draws on the static tier, and asks the booted app's url_helpers for it" do
+      routes_file = "Rails.application.routes.draw do\n  devise_for :users\n  resources :posts\nend\n"
+      files = { "config/routes.rb" => routes_file, "app/views/posts/show.html.erb" => "<%= link_to 'Sign in', user_session_path %>\n" }
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "config"))
+        File.write(File.join(root, "config/routes.rb"), routes_file)
+        expect(RailsAiContext::Introspectors::RouteIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call[:dynamic_routes]).to eq(1)
+      end
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      expect(warnings_for(files: files, routes: { dynamic_routes: 1 }))
+        .to eq("user_session_path - route helper not found, but 1 dynamic route construct is not read here (it may draw the route)")
+
+      allow(RailsAiContext).to receive(:static_tier?).and_return(false)
+      helpers = Module.new { def user_session_path(*); end }
+      app = double(routes: double(url_helpers: helpers), reload_routes_unless_loaded: true)
+      expect(warnings_for(app: app, files: files)).to eq("")
+    end
+
     it "still flags a rails_* helper the booted app does not define" do
       app = double(routes: double(url_helpers: Module.new), reload_routes_unless_loaded: true)
 

@@ -15,33 +15,42 @@ module RailsAiContext
       # runtime read, and the assignment it comes from is in
       # config/application.rb, which is what AppKind reads.
       def static_call
-        { api_only: AppKind.api_only?(app.root) }.merge(detections)
+        { api_only: AppKind.api_only?(app.root) }.merge(detections([]))
       rescue StandardError
         { unavailable: StaticTier.unavailable_reason }
       end
 
       def call
-        { api_only: app.config.api_only }.merge(detections)
+        { api_only: app.config.api_only }.merge(detections(middleware_names))
       end
 
       # Whether the app configures CORS, as the cors_config entry decides it:
       # a commented-out initializer or a CORS-named file with no allow block does not.
       def cors_configured?
-        config = detect_cors_config
+        config = detect_cors_config(middleware_names)
         !config.nil? && !config[:commented_out]
       end
 
       private
 
-      def detections
+      # Booted only: a gem's railtie can insert a middleware no initializer names.
+      def middleware_names
+        return [] unless app.respond_to?(:middleware)
+
+        app.middleware.map { |m| m.name || m.klass.to_s }
+      rescue => e
+        RailsAiContext.debug_fail(e, [], label: "middleware_names")
+      end
+
+      def detections(stack)
         {
           serializers: detect_serializers,
           graphql: detect_graphql,
           api_versioning: detect_versioning,
           api_versioning_dirs: version_dirs,
-          rate_limiting: detect_rate_limiting,
+          rate_limiting: detect_rate_limiting(stack),
           openapi_spec: detect_openapi_specs,
-          cors_config: detect_cors_config,
+          cors_config: detect_cors_config(stack),
           api_client_generation: detect_api_client_generation,
           graphql_details: extract_graphql_details,
           pagination: detect_pagination
@@ -324,32 +333,43 @@ module RailsAiContext
       # flat origin list read as though every origin reached every resource,
       # and an environment branch read as though all of its arms were live at
       # once.
-      def detect_cors_config
-        cors_path = PathResolver.initializer_files(root, "cors").first
-        return nil unless cors_path
+      def detect_cors_config(stack)
+        cors_file_config || ({ in_stack: true, origins: [], allows: [] } if stack.include?("Rack::Cors"))
+      end
 
+      # The initializer named for CORS first, then any other that inserts Rack::Cors.
+      def cors_file_config
+        named = PathResolver.initializer_files(root, "cors").first
+        (named && cors_config_in(named, named: true)) ||
+          (PathResolver.initializer_paths(root) - [ named ]).lazy.filter_map { |path| cors_config_in(path, named: false) }.first
+      end
+
+      def cors_config_in(cors_path, named:)
         source = RailsAiContext::SafeFile.read(cors_path)
-        parsed = source && AstCache.parse_string(source)
+        return nil unless source && (named || source.include?("Rack::Cors"))
+
+        parsed = AstCache.parse_string(source)
         node = parsed&.value
         return nil unless node
 
         allows = []
         inserts = []
         collect_allow_blocks(node, allows, inserts)
+        inserts = inserts.select { |name| name.delete_prefix("::") == "Rack::Cors" } unless named
         origins = allows.flat_map { |allow| allow[:origins].map { |o| o[:value] } }.uniq
 
         # The name match is a CORS config only when it configures CORS: a block,
         # an inserted middleware, or either of those left commented out.
-        commented_out = allows.empty? && inserts.empty? && node.statements.body.empty? &&
+        commented_out = named && allows.empty? && inserts.empty? && node.statements.body.empty? &&
                         commented_cors?(parsed.comments)
-        return nil if allows.empty? && inserts.empty? && !commented_out
+        return nil if inserts.empty? && (!named || (allows.empty? && !commented_out))
 
         entry = { file: cors_path.sub("#{root}/", ""), origins: origins, allows: allows }
         entry[:inserts] = inserts.uniq if inserts.any?
         entry[:commented_out] = true if commented_out
         entry
       rescue => e
-        RailsAiContext.debug_fail(e, nil, label: "detect_cors_config")
+        RailsAiContext.debug_fail(e, nil, label: "cors_config_in")
       end
 
       # Vocabulary regex over comment text: the generated file arrives fully
@@ -502,10 +522,11 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, nil, label: "detect_pagination")
       end
 
-      def detect_rate_limiting
+      def detect_rate_limiting(stack)
         # Rack::Attack
         init_path = PathResolver.initializer_files(root, "rack_attack").first
         return { rack_attack: true, file: init_path.sub("#{root}/", "") } if init_path
+        return { rack_attack: true, in_stack: true } if stack.include?("Rack::Attack")
 
         # Rails 8 rate limiting - use AST to detect rate_limit macro calls
         SourceScan.each(root, kind: "app/controllers").each do |record|

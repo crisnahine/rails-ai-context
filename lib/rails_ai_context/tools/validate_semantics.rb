@@ -388,7 +388,6 @@ module RailsAiContext
       # ── CHECK 2: Route helpers (AST) ─────────────────────────────────
 
       ASSET_HELPER_PREFIXES = %w[image asset font stylesheet javascript audio video file compute_asset auto_discovery_link favicon].freeze
-      DEVISE_HELPER_NAMES = %w[session registration password confirmation unlock omniauth_callback user_session user_registration user_password user_confirmation user_unlock].freeze
 
       # Rails' own engines name every route they draw `rails_*` (Active
       # Storage's rails_blob_url, Action Mailbox's rails_conductor_*), and a
@@ -414,7 +413,6 @@ module RailsAiContext
 
         name = helper.sub(/_(path|url)\z/, "")
         return nil if ASSET_HELPER_PREFIXES.any? { |p| name.start_with?(p) }
-        return nil if DEVISE_HELPER_NAMES.include?(name)
         return nil if %w[edit new polymorphic].include?(name)
         return nil if valid_names.include?(name) || url_helper?(helper)
 

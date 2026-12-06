@@ -96,6 +96,19 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
       end
     end
 
+    context "with Rack::Attack and Rack::Cors in the middleware stack and no initializer named for either" do
+      before do
+        stack = %w[Rack::Attack Rack::Cors].map { |name| double(name: name, klass: name) }
+        allow(Rails.application).to receive(:middleware).and_return(stack)
+      end
+
+      it "reports both from the stack" do
+        expect(result[:rate_limiting]).to eq({ rack_attack: true, in_stack: true })
+        expect(result[:cors_config]).to eq({ in_stack: true, origins: [], allows: [] })
+        expect(introspector.cors_configured?).to be true
+      end
+    end
+
     describe "openapi_spec" do
       it "returns an empty array when no spec files exist" do
         expect(result[:openapi_spec]).to eq([])
@@ -747,6 +760,28 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
   end
 
   describe "#static_call" do
+    it "reads CORS rules from an initializer not named for CORS, and nothing from a stack it has not got" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "config/initializers"))
+        File.write(File.join(root, "config/initializers/gems.rb"), <<~RUBY)
+          Rails.application.config.middleware.use Rack::Attack
+          Rails.application.config.middleware.insert_before 0, Rack::Cors do
+            allow do
+              origins "https://app.example.com"
+              resource "/api/*", headers: :any
+            end
+          end
+        RUBY
+        File.write(File.join(root, "config/initializers/mailer.rb"), "Rails.application.config.middleware.use Rack::Deflater\n")
+        allow(Rails.application).to receive(:middleware).and_return([ double(name: "Rack::Attack", klass: "Rack::Attack") ])
+
+        result = described_class.new(RailsAiContext::StaticApp.new(root)).static_call
+
+        expect(result[:cors_config]).to include(file: "config/initializers/gems.rb", origins: [ "https://app.example.com" ])
+        expect(result[:rate_limiting]).to eq({})
+      end
+    end
+
     it "names serializers by the constant they declare, not by camelizing the path" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app/serializers/activitypub"))

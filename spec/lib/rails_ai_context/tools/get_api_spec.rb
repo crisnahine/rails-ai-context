@@ -289,9 +289,33 @@ RSpec.describe RailsAiContext::Tools::GetApi do
         expect(text).to include("**Serialization:** Jbuilder (3 templates)")
         expect(text).to include("**GraphQL:** not detected (no app/graphql directory)")
         expect(text).to include("**Versioning:** not detected (no api/v<number> directory with Ruby code under app/controllers, app/api or lib/api)")
-        expect(text).to include("**Rate limiting:** not detected (no Rack::Attack initializer, no rate_limit macro)")
-        expect(text).to include("**CORS:** not detected (no CORS initializer)")
+        expect(text).to include("**Rate limiting:** not detected (no Rack::Attack in the middleware stack, no rate_limit macro)")
+        expect(text).to include("**CORS:** not detected (no Rack::Cors in the middleware stack)")
         expect(text).to include("**Pagination:** no pagination gem detected (pagy/kaminari/will_paginate)")
+      end
+
+      it "names what the static tier read when it detects no rate limiting or CORS" do
+        allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        text = described_class.call(detail: "standard").content.first[:text]
+
+        expect(text).to include("**Rate limiting:** not detected (no Rack::Attack initializer, no rate_limit macro; " \
+                                "middleware a gem inserts at boot is not read without booting)")
+        expect(text).to include("**CORS:** not detected (no initializer inserts Rack::Cors; " \
+                                "middleware a gem inserts at boot is not read without booting)")
+      end
+
+      it "says Rack::Attack and Rack::Cors are in the middleware stack when no initializer names them" do
+        html_app_data[:rate_limiting] = { rack_attack: true, in_stack: true }
+        html_app_data[:cors_config] = { in_stack: true, origins: [], allows: [] }
+
+        standard = described_class.call(detail: "standard").content.first[:text]
+        summary = described_class.call(detail: "summary").content.first[:text]
+
+        expect(standard).to include("**Rate limiting:** Rack::Attack (in the middleware stack; no initializer read for it)")
+        expect(standard).to include("**CORS:** Rack::Cors (in the middleware stack; no initializer read for it)")
+        expect(summary).to include("Rate limiting: Rack::Attack (in the middleware stack; no initializer read for it)")
+        expect(summary).to include("CORS configured (Rack::Cors in the middleware stack)")
+        expect(summary).not_to include("Not detected: rate limiting")
       end
 
       it "says none detected for serialization when nothing exists" do

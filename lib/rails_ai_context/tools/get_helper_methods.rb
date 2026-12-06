@@ -6,35 +6,10 @@ module RailsAiContext
   module Tools
     class GetHelperMethods < BaseTool
       tool_name "rails_get_helper_methods"
-      description "Get Rails helper modules: method signatures, the view helpers controllers declare with helper_method, " \
-        "framework helpers in use, and which views call each helper. " \
+      description "Get the app's Rails helper modules: method signatures, the view helpers controllers declare with helper_method, " \
+        "and which views call each helper. Helpers that gems add are not listed. " \
         "Use when: finding available view helpers, checking what helper methods exist, or understanding shared view logic. " \
         "Specify helper:\"ApplicationHelper\" for full detail, or omit to list all helpers with method counts."
-
-      # Common framework helpers to detect usage of
-      FRAMEWORK_HELPERS = {
-        "Devise" => %w[current_user user_signed_in? authenticate_user! current_admin admin_signed_in? authenticate_admin!],
-        "Pagy" => %w[pagy_nav pagy_info pagy_nav_js pagy_combo_nav_js pagy_items_selector_js],
-        "Turbo" => %w[turbo_stream_from turbo_frame_tag turbo_stream],
-        "Pundit" => %w[policy authorize pundit_user],
-        "CanCanCan" => %w[can? cannot? authorize!],
-        "Kaminari" => %w[paginate page_entries_info],
-        "WillPaginate" => %w[will_paginate page_entries_info],
-        "SimpleForm" => %w[simple_form_for simple_fields_for],
-        "Draper" => %w[decorate decorated?],
-        "InlineSvg" => %w[inline_svg_tag inline_svg],
-        "MetaTags" => %w[set_meta_tags display_meta_tags]
-      }.freeze
-
-      # Only the libraries whose gem is not named after them in lowercase.
-      FRAMEWORK_GEMS = {
-        "Turbo" => "turbo-rails",
-        "WillPaginate" => "will_paginate",
-        "SimpleForm" => "simple_form",
-        "InlineSvg" => "inline_svg",
-        "MetaTags" => "meta-tags"
-      }.freeze
-      private_constant :FRAMEWORK_GEMS
 
       input_schema(
         properties: {
@@ -42,7 +17,7 @@ module RailsAiContext
             type: "string",
             description: "Helper module name (e.g. 'ApplicationHelper', 'UsersHelper'). Omit to list all helpers."
           },
-          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: names + method counts. standard: names + method signatures (default). full: method signatures + view cross-references + framework helpers."),
+          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: names + method counts. standard: names + method signatures (default). full: method signatures + view cross-references."),
           offset: {
             type: "integer",
             description: "Skip this many helpers for pagination. Default: 0."
@@ -57,7 +32,7 @@ module RailsAiContext
       guide_row(
         order: 19,
         mcp: "rails_get_helper_methods",
-        summary: "App + framework helpers with view cross-references"
+        summary: "App helpers with view cross-references"
       )
 
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
@@ -259,9 +234,6 @@ module RailsAiContext
           append_declared(lines, declared)
 
         when "full"
-          # Include framework helpers detection
-          framework = detect_framework_helpers(root)
-
           page[:items].each do |h|
             lines << "## #{h[:name]} (`#{h[:path]}`)"
             if h[:methods].any?
@@ -273,14 +245,7 @@ module RailsAiContext
           end
           append_declared(lines, declared)
 
-          if framework.any?
-            lines << "## Framework Helpers Detected"
-            framework.each do |lib, methods|
-              lines << "- **#{lib}:** #{methods.join(', ')}"
-            end
-            lines << ""
-          end
-
+          lines << "_Helpers that gems or on_load hooks add are not listed here._"
           lines << "_Use `helper:\"Name\"` with `detail:\"full\"` for view cross-references._"
 
         end
@@ -438,33 +403,6 @@ module RailsAiContext
           real = safe_glob_realpath(path, real_dirs[RailsAiContext::ViewFile.root_for(path, dirs)], real_root)
           [ real, relative ] if real
         end
-      end
-
-      private_class_method def self.detect_framework_helpers(real_root)
-        detected = {}
-
-        declared = RailsAiContext::Introspectors::GemfileGems.names(real_root)
-        return detected if declared.empty?
-
-        files = markup_views(real_root).map(&:first) +
-                PathResolver.dirs_for(real_root, "app/helpers").flat_map { |d| safe_glob(d, "**/*.rb", real_root) }
-        called = files.each_with_object(Set.new) do |real, names|
-          content = RailsAiContext::SafeFile.read(real)
-          names.merge(called_names(Introspectors::ViewTemplateIntrospector.code_in(content, path: real))) if content
-        end
-
-        FRAMEWORK_HELPERS.each do |lib, methods|
-          gem_name = FRAMEWORK_GEMS.fetch(lib) { lib.downcase }
-          next unless declared.include?(gem_name)
-
-          # Find which framework methods are actually used
-          used = methods.select { |m| called.include?(m) }
-          detected[lib] = used if used.any?
-        end
-
-        detected
-      rescue => e
-        RailsAiContext.debug_fail(e, {}, label: "detect_framework_helpers")
       end
     end
   end

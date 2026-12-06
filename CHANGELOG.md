@@ -25,6 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rails_migration_advisor` name them too, and `rails_get_controllers` says
   that a gem's or an `on_load` hook's filters are read only with the app
   booted.
+- **Gem macros, middleware and helpers are no longer judged by a fixed list
+  of gem names or file names.** `rails_get_model_details` lists every
+  class-body call no reader expands under "Other class macros", as written
+  with its arguments redacted, on both tiers, so `rolify`, `paginates_per`,
+  `attr_encrypted` and `enumerize :status, in: [...]` show up with their
+  values. `rails_onboard` titles its encrypted-data section by the
+  Active Record `encrypts` macro it reads. `rails_get_config(section:"api")`
+  reads `Rack::Attack` and `Rack::Cors` from the middleware stack on a booted
+  app, and CORS rules from any initializer that inserts `Rack::Cors`, so an
+  initializer not named after the gem no longer reads as "not detected". The
+  payload marks a stack-only find with `in_stack: true`, and a static "not
+  detected" says that middleware a gem inserts at boot is not read.
+  `rails_get_helper_methods` drops its table of gem helpers, which named
+  helpers some gem versions no longer have, and says gem helpers are not
+  listed. `rails_validate` drops its list of Devise route names: booted, the
+  app's `url_helpers` answer, and statically the warning says `devise_for` was
+  not expanded.
 
 ## [5.39.1] - 2026-10-31
 

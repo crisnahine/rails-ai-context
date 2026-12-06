@@ -1592,6 +1592,54 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
   end
 
+  describe "Other class macros" do
+    def text_for(record)
+      allow(described_class).to receive(:cached_context).and_return(models: { "Member" => { table_name: "members" }.merge(record) })
+      described_class.call(model: "Member").content.first[:text]
+    end
+
+    it "lists each unread class-body call as written, and nothing for a model that has none" do
+      text = text_for(macros_unread: [
+        { name: "rolify", line: 2, file: nil, text: "rolify" },
+        { name: "paginates_per", line: 3, file: nil, text: "paginates_per 25" }
+      ])
+
+      expect(text).to include("## Other class macros\n_[UNAVAILABLE] As written; what each adds")
+      expect(text).to include("- `rolify` (line 2)\n- `paginates_per 25` (line 3)")
+      expect(text_for({})).not_to include("Other class macros")
+    end
+
+    it "does not repeat a call the Macros section shows" do
+      text = text_for(gem_macros: [ { text: "has_paper_trail on: [:update]" } ],
+                      macros_unread: [ { name: "has_paper_trail", line: 2, file: nil, text: "has_paper_trail on: [:update]" } ])
+
+      expect(text).to include("## Macros\n- `has_paper_trail on: [:update]`")
+      expect(text).not_to include("Other class macros")
+      expect(text.scan("has_paper_trail on:").size).to eq(1)
+    end
+
+    it "shows a static model's gem macros with their values, and a secret argument filtered" do
+      models = Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app/models"))
+        File.write(File.join(root, "app/models/application_record.rb"), "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        File.write(File.join(root, "app/models/member.rb"), <<~RUBY)
+          class Member < ApplicationRecord
+            attr_encrypted :ssn, key: "k3yv4lu3s3cr3t9x8w7"
+            enumerize :status, in: %w[a b]
+          end
+        RUBY
+        RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call
+      end
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      text = text_for(models["Member"])
+
+      expect(text).to include("- `enumerize :status, in: %w[a b]` (line 3)")
+      expect(text).to match(/^- `attr_encrypted :ssn, key: .*\[FILTERED\].*` \(line 2\)$/)
+      expect(text).not_to include("k3yv4lu3s3cr3t9x8w7")
+    end
+  end
+
   # The key hides a concern's declarations along with its name, so a reader
   # comparing the model file against this answer would otherwise call the
   # difference a bug.

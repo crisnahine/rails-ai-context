@@ -47,6 +47,19 @@ RSpec.describe RailsAiContext::Tools::Onboard do
     end
   end
 
+  describe "encrypted columns" do
+    it "titles the section by the Active Record macro it reads, so other gems' columns are not implied absent" do
+      Dir.mktmpdir do |dir|
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
+        allow(described_class).to receive(:cached_context).and_return({ app_name: "Clinic", models: { "Patient" => { table_name: "patients", encrypts: %w[ssn] } } })
+
+        text = described_class.call(detail: "full").content.first[:text]
+
+        expect(text).to include("## Encrypted Data (Active Record `encrypts`)\n\n- **Patient**: encrypts ssn")
+      end
+    end
+  end
+
   describe "a model whose table the database does not have" do
     it "does not name the table as the model's" do
       Dir.mktmpdir do |dir|

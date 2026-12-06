@@ -21,6 +21,9 @@ module RailsAiContext
 
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
+      BOOT_MIDDLEWARE_UNREAD = "middleware a gem inserts at boot is not read without booting"
+      IN_STACK = "in the middleware stack; no initializer read for it"
+
       # The name each section key goes by in the one-liner.
       AREA_LABELS = {
         serializers: "serializers",
@@ -114,7 +117,11 @@ module RailsAiContext
 
         def rate_limiting_line(data)
           rate_limiting_label(data[:rate_limiting]) ||
-            "not detected (no Rack::Attack initializer, no rate_limit macro)"
+            if RailsAiContext.static_tier?
+              "not detected (no Rack::Attack initializer, no rate_limit macro; #{BOOT_MIDDLEWARE_UNREAD})"
+            else
+              "not detected (no Rack::Attack in the middleware stack, no rate_limit macro)"
+            end
         end
 
         def pagination_line(data)
@@ -225,16 +232,19 @@ module RailsAiContext
 
         def rate_limiting_label(rate)
           return nil unless rate.is_a?(Hash)
-          return "Rack::Attack (#{rate[:file] || 'config/initializers/rack_attack.rb'})" if rate[:rack_attack]
+          return "Rack::Attack (#{rate[:in_stack] ? IN_STACK : rate[:file] || 'config/initializers/rack_attack.rb'})" if rate[:rack_attack]
           return "Rails rate_limit macro (controller-level)" if rate[:rails_rate_limiting]
           nil
         end
 
-        # The introspector returns nil both when config/initializers/cors.rb is
-        # absent and when it exists with no active origins call (Rails --api
-        # generates it fully commented out), so the empty state covers both.
+        # The introspector returns nil both when no initializer configures CORS
+        # and when cors.rb has no active origins call (Rails --api generates it
+        # fully commented out), so the empty state covers both.
         def cors_line(cors)
-          return "not detected (no CORS initializer)" unless cors.is_a?(Hash)
+          unless cors.is_a?(Hash)
+            return RailsAiContext.static_tier? ? "not detected (no initializer inserts Rack::Cors; #{BOOT_MIDDLEWARE_UNREAD})" : "not detected (no Rack::Cors in the middleware stack)"
+          end
+          return "Rack::Cors (#{IN_STACK})" if cors[:in_stack]
 
           allows = Array(cors[:allows])
           return cors_allow_lines(cors, allows) if allows.any?
@@ -266,6 +276,7 @@ module RailsAiContext
         # An origin list the initializer computes is still a configured list;
         # a block that hands back the request origin allows all of them.
         def cors_summary(cors)
+          return "CORS configured (Rack::Cors in the middleware stack)" if cors[:in_stack]
           return "CORS initializer with nothing active in it (#{cors[:file]})" if cors[:commented_out]
 
           "CORS configured (#{cors[:file]})"

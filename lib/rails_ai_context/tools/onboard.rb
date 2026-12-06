@@ -687,7 +687,7 @@ module RailsAiContext
           encrypted = models.select { |_, d| d.is_a?(Hash) && d[:encrypts]&.any? }
           return [] if encrypted.empty?
 
-          lines = [ "## Encrypted Data", "" ]
+          lines = [ "## Encrypted Data (Active Record `encrypts`)", "" ]
           encrypted.each do |name, data|
             lines << "- **#{name}**: encrypts #{data[:encrypts].join(', ')}"
           end
