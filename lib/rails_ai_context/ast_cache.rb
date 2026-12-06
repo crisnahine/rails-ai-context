@@ -3,6 +3,7 @@
 require "digest"
 require "concurrent"
 require "prism"
+require "ripper"
 
 module RailsAiContext
   # Thread-safe AST parse cache backed by Concurrent::Map.
@@ -80,7 +81,7 @@ module RailsAiContext
     # A one-shot parse that stores nothing: for a scan reading thousands of
     # files once, whose entries would only evict what other readers reuse.
     def self.parse_uncached(source)
-      Prism.parse(source, version: NEWEST_GRAMMAR)
+      prism_parse(source, nil)
     end
 
     # Whether a file parses under `ruby:`'s grammar, with no tree built or
@@ -141,9 +142,36 @@ module RailsAiContext
     private_class_method :supported?
 
     def self.prism_parse(source, version)
-      Prism.parse(source, version: version || NEWEST_GRAMMAR)
+      cut = nesting_cut(source)
+      Prism.parse(cut ? source.byteslice(0, cut) : source, version: version || NEWEST_GRAMMAR)
     end
     private_class_method :prism_parse
+
+    # Prism recurses once per level, and at its own cap of 10,000 needs more native stack than a
+    # thread has; on Windows the overflow ends the process. Text past this depth goes unparsed.
+    MAX_NESTING = 250
+    NESTING = { on_lparen: 1, on_lbracket: 1, on_lbrace: 1, on_tlambeg: 1, on_embexpr_beg: 1,
+                on_rparen: -1, on_rbracket: -1, on_rbrace: -1, on_embexpr_end: -1 }.freeze
+
+    # The byte offset where `source` first nests brackets deeper than MAX_NESTING, or nil.
+    # Ripper measures it, since its parser keeps its stack on the heap; a count of every
+    # bracket first, so a file that never could nest that deep is not lexed.
+    # shortcut: keyword nesting (`if` or `a = a = ...` thousands deep) is not counted; count it once a real file needs it.
+    def self.nesting_cut(source)
+      bytes = source.b
+      return if bytes.count("([{") <= MAX_NESTING
+
+      depth = deepest = 0
+      bytes.scan(/[(\[{)\]}]/) { |c| deepest = depth if (depth = "([{".include?(c) ? depth + 1 : [ depth - 1, 0 ].max) > deepest }
+      return if deepest <= MAX_NESTING
+
+      depth = 0
+      Ripper.lex(bytes).each do |(line, column), event|
+        depth += NESTING.fetch(event, 0)
+        return bytes.lines.first(line - 1).sum(&:bytesize) + column if depth > MAX_NESTING
+      end
+      nil
+    end
 
     # Clear the entire cache.
     def self.clear

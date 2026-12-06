@@ -246,6 +246,7 @@ module RailsAiContext
         first = @i
         loop do
           count = 1
+          raise Unparsed if AstCache.nesting_cut(buffer)
           Prism.lex(buffer).value.each do |token, _|
             # prism 2 splits BRACE_LEFT into _HASH and _ARGUMENT kinds.
             count += 1 if token.type.start_with?("BRACE_LEFT") || %i[LAMBDA_BEGIN EMBEXPR_BEGIN].include?(token.type)

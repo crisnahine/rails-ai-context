@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so `serve --transport http` died at start with "wrong number of arguments
   (given 1, expected 0)". It now passes Puma's arguments through, on every
   Puma version.
+
+- **Text nested hundreds of brackets deep no longer ends the process.**
+  Prism needs about 1.5 MB of native stack to reach its own nesting cap, more
+  than a thread has, and on Windows the overflow ended the process with no
+  error. A Ruby file, an ERB tag or a HAML attribute hash nested deeper than
+  250 brackets or interpolations is now parsed up to that depth.
+
 - **A "none" or "not found" names the class macros it could not read.** On
   the static tier a model that calls a macro no reader expands
   (`has_paper_trail`, `monetize`, `acts_as_list`, a `class_eval` string) got

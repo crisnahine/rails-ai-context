@@ -81,6 +81,21 @@ RSpec.describe RailsAiContext::AstCache do
       expect(described_class.size).to eq(1)
     end
 
+    it "parses text nested thousands deep on a thread, up to where it nests too deep" do
+      source = "x = 1\n#{'a(' * 5_000}"
+      result = Thread.new { described_class.parse_string(source) }.value
+
+      expect(result.value.statements.body.first).to be_a(Prism::LocalVariableWriteNode)
+      expect(result.source.source.bytesize).to be < source.bytesize
+    end
+
+    it "parses whole a file whose strings hold more open brackets than any nesting reaches" do
+      source = "X = [#{'"(", ' * 1_000}nil]\ny = 1\n"
+
+      expect(described_class.nesting_cut(source)).to be_nil
+      expect(described_class.parse_string(source).value.statements.body.last).to be_a(Prism::LocalVariableWriteNode)
+    end
+
     it "keeps distinct sources distinct" do
       a = described_class.parse_string("class A; end\n")
       b = described_class.parse_string("class B; end\n")
