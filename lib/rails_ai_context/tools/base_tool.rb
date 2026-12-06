@@ -606,7 +606,7 @@ module RailsAiContext
         # The model scan's own rules: an abstract class or an excluded one is left out, as is anything not read as a model.
         def model_miss_reason(constant, path)
           source = RailsAiContext::SafeFile.read(path)
-          if source && Introspectors::ModelIntrospector.new(rails_app).send(:abstract_in?, source, constant)
+          if source && Introspectors::ModelIntrospector.new(rails_app).abstract_in?(source, constant)
             "it is abstract, so it is not listed as a model"
           elsif config.excluded_models.include?(constant)
             "`excluded_models` leaves it out"

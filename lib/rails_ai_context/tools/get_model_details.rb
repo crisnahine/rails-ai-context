@@ -48,7 +48,7 @@ module RailsAiContext
 
               return gem_lookup_response("Model", model, runtime_constant_path(model)) ||
                 not_found_response("Model", model, models.keys.sort,
-                  recovery_tool: "Call rails_get_model_details(detail:\"summary\") to see all models", note: static_gem_note(model))
+                  recovery_tool: "Call rails_get_model_details(detail:\"summary\") to see all models", note: static_gem_note(model, kind: "model"))
             end
             return text_response("Error inspecting #{key}: #{data[:error]}") if data[:error]
             return text_response(format_model(key, data))

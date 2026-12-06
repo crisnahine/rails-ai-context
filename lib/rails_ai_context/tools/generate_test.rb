@@ -111,7 +111,7 @@ module RailsAiContext
           unless key
             return gem_lookup_response("Model", model_name, runtime_constant_path(model_name)) ||
               not_found_response("Model", model_name, models.keys.sort,
-                recovery_tool: call_pointer("rails_get_model_details", %(detail:"summary"), "to see all models"), note: static_gem_note(model_name))
+                recovery_tool: call_pointer("rails_get_model_details", %(detail:"summary"), "to see all models"), note: static_gem_note(model_name, kind: "model"))
           end
 
           data = models[key]

@@ -130,6 +130,11 @@ module RailsAiContext
         tag_tenancy(models)
       end
 
+      # An abstract base beside the class in its file does not take it along.
+      def abstract_in?(source, class_name)
+        own_text?(source, class_name) { |text| abstract_class?(text) }
+      end
+
       private
 
       # Apartment keeps an excluded model, and an STI subclass sharing its table, in the
@@ -272,11 +277,6 @@ module RailsAiContext
           superclass_nesting: declaration&.nesting,
           abstract: abstract_in?(source, class_name)
         }.merge(TableName.declarations(source, class_name, app.root))
-      end
-
-      # An abstract base beside the class in its file does not take it along.
-      def abstract_in?(source, class_name)
-        own_text?(source, class_name) { |text| abstract_class?(text) }
       end
 
       # Whether the block holds for the class's own body text where the file declares
