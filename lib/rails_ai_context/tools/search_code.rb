@@ -481,7 +481,7 @@ module RailsAiContext
         # the root and leave it looking merely absent.
         return [ nil, error_response("Path not allowed: #{echo_input(path)}") ] if RailsAiContext::SafePath.traversal?(path)
         return [ nil, text_response("Path not found: #{echo_input(path)}") ] if path.bytesize > RailsAiContext::SafePath::MAX_PATH
-        return [ nil, error_response("Path not allowed: #{echo_input(path)} (sensitive file)") ] if sensitive_file?(path)
+        return [ nil, error_response("Path not allowed: #{echo_input(path)} (sensitive file)") ] if RailsAiContext::SafePath.named_sensitive?(path)
 
         # ripgrep names each file as the path was spelled, so `./` or `config/.` reached the
         # sensitive check as `./config/...`. expand_path drops those segments and follows no link.

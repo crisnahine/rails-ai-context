@@ -899,6 +899,14 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
           end
         end
 
+        it "refuses a sensitive name spelled with a dot segment or a doubled slash, whether or not the file is there" do
+          with_search_app("config/master.key" => "Qzv\n") do
+            %w[config/./master.key config//master.key ./config/master.key config/./credentials.yml.enc config//credentials.yml.enc].each do |path|
+              expect(text_for(pattern: "Qzv", path: path)).to include("Path not allowed").and(include("(sensitive file)")), path
+            end
+          end
+        end
+
         it "never reads a sensitive file under a path spelled with a dot segment, and names files as the app does" do
           files = { "config/application.yml" => "HMAC_SEED: 8f2a9c1d7e3b4a6f\n", "app/models/post.rb" => "# HMAC note\n" }
           with_search_app(files) do

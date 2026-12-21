@@ -28,9 +28,7 @@ module RailsAiContext
       relative = relative.to_s
       return refuse(:traversal) if traversal?(relative)
       return refuse(:missing) if relative.bytesize > MAX_PATH
-      # Read lexically too, so `config/./database.yml` or `config//database.yml`
-      # is refused before the stat that would tell a present secret from an absent one.
-      return refuse(:sensitive) if sensitive?(relative) || sensitive?(Pathname.new(relative).cleanpath.to_s)
+      return refuse(:sensitive) if named_sensitive?(relative)
 
       path = File.join(under.to_s, relative)
       real = listed ? real_file(path) : File.realpath(path)
@@ -168,6 +166,12 @@ module RailsAiContext
     PLACEHOLDER_SUFFIXES = %w[.example .sample .template .dist].freeze
     # Longer than any path a file system holds, so only a caller can name one.
     MAX_PATH = 4096
+
+    # A caller's path as written and read lexically, so `config/./database.yml` or `config//database.yml`
+    # is refused before the stat that would tell a present secret from an absent one.
+    def named_sensitive?(relative)
+      sensitive?(relative) || sensitive?(Pathname.new(relative.to_s).cleanpath.to_s)
+    end
 
     # A placeholder (.env.example) is committed to be read, so a basename glob
     # does not block it; a path pattern (`.ssh/*`), its exact name or a folder
