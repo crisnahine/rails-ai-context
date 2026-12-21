@@ -388,8 +388,9 @@ AGENTS.md, opencode.json
 config.sensitive_patterns += %w[config/partner_keys.yml]
 ```
 
-Add to the list with `+=` or `<<`. Assigning it with `=` replaces the default
-patterns above, so `config/database.yml` and the rest are served again.
+Add to the list with `+=` or `<<`. On a booted app, assigning it with `=`
+replaces the default patterns above, so `config/database.yml` and the rest are
+served again.
 
 On the static tier (`--no-boot`, or a boot that failed) no initializer runs.
 The gem reads every Ruby file of the app that names it (`RailsAiContext` or

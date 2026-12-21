@@ -2,10 +2,7 @@
 
 require "spec_helper"
 
-# docs/SECURITY.md's one configuration example assigned sensitive_patterns
-# with `=`, which swaps the default list for the four patterns it named, so
-# a reader who copied it to add one file had config/database.yml and the
-# credentials served again. Run every line the docs show for the list.
+# Every `config.sensitive_patterns` line the docs show keeps the default patterns.
 RSpec.describe "sensitive_patterns examples in the docs" do
   docs = Dir[File.expand_path("../../../docs/*.md", __dir__)]
   examples = docs.flat_map do |path|
