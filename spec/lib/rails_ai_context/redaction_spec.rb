@@ -698,6 +698,51 @@ RSpec.describe RailsAiContext::Redaction do
       expect(redact(%(opts = { pass: "Xk2mQ9pL" }))).to eq(%(opts = { pass: "[FILTERED]" }))
     end
 
+    it "filters every literal a secret-named value can evaluate to" do
+      v = "Xk2mQ9pLw7Rt#{'5mQ9'}"
+      {
+        %(api_key = live ? "#{v}" : "test") => %(api_key = live ? "[FILTERED]" : "[FILTERED]"),
+        %(api_key = ENV["K"] || "#{v}") => %(api_key = ENV["K"] || "[FILTERED]"),
+        %(config.api_key = ENV["K"].presence || '#{v}') => %(config.api_key = ENV["K"].presence || '[FILTERED]'),
+        %(api_key = live && "#{v}") => %(api_key = live && "[FILTERED]"),
+        %(api_key = ("#{v}")) => %(api_key = ("[FILTERED]")),
+        %(api_key = ENV.fetch("K", "#{v}")) => %(api_key = ENV.fetch("K", "[FILTERED]")),
+        %(api_key = ENV.fetch("K") { "#{v}" }.strip) => %(api_key = ENV.fetch("K") { "[FILTERED]" }.strip),
+        %(api_key = Rails.env == "production" ? ENV["K"] : "#{v}") => %(api_key = Rails.env == "production" ? ENV["K"] : "[FILTERED]"),
+        %(api_key = fetch_key rescue "#{v}") => %(api_key = fetch_key rescue "[FILTERED]"),
+        %({ api_key: live ? "#{v}" : "t", mode: "sandbox_mode" }) => %({ api_key: live ? "[FILTERED]" : "[FILTERED]", mode: "sandbox_mode" }),
+        %(:api_key => (live ? "#{v}" : "x")) => %(:api_key => (live ? "[FILTERED]" : "[FILTERED]")),
+        %(Client.new(api_key: ENV["A"] || %q(#{v}), url: "https://example.com")) =>
+          %(Client.new(api_key: ENV["A"] || %q([FILTERED]), url: "https://example.com")),
+        %(credentials = { token: live ? "#{v}" : "x", region: "eu-west-1x" }) =>
+          %(credentials = { token: live ? "[FILTERED]" : "[FILTERED]", region: "eu-west-1x" }),
+        %(ENV.fetch("API_KEY", live ? "#{v}" : "x")) => %(ENV.fetch("API_KEY", live ? "[FILTERED]" : "[FILTERED]")),
+        %(ENV.fetch("API_KEY") { live ? "#{v}" : "x" }) => %(ENV.fetch("API_KEY") { live ? "[FILTERED]" : "[FILTERED]" }),
+        %(ENV["API_KEY"] || "#{v}") => %(ENV["API_KEY"] || "[FILTERED]"),
+        %(ENV["API_KEY"].presence || "#{v}") => %(ENV["API_KEY"].presence || "[FILTERED]"),
+        %(let(:api_key) { live ? "#{v}" : "x" }) => %(let(:api_key) { live ? "[FILTERED]" : "[FILTERED]" }),
+        %(password = ENV['DB_PASS'] || 'hunter2x') => %(password = ENV['DB_PASS'] || '[FILTERED]')
+      }.each { |line, want| expect(redact(line)).to eq(want), line }
+      expect(redact(%(  password: <%= ENV["DB_PASS"] || "#{v}" %>), path: "config/database.yml"))
+        .to eq(%(  password: <%= ENV["DB_PASS"] || "[FILTERED]" %>))
+    end
+
+    it "keeps what a secret-named value only reads, compares or describes" do
+      [
+        %(token = request.headers["Authorization"].to_s.split(" ").last),
+        %(token = cookies.signed["remember_token"] || params.fetch(:token, nil)),
+        %(api_key = Rails.env.production? ? ENV["STRIPE_KEY"] : nil),
+        %(token_url = live ? "https://auth.example.com/token" : "https://sandbox.example.com/token"),
+        %(cache_key = live ? "views/posts/index" : "views/posts/draft"),
+        %(api_key = x if Rails.env == "development"),
+        %(password: you can set "something" in the form),
+        %(api_key = ENV["K"] || ""),
+        %(grade = passed ? "pass" : "failed_attempt"),
+        %(api_key = Client.lookup("account_name", region: "eu-west-1")),
+        %(token = t("devise.failure.invalid_token") or "fallback_value")
+      ].each { |line| expect(redact(line)).to eq(line) }
+    end
+
     it "filters a letters-only or digits-only secret under a secret-named key" do
       expect(redact(%(password: "correcthorsebatterystaple"))).to eq(%(password: "[FILTERED]"))
       expect(redact(%(api_key = "SUPERSECRETKEYVALUE"))).to eq(%(api_key = "[FILTERED]"))
@@ -849,6 +894,30 @@ RSpec.describe RailsAiContext::Redaction do
       expect(described_class.matching_source_lines(source, /\blegacy\b/, path: "app/models/vault.rb")).to eq([ [ 14, "  def legacy = 1" ] ])
     end
 
+    it "carries a gem server credential named with escapes to the value on the next line" do
+      lines = [ "config = {}", 'config["\\u0042UNDLE_GEMS__EXAMPLE__COM"] =', '  "legacy:Zx9kQ2mP7vLrT4wN"' ]
+
+      expect(described_class.matching_source_lines(lines, /Zx9kQ2mP7vLrT4wN|FILTERED/, path: "lib/gems.rb"))
+        .to eq([ [ 3, '  "[FILTERED]"' ] ])
+    end
+
+    it "never matches a literal inside a secret-named value that goes on past its line" do
+      lines = [ "api_key = live ?", '  "Xk2mQ9pLw7Rt5mQ9" :', '  "test"', 'signing_secret = <<~PEM', "  Zq81kP0wLm3nB7xV", "PEM",
+                "password = (", '  "Zx9kQ2mP7vLrT4wN"', ")", "password = compute rescue", '  "Lm4nB8vC2xZ6qW1e"', "api_secret = ENV",
+                '  .fetch("S", "Vb6nM8qW2eR4tY6u")', 'shown = "kept_after_values"' ]
+      pattern = /Xk2mQ9|Zq81kP|Zx9kQ2|Lm4nB8|Vb6nM8|\btest\b|kept_after/
+
+      expect(described_class.matching_source_lines(lines, pattern, path: "config/initializers/x.rb"))
+        .to eq([ [ 14, 'shown = "kept_after_values"' ] ])
+    end
+
+    it "hints at every secret word, so a line that can open a value is never skipped" do
+      words = [ described_class::SECRET_WORD, described_class::PASSWORD_WORD ].flat_map { |word| word.source.gsub(/\s/, "").split("|") }
+
+      expect(words.map { |word| word.delete("?") }.reject { |word| word.match?(described_class::CODE_HINT) }).to eq([])
+      expect(%w[KEY apiKey clientSecret accessToken RecoveryCode].reject { |word| word.match?(described_class::CODE_HINT) }).to eq([])
+    end
+
     it "filters only the lines that match or that state crosses" do
       lines = Array.new(200) { |i| "  step_#{i} = #{i}" } + [ "  token = \"Zx9kQ2mP7vLrT4wN\" # legacy" ]
       allow(described_class).to receive(:source_line).and_call_original
@@ -868,6 +937,772 @@ RSpec.describe RailsAiContext::Redaction do
       expect(described_class.redact_source("<%= link_to \"x\", \"https://admin:s3cret@example.com\" %>"))
         .to eq("<%= link_to \"x\", \"https://[FILTERED]@example.com\" %>")
       expect(described_class.redact_source(nil)).to be_nil
+    end
+
+    it "filters the body of a heredoc a secret's name holds, to its closing tag" do
+      v = "Xk2mQ9pLw7Rt#{'5mQ9'}"
+      text = "api_key = <<~KEY.strip\n  #{v}\nKEY\nsigning_secret = live ? <<~PEM : nil\n  Zq81kP0wLm3nB7xV\nPEM\nother = 1\n"
+
+      expect(described_class.redact_source(text, path: "config/initializers/x.rb"))
+        .to eq("api_key = <<~KEY.strip\n  [FILTERED]\nKEY\nsigning_secret = live ? <<~PEM : nil\n  [FILTERED]\nPEM\nother = 1\n")
+      expect(described_class.redact_source("cache_key = <<~KEY\n  views/posts\nKEY\n")).to eq("cache_key = <<~KEY\n  views/posts\nKEY\n")
+    end
+  end
+
+  describe "a secret-named value that goes on past its line" do
+    def redact(text)
+      described_class.redact_source(text, path: "config/initializers/x.rb")
+    end
+
+    it "filters every literal of the value on the lines after it, until the value closes" do
+      text = <<~'RUBY'
+        api_key = live ?
+          "Xk2mQ9pLw7Rt5mQ9" :
+          "test"
+        secret_token = ENV.fetch("T") {
+          "Pq8wErTy6uIo4pAs"
+        }
+        password = (
+          "Zx9kQ2mP7vLrT4wN"
+        )
+        signing_key = ENV.fetch("S") do # fallback
+          "Lm4nB8vC2xZ6qW1e"
+        end
+        config.stripe = {
+          api_key: live ?
+            "Rt5yU7iO9pA2sD4f" : nil,
+          region: "eu-west-1"
+        }
+        Client.new(url: "https://example.com", token: ENV["T"] ||
+          "Gh3jK5lM7nB9vC1x")
+        API_SECRET = \
+          "Vb6nM8qW2eR4tY6u"
+        shown = "kept_after_values"
+      RUBY
+
+      expect(redact(text)).to eq(<<~'RUBY')
+        api_key = live ?
+          "[FILTERED]" :
+          "[FILTERED]"
+        secret_token = ENV.fetch("T") {
+          "[FILTERED]"
+        }
+        password = (
+          "[FILTERED]"
+        )
+        signing_key = ENV.fetch("S") do # fallback
+          "[FILTERED]"
+        end
+        config.stripe = {
+          api_key: live ?
+            "[FILTERED]" : nil,
+          region: "eu-west-1"
+        }
+        Client.new(url: "https://example.com", token: ENV["T"] ||
+          "[FILTERED]")
+        API_SECRET = \
+          "[FILTERED]"
+        shown = "kept_after_values"
+      RUBY
+    end
+
+    it "keeps what a multi-line value only reads or describes, and what a comment names" do
+      text = <<~'RUBY'
+        token_url = ENV.fetch("T") {
+          "https://auth.example.com/token"
+        }
+        cache_key = [
+          "views/posts/index",
+        ]
+        token = build_token(
+          scope: "read_write_scope",
+          audience: "internal-audience"
+        )
+        # Set the password:
+        mode = "production_mode"
+        password_length = (
+          "twelve_chars"
+        )
+        token_url = "https://auth.example.com/?api_key=" + key
+        label = "kept_after_url"
+        api_key = settings.key
+
+        label = "kept_after_blank"
+        token = range.begin
+        label = "kept_after_range"
+        password = fetch_it if ready
+        label = "kept_after_modifier"
+        task api_key: :environment do
+          label = "kept_in_task"
+        end
+      RUBY
+      prose = "The password: if you lose it, reset it.\nSee \"kept_in_prose\" below.\n"
+
+      expect(redact(text)).to eq(text)
+      expect(described_class.redact_source(prose, path: "README.md")).to eq(prose)
+    end
+
+    strings = <<~'RUBY'
+      PASSWORD = "first
+      Xq9zz7Kp2mWv4Lr8"
+      password = %q(first
+      Rt5yU7iO9pA2sD4f)
+      signing_secret = %Q[a[b
+      c]Lm4nB8vC2xZ6qW1e]
+      api_secret = "first" \
+        "Vb6nM8qW2eR4tY6u"
+      api_token = "first" "Gh3jK5lM7nB9vC1x"
+      shown = "kept_after_values"
+    RUBY
+    statements = <<~'RUBY'
+      const apiKey = prod
+        ? "Xk2mQ9pLw7Rt5mQ9"
+        : "test";
+      password = ENV
+        # fallback
+        .fetch("X", "Zx9kQ2mP7vLrT4wN")
+      api_key = Rails.application.credentials
+        .dig(:shop, :key) || "Rt5yU7iO9pA2sD4f"
+      const authToken = process.env.TOKEN
+        ?? "Pq8wErTy6uIo4pAs"
+      password = if prod then "Lm4nB8vC2xZ6qW1e" else "x" end
+      secret_token = if prod
+        "Qw8eRt6yUi4oP2aS"
+      else
+        "y"
+      end
+      signing_key = case env
+      when "production", "staging" then "Zq81kP0wLm3nB7xV"
+      end
+      api_secret = begin
+        "Vb6nM8qW2eR4tY6u"
+      rescue KeyError
+        "z"
+      end
+      password = compute rescue
+        "Gh3jK5lM7nB9vC1x"
+      api_key = case env
+      when "p"; "Pq8wErTy6uIo4pAs"
+      end
+      Client.new(password: if prod then "Zq81kP0wLm3nB7xV" else "x" end)
+      connect(secret: case env
+      when :prod then "Qw8eRt6yUi4oP2aS"
+      end)
+      config = {
+        password: if prod
+          "Rt5yU7iO9pA2sD4f"
+        end
+      }
+      shown = "kept_after_values"
+    RUBY
+    misreads = <<~'RUBY'
+      token = raw.gsub(/"/, "")
+      password = settings[:db_pw] || "Xq9zz7Kp2mWv4Lr8"
+      token = raw.gsub(/#{'/'}"/, "")
+      password = settings[:db_pw] || "Zq81kP0wLm3nB7xV"
+      cleaned_token = raw.tr(/'/, "")
+      api_secret = ENV.fetch("S") { "Rt5yU7iO9pA2sD4f" }
+      token = header.split(/[\/"]/).last
+      password = ENV.fetch("X",
+        "Lm4nB8vC2xZ6qW1e")
+      TOKEN_PATTERN = %r{"[^"]+"}
+      GREETING = "Hello there friend"
+      TOKEN_QUOTE = %r!'!
+      secret = prod ? "Vb6nM8qW2eR4tY6u" : "x"
+      api_key = %|first
+      Pq8wErTy6uIo4pAs|
+      password = primary || # fallback
+        "Gh3jK5lM7nB9vC1x"
+      shown = "kept_after_values"
+    RUBY
+    scripts = <<~'JS'
+      const token = raw.replace(/"/g, "");
+      const apiSecret = prod ? "Xk2mQ9pLw7Rt5mQ9" : "x";
+      const apiKey = prod // pick one
+        ? "Zx9kQ2mP7vLrT4wN"
+        : "test";
+      const authToken = `first
+      Lm4nB8vC2xZ6qW1e`;
+      const label = "kept_after_values";
+    JS
+    doubts = <<~'RUBY'
+      FIREBASE_SECRET = '{
+        "tokens": [
+          "abc"
+        ],
+        "value": "Xq9zz7Kp2mWv4Lr8"
+      }'
+      PASSWORD = "first
+      token = [1,
+      2]
+      Rt5yU7iO9pA2sD4f"
+      password = 'first
+      auth_token = if
+      Lm4nB8vC2xZ6qW1e'
+      api_secret = %q(first
+      api_key = {
+      Vb6nM8qW2eR4tY6u more
+      still)
+      SECRET_MESSAGE = "first line
+      it's the token: here" ; api_key = prod ? "Gh3jK5lM7nB9vC1x" : "y"
+      API_SECRET = "first
+      token = <<~TEXT
+      TEXT
+      Qw8eRt6yUi4oP2aS"
+      token = "#{ {a: {b: "c"}}[:a] }"
+      password = ENV.fetch("X",
+        "Pq8wErTy6uIo4pAs")
+      token_type = "#{ {a: {b: "c"}}[:a] }" ; password = prod ? "Zq81kP0wLm3nB7xV" : "x"
+      token = "#{ {a: {b: "c"}}[:a] }"
+      api_key = primary || 'a"Lm4nB8vC2xZ6qW1e'
+      shown = "kept_after_values"
+    RUBY
+
+    it "filters a string, a percent literal or adjacent literals that run past their line, every part of it" do
+      expect(redact(strings)).to eq(<<~'RUBY')
+        PASSWORD = "[FILTERED]
+        [FILTERED]"
+        password = %q([FILTERED]
+        [FILTERED])
+        signing_secret = %Q[[FILTERED]
+        [FILTERED]]
+        api_secret = "[FILTERED]" \
+          "[FILTERED]"
+        api_token = "[FILTERED]" "[FILTERED]"
+        shown = "kept_after_values"
+      RUBY
+      expect(described_class.redact_source("const apiSecret = `first\nXk2mQ9pLw7Rt5mQ9`;\nconst label = `kept`;\n", path: "app/javascript/config.js"))
+        .to eq("const apiSecret = `[FILTERED]\n[FILTERED]`;\nconst label = `kept`;\n")
+    end
+
+    it "filters a value a line starting with an operator goes on with, and an if, case or begin as the value" do
+      expect(redact(statements)).to eq(<<~'RUBY')
+        const apiKey = prod
+          ? "[FILTERED]"
+          : "[FILTERED]";
+        password = ENV
+          # fallback
+          .fetch("X", "[FILTERED]")
+        api_key = Rails.application.credentials
+          .dig(:shop, :key) || "[FILTERED]"
+        const authToken = process.env.TOKEN
+          ?? "[FILTERED]"
+        password = if prod then "[FILTERED]" else "[FILTERED]" end
+        secret_token = if prod
+          "[FILTERED]"
+        else
+          "[FILTERED]"
+        end
+        signing_key = case env
+        when "production", "staging" then "[FILTERED]"
+        end
+        api_secret = begin
+          "[FILTERED]"
+        rescue KeyError
+          "[FILTERED]"
+        end
+        password = compute rescue
+          "[FILTERED]"
+        api_key = case env
+        when "p"; "[FILTERED]"
+        end
+        Client.new(password: if prod then "[FILTERED]" else "[FILTERED]" end)
+        connect(secret: case env
+        when :prod then "[FILTERED]"
+        end)
+        config = {
+          password: if prod
+            "[FILTERED]"
+          end
+        }
+        shown = "kept_after_values"
+      RUBY
+      expect(described_class.call("password = if prod then \"Lm4nB8vC2xZ6qW1e\" else \"x\" end")).not_to include("Lm4nB8vC2xZ6qW1e")
+      expect(described_class.call("password = \"first\nXq9zz7Kp2mWv4Lr8\"\nother = 1")).not_to include("Xq9zz7Kp2mWv4Lr8")
+    end
+
+    it "reads a regexp as one token, so a quote in it hides no value after it" do
+      expect(redact(misreads)).to eq(<<~'RUBY')
+        token = raw.gsub(/"/, "")
+        password = settings[:db_pw] || "[FILTERED]"
+        token = raw.gsub(/#{'/'}"/, "")
+        password = settings[:db_pw] || "[FILTERED]"
+        cleaned_token = raw.tr(/'/, "")
+        api_secret = ENV.fetch("S") { "[FILTERED]" }
+        token = header.split(/[\/"]/).last
+        password = ENV.fetch("X",
+          "[FILTERED]")
+        TOKEN_PATTERN = %r{"[^"]+"}
+        GREETING = "Hello there friend"
+        TOKEN_QUOTE = %r!'!
+        secret = prod ? "[FILTERED]" : "[FILTERED]"
+        api_key = %|[FILTERED]
+        [FILTERED]|
+        password = primary || # fallback
+          "[FILTERED]"
+        shown = "kept_after_values"
+      RUBY
+      expect(described_class.redact_source(scripts, path: "app/javascript/config.js")).to eq(<<~'JS')
+        const token = raw.replace(/"/g, "");
+        const apiSecret = prod ? "[FILTERED]" : "[FILTERED]";
+        const apiKey = prod // pick one
+          ? "[FILTERED]"
+          : "[FILTERED]";
+        const authToken = `[FILTERED]
+        [FILTERED]`;
+        const label = "kept_after_values";
+      JS
+    end
+
+    it "reads a name on a line read on in a string for its value too, in case the quote was misread" do
+      lines = [ 'token = "#{ {a: {b: "c"}}[:a] }"', 'password = settings[:db_pw] || "Xq9zz7Kp2mWv4Lr8"', 'api_secret = prod ? "Rt5yU7iO9pA2sD4f" : "x"',
+                'GREETING = "Hello there friend"' ]
+
+      expect(described_class.redact_source_lines(lines, path: "config/initializers/x.rb").join("\n")).not_to include("Xq9zz7Kp2mWv4Lr8", "Rt5yU7iO9pA2sD4f")
+      expect(described_class.redact_source_lines(lines, path: "config/initializers/x.rb").last).to eq('GREETING = "Hello there friend"')
+    end
+
+    it "filters a string a secret's name opens to its close, whatever a name inside it seems to open" do
+      expect(redact(doubts)).to eq(<<~'RUBY')
+        FIREBASE_SECRET = '[FILTERED]
+          [FILTERED]
+            [FILTERED]
+          [FILTERED]
+          [FILTERED]
+        [FILTERED]'
+        PASSWORD = "[FILTERED]
+        [FILTERED]
+        [FILTERED]
+        [FILTERED]"
+        password = '[FILTERED]
+        [FILTERED]
+        [FILTERED]'
+        api_secret = %q([FILTERED]
+        [FILTERED]
+        [FILTERED]
+        [FILTERED])
+        SECRET_MESSAGE = "first line
+        it's the token: here" ; api_key = prod ? "[FILTERED]" : "[FILTERED]"
+        API_SECRET = "[FILTERED]
+        [FILTERED]
+        [FILTERED]
+        [FILTERED]"
+        token = "#{ {a: {b: "c"}}[:a] }"
+        [FILTERED]"X",
+          "[FILTERED]")
+        token_type = "#{ {a: {b: "c"}}[:a] }" ; password = prod ? "[FILTERED]" : "[FILTERED]"
+        token = "#{ {a: {b: "c"}}[:a] }"
+        [FILTERED]'
+        shown = "kept_after_values"
+      RUBY
+      expect(described_class.redact_source("const apiKey = `first\ntoken = [\nZx9kQ2mP7vLrT4wN`;\nconst label = `kept`;\n", path: "app/javascript/config.js"))
+        .to eq("const apiKey = `[FILTERED]\n[FILTERED]\n[FILTERED]`;\nconst label = `kept`;\n")
+      lines = [ 'API_SECRET = "first', *%w[A B C D].map { |tag| "token = <<~#{tag}" }, 'Xq9zz7Kp2mWv4Lr8"', *%w[B C D A],
+                *Array.new(55) { |i| %(label_#{i} = "kept_#{i}") } ]
+      whole = described_class.redact_source_lines(lines, path: "config/initializers/x.rb")
+      expect(whole.join("\n")).not_to include("Xq9zz7Kp2mWv4Lr8")
+      expect(whole.last).to eq(lines.last)
+    end
+
+    it "reads a line from no value when every other reading of it is inside a bracket or a string" do
+      text = <<~'RUBY'.chomp
+        USAGE = <<~MD
+          Stripe.api_keys = {
+        MD
+        HINT = "Call it like this:
+        secret = (
+        "
+        token = [
+          "Xq9zz7Kp2mWv4Lr8"
+        ]
+      RUBY
+
+      expect(described_class.call(text)).not_to include("Xq9zz7Kp2mWv4Lr8")
+      expect(redact(text)).not_to include("Xq9zz7Kp2mWv4Lr8")
+      expect(described_class.matching_source_lines(text.lines.map(&:chomp), /Xq9zz7/, path: "config/initializers/x.rb")).to eq([])
+    end
+
+    it "keeps a secret heredoc carried from a line before when more readings are open than it carries" do
+      lines = [ "token = y /'/", 'password = x.split /"/', "PRIVATE_KEY = <<~PEM", "  password = <<~B", *Array.new(52) { |i| "  line#{i}" },
+                "  Xq9zz7Kp2mWv4Lr8", "PEM" ]
+
+      expect(described_class.call(lines.join("\n"))).not_to include("Xq9zz7Kp2mWv4Lr8")
+      expect(described_class.redact_source_lines(lines, path: "config/initializers/x.rb").join("\n")).not_to include("Xq9zz7Kp2mWv4Lr8")
+      expect(described_class.matching_source_lines(lines, /Xq9zz7/, path: "config/initializers/x.rb")).to eq([])
+    end
+
+    it "shows a line pattern matches as the whole file shows it, for each value that goes on past its line" do
+      [ [ strings, "config/initializers/x.rb" ], [ statements, "config/initializers/x.rb" ], [ misreads, "config/initializers/x.rb" ],
+        [ doubts, "config/initializers/x.rb" ], [ scripts, "app/javascript/config.js" ] ].each do |text, path|
+        lines = text.lines.map(&:chomp)
+        whole = described_class.redact_source_lines(lines, path: path)
+        [ /[A-Z][a-z0-9][A-Za-z0-9]{14}/, /kept_after/, /\b(?:if|rescue|case|begin)\b/, /\A\s*[.?:]/ ].each do |pattern|
+          expected = whole.each.with_index(1).filter_map { |line, number| [ number, line ] if line.match?(pattern) }
+          expect(described_class.matching_source_lines(lines, pattern, path: path)).to eq(expected), "#{path} #{pattern.source}"
+        end
+        expect(described_class.matching_source_lines(lines, /[A-Z][a-z0-9][A-Za-z0-9]{14}/, path: path)).to eq([])
+      end
+    end
+
+    it "finds an opener by its cheap check on every line the reader leaves a value open on, so no such line is skipped" do
+      lines = File.readlines(__FILE__, chomp: true) + [ strings, statements, misreads, doubts, scripts ].flat_map { |text| text.lines.map(&:chomp) }
+      opening = [ false, true ].flat_map do |templates|
+        lines.select do |line|
+          _, heredocs, open = described_class.send(:code_values, line, keep_placeholders: true, templates: templates) { |_name, contents| contents.nil? }
+          heredocs || (open && !described_class::ValueExpression.trailing?(open[1]))
+        end
+      end
+
+      expect(opening.size).to be > 100
+      expect(opening.reject { |line| line.match?(described_class::MAY_OPEN) }).to eq([])
+    end
+
+    it "reads values left open, strings, chains and statements on every line in linear time", :cpu_timed do
+      block = %(token = live ?\n  "Xk2mQ9pLw7Rt5mQ9" :\n  "test"\n) + strings + statements + misreads + doubts
+      reads = { whole: ->(text) { redact(text) },
+                match: ->(text) { described_class.matching_source_lines(text.lines.map(&:chomp), /kept_after/, path: "config/initializers/x.rb") } }
+      reads.each do |name, read|
+        base = cpu_seconds(gc: false) { read.call(block * 50) }
+        limit = 24 * [ base, 0.02 ].max
+        # A slow moment on a shared runner is not the read's cost, so a call over the limit runs again; a quadratic one never gets under.
+        tries = [ cpu_seconds(gc: false) { read.call(block * 400) } ]
+        tries << cpu_seconds(gc: false) { read.call(block * 400) } while tries.min >= limit && tries.size < 3
+        expect(tries.min).to be < limit, "#{name}: #{base.round(3)}s then #{tries.map { |seconds| seconds.round(3) }}"
+      end
+    end
+
+    it "reads a line of many regexps, percent literals or comments that never close in linear time", :cpu_timed do
+      [ [ "", "token = /[/ " ], [ "", "key: /[/, " ], [ "", "token = %r{ " ], [ "", "token = %i[ " ], [ "", "token = /\#{\" " ],
+        [ "\"", "token = %q( " ] ].each do |lead, head|
+        # A name's read looks a fixed span ahead, less for the names near the line's end: long units keep those few.
+        unit = "#{head}#{'a' * 52} "
+        reads = { whole: ->(count) { described_class.redact_source_lines([ lead + (unit * count) ], path: "config/initializers/x.rb") },
+                  match: ->(count) { described_class.matching_source_lines([ lead + (unit * count) ], /kept_after/, path: "config/initializers/x.rb") },
+                  call: ->(count) { described_class.call(lead + (unit * count)) } }
+        reads.each do |name, read|
+          base = cpu_seconds(gc: false) { read.call(500) }
+          limit = 32 * [ base, 0.02 ].max
+          tries = [ cpu_seconds(gc: false) { read.call(4_000) } ]
+          tries << cpu_seconds(gc: false) { read.call(4_000) } while tries.min >= limit && tries.size < 3
+          expect(tries.min).to be < limit, "#{head} #{name}: #{base.round(3)}s then #{tries.map { |seconds| seconds.round(3) }}"
+        end
+      end
+    end
+  end
+
+  describe "a secret-named value in Ruby source, read from its syntax tree" do
+    # A name in a heredoc body or a string the line reader takes for code hides every head after it from that reader.
+    let(:hiding) { [ "USAGE = <<~MD", "  Stripe.api_keys = {", "MD", 'HINT = "Call it like this', "and then that", '"' ] }
+    let(:secret) { "Xq9zz7Kp2mWv4Lr8" }
+    let(:shapes) do
+      { array: [ "token = [", %(  "#{secret}"), "]" ], ternary: [ "password = live ?", %(  "#{secret}" :), '  "test"' ],
+        heredoc: [ "API_SECRET = <<~KEY", "  #{secret}", "KEY" ], fetch: [ 'api_key = ENV.fetch("API_KEY",', "  \"#{secret}\")" ],
+        or: [ 'token = ENV["TOKEN"] ||', %(  "#{secret}") ], joined: [ 'secret = "Xq9zz7" \\', '  "Kp2mWv4Lr8"' ],
+        percent: [ "token = %q(", "  #{secret}", ")" ], index: [ %(config[:secret_key] = "#{secret}") ],
+        method: [ "def api_token", %(  "#{secret}"), "end" ],
+        targets: [ %(user, password = "admin", "#{secret}") ], number: [ "pin = 4111111111111111111" ],
+        credentials: [ "x = Rails.application.credentials.fetch(:payments,", %(  "#{secret}") ],
+        credentials_block: [ %(x = Rails.application.credentials.fetch(:payments) { "#{secret}" }) ],
+        fetch_block: [ 'x = ENV.fetch "API_TOKEN" do', %(  "#{secret}"), "end" ],
+        after_splat: [ %(a, *b, token = "x", "y", "#{secret}") ], after_splat_across: [ %(a, *b, token = "x", "y",), %(  "#{secret}") ],
+        splat: [ %(a, *tokens = "x", "#{secret}") ], nested: [ %{(a, token), b = ["x", "#{secret}"], "y"} ],
+        method_freeze: [ "def api_key", %(  "#{secret}".freeze), "end" ], method_return: [ "def api_key", %(  return "#{secret}"), "end" ],
+        method_case: [ "def api_key", "  case env", %(  when :live then "#{secret}"), "  end", "end" ],
+        method_heredoc: [ "def api_key", "  <<~KEY.strip", "    #{secret}", "  KEY", "end" ],
+        let_last: [ "let(:token) do", '  prefix = "x"', %(  "#{secret}"), "end" ], let_bare: [ "let :api_key do", %(  "#{secret}"), "end" ],
+        comment_in_index: [ "h[:api_key # primary", "] = cond ?", %(  "#{secret}" : "y") ],
+        comment_in_target: [ "(a, token # primary", %{), b = ["x", "#{secret}"], "y"} ],
+        const_set: [ "Object.const_set(:API_KEY,", %(  "#{secret}") ], ivar_set: [ %(instance_variable_set(:@token, "#{secret}")) ],
+        cvar_set: [ "class_variable_set(:@@token,", %(  live ? "#{secret}" : "y") ], send: [ %(send(:api_key=, "#{secret}")) ],
+        public_send: [ "config.public_send(:api_key=,", %(  "#{secret}") ], dunder_send: [ %(config.__send__("token=", "#{secret}")) ],
+        config_accessor: [ "config_accessor :api_key do", %(  "#{secret}"), "end" ], config_accessor_line: [ %(config_accessor :api_key do "#{secret}" end) ],
+        mattr_accessor: [ "mattr_accessor :api_token do", %(  "#{secret}"), "end" ], cattr_reader: [ %(cattr_reader :api_token do "#{secret}" end) ],
+        cattr_writer: [ "cattr_writer :password do", %(  "#{secret}"), "end" ],
+        accessor_option: [ "mattr_accessor :api_token, instance_writer: false do", %(  "#{secret}"), "end" ],
+        accessor_paren: [ %(cattr_accessor(:api_token, instance_accessor: false) { "#{secret}" }) ],
+        accessor_config: [ "config_accessor :api_key, instance_writer: false do", %(  "#{secret}"), "end" ],
+        accessor_names: [ "mattr_accessor :api_token, :other do", %(  "#{secret}"), "end" ],
+        hash: [ "API_KEYS = {", %(  stripe: "#{secret}"), "}" ], hash_line: [ %(API_KEYS = { "stripe" => "#{secret}" }.freeze) ],
+        hash_nested: [ "config.secrets = {", "  production: {", %(    stripe: "#{secret}",), %(    region: "useast"), "  }", "}" ],
+        subject_built: [ "subject(:password) do", %(  pw = "#{secret}"), "  pw", "end" ], let_built: [ "let(:api_token) do", %(  v = "#{secret}"), "  v.freeze", "end" ],
+        fetch_next: [ %(x = ENV.fetch("API_TOKEN") { |k| next "#{secret}" if k; nil }) ],
+        credentials_built: [ "x = Rails.application.credentials.fetch(:stripe) do", %(  v = "#{secret}"), "  v.strip", "end" ],
+        nested_twice: [ %{(a, (b, token)), c = ["x", ["y",}, %(  "#{secret}"]], 1) ],
+        nested_comment: [ "(a, (b, token # primary", %{)), c = ["x", ["y", "#{secret}"]], 1} ] }
+    end
+
+    def shown?(lines)
+      text = lines.join("\n")
+      [ "Xq9zz7", "Kp2mWv4Lr8", "4111111111111111111" ].any? { |part| text.include?(part) }
+    end
+
+    def numbered(lines, pattern)
+      lines.each.with_index(1).filter_map { |line, number| [ number, line ] if line.match?(pattern) }
+    end
+
+    it "filters every literal of the value where the line reader no longer sees the name, or never read it" do
+      shapes.flat_map { |shape, value| [ [ shape, hiding + value ], [ "#{shape} alone", value ] ] }.each do |shape, lines|
+        whole = described_class.redact_source_lines(lines, path: "config/initializers/x.rb")
+        match = described_class.matching_source_lines(lines, /\S/, path: "config/initializers/x.rb")
+
+        expect(shown?(whole)).to be(false), shape.to_s
+        expect(match).to eq(numbered(whole, /\S/)), shape.to_s
+        expect(described_class.redact_source("#{lines.join("\n")}\n", path: "Rakefile")).to eq("#{whole.join("\n")}\n"), shape.to_s
+      end
+    end
+
+    it "filters a span the line reader kept when a part it kept could sit in more than one place" do
+      text = 'b"=a=;;bb;=b'
+      shown = 'b"=[FILTERED]b[FILTERED];=b'
+
+      expect(described_class.send(:with_spans, text, shown, [ [ 7, 8 ] ])).to eq('b"=[FILTERED];=b')
+      expect(described_class.send(:with_spans, text, shown, [ [ 4, 6 ] ])).to eq(shown)
+    end
+
+    it "filters a literal after a regexp longer than the line reader looks ahead" do
+      [ %(password = x =~ /#{'a' * 5_000}/ ? "#{secret}" : "y"), %(token = x[%r{#{'a' * 5_000}}] || "#{secret}") ].each do |line|
+        expect(described_class.redact_source_lines([ line ], path: "lib/x.rb").first).not_to include(secret)
+        expect(described_class.matching_source_lines([ line ], /Xq9zz7/, path: "lib/x.rb")).to eq([])
+      end
+    end
+
+    it "shows a line that names a secret but holds none as the line reader shows it" do
+      lines = <<~'RUBY'.lines.map(&:chomp)
+        token = ENV["API_TOKEN"]
+        secret = Rails.application.credentials.dig(:stripe, :secret_key)
+        password = ENV.fetch("DB_PASSWORD") { nil }
+        api_key = ENV.fetch("API_KEY", nil)
+        token_url = "https://example.com/oauth/token"
+        pin_length = 6
+        TOKEN_NAMES = %w[auth_token refresh_token]
+        api_key = params[:api_key]
+        config.filter_parameters += [:passw, :secret, :token]
+        def auth_header
+          "Authorization"
+        end
+        describe "token" do
+          it { expect(token).to eq("abc") }
+        end
+        secret_key = "users.index.title"
+        token = "#{prefix}-#{id}"
+        let(:api_token) { "test-token-#{SecureRandom.hex(8)}" }
+        notify(device_token: "browser-#{i}")
+        @api_key = "partner-account-#{user.id}-prod"
+        key = "views/posts/1"
+        factory :api_key do
+          name { 'Integration partner' }
+          scope { ['valuation_tool'] }
+        end
+        trait :with_password do
+          first_name { 'Jonathan' }
+          last_name { 'Applebaum' }
+        end
+        context :password do
+          let(:first) { 'Jonathan' }
+          let(:last) { 'Applebaum' }
+        end
+        API_KEYS = {
+          enabled: true, url: "https://api.example.com/v1", env: "STRIPE_API_KEY", timeout: 30, file: "./secrets/stripe.txt"
+        }.freeze
+        let(:credentials) { { username: "jane", region: "useast" } }
+        let(:credentials) { [ { "username" => "username01", "description" => "description-a" } ] }
+        credentials_reminder = { url: "/buyers/tasklist?open=1", category: "payments_purchases" }
+        TOKEN_MESSAGES = {
+          expired: "Your session token has expired"
+        }
+        let(:credentials) do
+          { username: "testuser01", region: "useast" }
+        end
+        post login_path, params: { credentials: { login: "janedoe1", remember: "remember" } }
+        TOKEN = {
+          issuer: "backoffice",
+          audience: "mobileclients",
+        }.freeze
+      RUBY
+
+      expect(described_class.redact_source_lines(hiding + lines, path: "app/models/x.rb")).to eq(hiding + lines)
+      expect(described_class.matching_source_lines(hiding + lines, /\S/, path: "app/models/x.rb")).to eq(numbered(hiding + lines, /\S/))
+    end
+
+    it "leaves text that is not Ruby to the line reader, and Ruby with no path to it when the text does not parse" do
+      allow(described_class::RubyValues).to receive(:each).and_call_original
+      lines = hiding + shapes[:array]
+      [ "app/javascript/x.js", "config/x.yml", "docs/x.md" ].each { |path| described_class.redact_source_lines(lines, path: path) }
+      described_class.matching_source_lines(lines + [ "end" ], /\S/)
+      expect(described_class::RubyValues).not_to have_received(:each)
+
+      expect(shown?(described_class.matching_source_lines(lines, /\S/).map(&:last))).to be(false)
+    end
+
+    it "falls back to the line reader when the tree cannot be read" do
+      lines = hiding + shapes[:array]
+      allow(described_class).to receive(:ruby_value_spans).and_return({})
+      reader = [ described_class.redact_source_lines(lines, path: "lib/x.rb"), described_class.matching_source_lines(lines, /\S/, path: "lib/x.rb") ]
+      allow(described_class).to receive(:ruby_value_spans).and_call_original
+
+      [ StandardError, SystemStackError ].each do |error|
+        allow(described_class::RubyValues).to receive(:each).and_raise(error)
+        expect([ described_class.redact_source_lines(lines, path: "lib/x.rb"),
+                 described_class.matching_source_lines(lines, /\S/, path: "lib/x.rb") ]).to eq(reader)
+      end
+    end
+
+    it "reads a file of secret-named values, a line of them both readers filter, or a line of names that are no heads, in linear time", :cpu_timed do
+      block = (hiding + shapes.values.flatten).join("\n") + "\n"
+      unit = %(x = { password: "#{secret}", token: [ "Ab3dEf6hIj9kLm2q" ] }; )
+      reads = { whole: ->(count) { described_class.redact_source(block * count, path: "lib/x.rb") },
+                match: ->(count) { described_class.matching_source_lines((block * count).lines.map(&:chomp), /kept_after/, path: "lib/x.rb") },
+                line: ->(count) { described_class.redact_source_lines([ unit * count * 20 ], path: "lib/x.rb") },
+                names: ->(count) { described_class.matching_source_lines([ "x = #{'token.a + ' * count * 40}1" ], /kept_after/, path: "lib/x.rb") } }
+      reads.each do |name, read|
+        base = cpu_seconds(gc: false) { read.call(50) }
+        limit = 24 * [ base, 0.02 ].max
+        tries = [ cpu_seconds(gc: false) { read.call(400) } ]
+        tries << cpu_seconds(gc: false) { read.call(400) } while tries.min >= limit && tries.size < 3
+        expect(tries.min).to be < limit, "#{name}: #{base.round(3)}s then #{tries.map { |seconds| seconds.round(3) }}"
+      end
+    end
+  end
+
+  describe "a secret-named value across lines in YAML, read from Psych's tree" do
+    let(:secret) { "Xq9zz7Kp2mWv4Lr8" }
+    let(:shapes) do
+      { next_line: [ "password:", "  #{secret}" ], folded: [ "api_secret: >", "  #{secret}" ], literal: [ "auth_token: |", "  #{secret}" ],
+        plain: [ "secret_key: Xq9zz7", "  Kp2mWv4Lr8" ], symbol: [ ":password:", "  #{secret}" ],
+        nested: [ "production:", "  db:", "    password: >-", "      #{secret}" ],
+        named: [ "env:", "  - name: API_TOKEN", "    value: |", "      #{secret}" ], named_key: [ "PAYMENTS_SECRET_KEY:", "  value: |", "    #{secret}" ],
+        crlf: [ "password: |\r", "  #{secret}\r" ], anchored: [ %(password: &pw !!str "Xq9zz7), %(  Kp2mWv4Lr8") ],
+        lone_cr: [ "a: 1 # x\ry: 2", "password: |", "  #{secret}" ], line_separator: [ "# note \u2028 here", "password: |", "  #{secret}" ],
+        next_line_char: [ "title: \"a\u0085b\"", "api_token: >", "  #{secret}" ],
+        sequence: [ "api_tokens:", "  - #{secret}", "  - abc" ], sequence_alone: [ "secrets:", "  - #{secret}" ],
+        flow_sequence: [ "api_tokens: [", "  #{secret},", "  abc ]" ], flow_sequence_line: [ "api_tokens: [#{secret}]" ],
+        flow_mapping: [ "redis: { host: localhost, password: #{secret} }" ], flow_mapping_alone: [ "db: { password: #{secret} }" ],
+        erb: [ "<% if true %>", "password: |", "  #{secret}", "<% end %>" ],
+        erb_across: [ "<%= render 'x',", "  é: 1 %>", "api_token: |", "  #{secret}" ],
+        alias: [ "shared: &s", "  #{secret}", "password: *s" ], alias_line: [ "shared: &s #{secret}", "password: *s" ],
+        alias_sequence: [ "shared: &s", "  - #{secret}", "api_tokens: *s" ], alias_in_sequence: [ "a: &s #{secret}", "secrets:", "  - *s" ],
+        mapping: [ "api_keys:", "  stripe: #{secret}" ], mapping_block: [ "api_keys:", "  stripe: |", "    #{secret}" ],
+        mapping_deep: [ "secrets:", "  production:", "    stripe: \"#{secret}\"" ],
+        mapping_alias: [ "shared: &s", "  stripe: #{secret}", "api_keys: *s" ],
+        name_sibling: [ "api_token:", "  name: primary", "  value: |", "    #{secret}" ],
+        erb_first_block: [ "private_key: |", %(  <%= "x" %>), "  #{secret}" ], erb_first_folded: [ "secret_key_base: >", "  <%= x %>", "  #{secret}" ],
+        erb_first_comment: [ "password: |", "  <%# note %>", "  #{secret}" ],
+        erb_key: [ "<%= Rails.env %>:", "  password: |", "    #{secret}" ],
+        erb_key_or: [ "<%= ENV['RAILS_ENV'] || 'development' %>:", "  secret_key_base: |", "    #{secret}" ],
+        cr_after_secret: [ "password: |", "  #{secret}", "note: a\rb: c" ], next_line_after_secret: [ "password: |", "  #{secret}", "note: a\u0085b: c" ] }
+    end
+
+    def reader(lines, path)
+      allow(described_class).to receive(:yaml_value_spans).and_return({})
+      described_class.redact_source_lines(lines, path: path)
+    ensure
+      allow(described_class).to receive(:yaml_value_spans).and_call_original
+    end
+
+    it "filters the lines of a secret's value that runs past its key's line" do
+      shapes.each do |shape, lines|
+        whole = described_class.redact_source_lines(lines, path: "config/settings.yml")
+
+        expect([ "Xq9zz7", "Kp2mWv4Lr8" ].none? { |part| whole.join("\n").include?(part) }).to be(true), shape.to_s
+        expect(described_class.matching_source_lines(lines, /\S/, path: "config/settings.yml")).to eq(whole.each.with_index(1).map { |line, number| [ number, line ] }), shape.to_s
+        expect(described_class.redact_source("#{lines.join("\n")}\n", path: "config/x.yaml")).to eq("#{whole.map { |line| line.chomp("\r") }.join("\n")}\n"), shape.to_s
+      end
+    end
+
+    it "shows what the line reader shows when the value is no secret, and filters what it filters" do
+      lines = <<~YAML.lines.map(&:chomp)
+        token_url: >
+          https://example.com/oauth/token
+        password_help: |
+          Use at least eight characters
+          and a digit.
+        secret_names:
+          - api_key
+        api_tokens:
+          - STRIPE_API_TOKEN
+          - https://example.com/token
+        redis: { host: localhost, password: false, token_url: https://example.com/t, api_key: STRIPE_API_KEY }
+        timeouts: &timeout 3000
+        api_token: *timeout
+        api_keys:
+          enabled: true
+          timeout: 30
+          url: https://api.example.com/v1
+          env: STRIPE_API_KEY
+        auth_token:
+          name: production_primary
+          value: <%= ENV["AUTH_TOKEN"] %>
+        credentials:
+          - username: username01
+            description: description-a
+        credentials_reminder:
+          category: payments_purchases
+        secrets:
+          db_password:
+            file: ./secrets/db_password.txt
+            external: true
+          stripe:
+            scope: read_write_all
+        env:
+          - value: production-primary
+          - name: API_TOKEN
+            value: <%= ENV["API_TOKEN"] %>
+        description: |
+          #{secret}
+        api_key: #{secret}
+        password: >
+          <%= ENV["DB_PASSWORD"] %>
+        mode: |
+          token: #{secret}
+        env:
+          secret:
+            - DATABASE_URL
+            - REDIS_URL
+            - AWS_REGION
+        mailer: { secret: [ RAILS_MASTER_KEY, SENTRY_DSN, MAILER_HOST ] }
+        registry:
+          password:
+            - GHCR_PAT
+        services:
+          web:
+            secrets:
+              - stripe_webhook
+        token:
+          issuer: myapplication
+          audience: mobileclients
+        passwords:
+          complexity: uppercase
+          history: remember
+      YAML
+
+      expect(described_class.redact_source_lines(lines, path: "config/settings.yml")).to eq(reader(lines, "config/settings.yml"))
+      expect(reader(lines, "config/settings.yml")).to include("  #{secret}")
+    end
+
+    it "leaves a locale file, and text Psych cannot read, to the line reader" do
+      lines = shapes.values.flatten
+      expect(described_class.redact_source_lines(lines, path: "config/locales/en.yml")).to eq(reader(lines, "config/locales/en.yml"))
+
+      erb = [ "<% if Rails.env.production? %>", "password:", "  #{secret}", "<% end %>", "\t: [" ]
+      expect(described_class.redact_source_lines(erb, path: "config/settings.yml.erb")).to eq(reader(erb, "config/settings.yml.erb"))
+
+      allow(Psych).to receive(:parse_stream).and_raise(Psych::SyntaxError.new("x.yml", 1, 1, 0, "bad", "context"))
+      expect(described_class.redact_source_lines(lines, path: "config/settings.yml")).to eq(reader(lines, "config/settings.yml"))
+    end
+
+    it "reads anchors given again, ERB tags and mappings under a name secrets go by in linear time", :cpu_timed do
+      units = { aliases: ->(i) { [ "a#{i}: &x #{secret}", *%w[password api_token auth_secret api_key].map { |name| "#{name}_#{i}: *x" } ] },
+                erb: ->(i) { [ "k#{i}: <%= v %>", "<% if x %>", "token_#{i}: |", "  #{secret}", "<% end %>" ] },
+                unclosed: ->(i) { [ "k#{i}: <% v", "token_#{i}: |", "  #{secret}" ] },
+                nested: ->(i) { [ "credentials_#{i}:", "  s: &s#{i}", "    region: us-east-1", "    key: *x", "  c: *s#{i}", "x: &x y" ] } }
+      units.each do |name, unit|
+        read = ->(count) { described_class.redact_source_lines((0...count).flat_map(&unit), path: "config/settings.yml") }
+        base = cpu_seconds(gc: false) { read.call(50) }
+        limit = 24 * [ base, 0.02 ].max
+        tries = [ cpu_seconds(gc: false) { read.call(400) } ]
+        tries << cpu_seconds(gc: false) { read.call(400) } while tries.min >= limit && tries.size < 3
+        expect(tries.min).to be < limit, "#{name}: #{base.round(3)}s then #{tries.map { |seconds| seconds.round(3) }}"
+      end
     end
   end
 
@@ -1626,6 +2461,20 @@ RSpec.describe RailsAiContext::Redaction do
 
     it "strips a bare assignment to a secret-ish name" do
       expect(described_class.call('secret_key = "s3cr3t"')).to eq('secret_key = "[FILTERED]"')
+    end
+
+    it "filters every literal a secret-named value can evaluate to" do
+      v = "Xk2mQ9pLw7Rt#{'5mQ9'}"
+      expect(described_class.call(%q(api_key = live ? "Xk2mQ9pLw7Rt5mQ9" : "test"))).to eq(%(api_key = [FILTERED] ? "[FILTERED]" : "[FILTERED]"))
+      [
+        %({ api_key: ENV["K"].presence || "#{v}", url: "https://example.com" }),
+        %(token = ENV.fetch("K") { "#{v}" }),
+        %(password = ENV['DB_PASS'] || '#{v}')
+      ].each { |line| expect(described_class.call(line)).not_to include(v), line }
+      expect(described_class.call(%((:stripe, env: live ? "production" : "test", secret: live ? "#{v}" : "x"))))
+        .to eq(%((:stripe, env: live ? "production" : "test", secret: [FILTERED] ? "[FILTERED]" : "[FILTERED]")))
+      expect(described_class.call("secret = <<~S\n  #{v}\nS\nlabel = \"Production\""))
+        .to eq("secret = [FILTERED]\n  [FILTERED]\nS\nlabel = \"Production\"")
     end
 
     it "leaves a value that carries no credential alone" do

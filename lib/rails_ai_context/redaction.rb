@@ -3,6 +3,8 @@
 require_relative "safe_path"
 require_relative "source_files"
 require_relative "redaction/bundler_credentials"
+require_relative "redaction/value_expression"
+require_relative "redaction/ruby_values"
 
 # strscan and json are gems an app's bundle pins, and the CLI reads files before the app boots: each loads when first named.
 autoload :StringScanner, "strscan"
@@ -306,6 +308,50 @@ module RailsAiContext
       (?<name>credentials)\.(?:fetch|dig)\([^()]*?,\s*(?<literal>#{STRING_LITERAL})
     /x
 
+    # Where a secret's value written as code starts: after its name and operator, a `fetch` default, the block
+    # of a call the name is handed to, a `default:` beside it, or after `ENV[...]`, which `||` may follow.
+    CODE_HEAD = /
+      (?:#{SECRET_KEY})(?<assign>\s*(?::|=>|(?:\|\||&&|[-+*\/|&])?=(?![=~>]))\s*)
+    |
+      \bfetch\(\s*(?:#{SECRET_ARG})\s*,\s*
+    |
+      #{CALL_RECEIVER}\(\s*(?:#{SECRET_ARG})\s*\)\s*\{\s*
+    |
+      #{CALL_RECEIVER}[(\ ]\s*:(?<name>#{KEY_NAME})(?:\s*,\s*:\w+)*\s*,\s*default:\s*
+    |
+      \bENV\[\s*(?:#{SECRET_ARG})\s*\]
+    /x
+    # A line that goes on with a value the line before ended on an operand: a method chain, a ternary's branch
+    # or a binary operator written first on the line.
+    LEADING_OPERATOR = %r{\A[ \t]*+(?:&?\.(?!\.)|\?\?|[?:](?=[ \t]|\z)|\|\||&&|[-+*/%|&^](?![-+*/%|&^=>]))}
+    STRING_OR_COMMENT = %r{["'`]|\#(?!\{)|//}
+    QUOTE_BODIES = { 34 => /(?:[^"\\]|\\.)*+"/, 39 => /(?:[^'\\]|\\.)*+'/, 96 => /(?:[^`\\]|\\.)*+`/ }.freeze
+    # A blank or comment line, which such a value goes on past.
+    PASSING_LINE = %r{\A[ \t]*+(?:(?:\#|//).*)?\z}
+    # One of these is on every line the read leaves a secret's value open on: an opener, a quote or percent
+    # literal, a heredoc, a statement or `do`, or a last operator before a comment.
+    MAY_OPEN = %r{
+      [(\[\{"'`%\\] | << | \b(?:if|unless|case|begin|while|until|for|do)\b
+    | (?:[-+*/%=<>!&|^~?:,.]|\b(?:rescue|not|defined\?))[ \t]*+(?:(?:\#|//).*)?\z
+    }x
+    # Files whose code is Ruby or JavaScript.
+    CODE_FILE = /#{BundlerCredentials::RUBY_FILE}|#{BundlerCredentials::JS_FILE}|\.(?:haml|slim|jbuilder|builder|rabl|vue|svelte)\z/i
+    # A part of every word SECRET_WORD, PASSWORD_WORD and KEY_NAME read, found far faster than a name: most lines hold none.
+    CODE_HINT = /pass|pin|auth|pwd|secret|token|key|cred|pepper|salt|recovery|backup/i
+    # Ruby source Prism reads whole (ruby_value_spans).
+    RUBY_SOURCE = /\.(?:rb|rake|ru|gemspec|jbuilder|builder|rabl)\z|(?:\A|\/)(?:Gemfile|Rakefile|Capfile|Guardfile|Vagrantfile)\z/
+    RUBY_HINTS = CODE_HINT.source.split("|").freeze
+    # What a write, a pair, an argument, `ENV[...] ||`, a `credentials.fetch` or a call with a block puts after a name,
+    # past the rest of a quoted key, comments and the brackets an index or nested targets close; the end of the
+    # stretch read, so a long run of blank lines counts too.
+    RUBY_HEAD_AFTER = /
+      \A(?:(?>[^"'\n]{0,64})["'])?(?:\s++|\#[^\n]*+)*+(?:[\])](?:\s++|\#[^\n]*+)*+)*+
+      (?:(?:\*\*|<<|>>|\|\||&&|[-+*\/%|&^])?=(?![=~>])|=>|:(?!:)|,|\|\||&&|\?\s|\.\s*+(?:fetch|dig)\b|\)?\s*+(?:\{|do\b)|\z)
+    /x
+    # What stands before a name that is a method's or one `ENV[...]` reads.
+    RUBY_HEAD_BEFORE = /\bdef[ \t]++(?:\w++\.)?\z|ENV\s*+\[\s*+["']?(?>[^"'\n]{0,64})\z/
+    RUBY_HEREDOC = /<<[~-]?["'`]?[A-Za-z_]/
+
     # Shell, Dockerfile, compose, env files and log lines: `NAME=value`, no space
     # around the `=` (Ruby never writes that), the value unquoted and not `$VAR`/ERB.
     # The same shape sits in a URL query, a quoted env entry or a flag
@@ -354,6 +400,8 @@ module RailsAiContext
     NAMING_LINE = /\A(?<indent>[ \t]*)(?:-[ \t]+(?:key|name)[ \t]*:[ \t]+["']?(?<name>#{GIVEN_NAME})["']?|["']?(?<name>#{GIVEN_NAME})["']?[ \t]*:[ \t]*+\{?)[ \t]*\z/
     VALUE_HEAD = /\A[ \t]*["']?value["']?[ \t]*:[ \t]*/
     VALUE_LINE = /\A(?<head>[ \t]*["']?value["']?[ \t]*:[ \t]*)(?:(?<quote>["'])(?<value>[^"']*)\k<quote>|(?<value>[^\s"'#,{\[][^#,]*?))(?<tail>[ \t]*,?[ \t]*(?:#.*)?)\z/
+    YAML_LABELS = %w[key name].freeze
+    YAML_BREAKS = "\r\u0085\u2028\u2029"
     STRUCTURED_FILE = /#{YAML_FILE}|\.json(?:\.(?:#{PLACEHOLDER_NAMES}))*\z/i
 
     class << self
@@ -361,7 +409,7 @@ module RailsAiContext
       def call(value)
         return value unless value.is_a?(String)
 
-        value
+        config_code_values(value)
           .gsub(URI_USERINFO) { "#{Regexp.last_match(1)}#{FILTERED}@" }
           .gsub(QUOTED_SECRET) { |m| descriptor?(m) ? m : m.sub(/["'][^"']*["']\s*\z/, %("#{FILTERED}")) }
           .gsub(BARE_SECRET) { |m| descriptor?(m) ? m : m.sub(/\S+\z/, FILTERED) }
@@ -380,9 +428,11 @@ module RailsAiContext
       # line count is kept, since callers number the lines.
       def redact_source_lines(lines, path: nil)
         carry = nil
-        redacted = outside_key_bodies(lines.map { |line| readable(line) }) do |line|
+        lines = lines.map { |line| readable(line) }
+        hidden = path.to_s.match?(YAML_FILE) ? yaml_value_spans(lines, path) : ruby_value_spans(lines, path)
+        redacted = outside_key_bodies(lines) do |line, index|
           shown, carry = source_line(line, path, carry)
-          shown
+          hidden[index] ? with_spans(line, shown, hidden[index]) : shown
         end
         return redacted unless path.to_s.match?(STRUCTURED_FILE) && !path.to_s.match?(%r{(?:\A|/)locales?/})
 
@@ -392,19 +442,22 @@ module RailsAiContext
 
       # [line number, line as redact_source_lines shows it] for each line `pattern` matches once filtered.
       # A line that takes no state from the line before and hands none on is filtered only when it
-      # matches, so a scan of many files filters few lines; a key body or a gem server credential's
-      # value across lines is filtered as the whole file filters it.
+      # matches, so a scan of many files filters few lines; a key body, a gem server credential's value
+      # or a secret-named value across lines is filtered as the whole file filters it.
       def matching_source_lines(lines, pattern, path: nil)
         lines = lines.map { |line| readable(line) }
         if path.to_s.match?(STRUCTURED_FILE)
           shown = redact_source_lines(lines, path: path)
         else
           carry = nil
+          following = next_code_lines(lines)
+          hidden = ruby_value_spans(lines, path)
           shown = outside_key_bodies(lines) do |line, index|
-            next if carry.nil? && !line.match?(pattern) && !BundlerCredentials.hinted?(line) && !BundlerCredentials.hinted?(lines[index + 1].to_s)
+            next if carry.nil? && !hidden[index] && !line.match?(pattern) && !BundlerCredentials.hinted?(line) &&
+                    !BundlerCredentials.hinted?(lines[index + 1].to_s) && !opens_code_value?(line, following[index], path)
 
             filtered, carry = source_line(line, path, carry)
-            filtered
+            hidden[index] ? with_spans(line, filtered, hidden[index]) : filtered
           end
         end
         shown.each.with_index(1).filter_map { |line, number| [ number, line ] if line&.match?(pattern) }
@@ -439,8 +492,9 @@ module RailsAiContext
       # block scalar, heredoc or trailing backslash.
       def source_line(line, path, carry)
         line = line.scrub unless line.valid_encoding?
-        opener = carry&.first == :opener
-        carry = nil if opener
+        code = carry if carry&.first == :code
+        opener = carry&.first == :opener || (code && code[5])
+        carry = nil if opener || code
         line, carry = BundlerCredentials.continue(line, carry, path: path) { |literal| placeholder?(literal) } if carry
         # Locale files hold translations: only credential formats are filtered.
         # Example files often hold real values, so only a plain placeholder is kept.
@@ -460,6 +514,12 @@ module RailsAiContext
             filter_literal(m, match, example)
           end
           result = result.gsub(CALL_KEYED) { |m| filter_literal(m, Regexp.last_match, example) }
+          result, heredocs, open = code_values(result, keep_placeholders: true, resume: code, **code_reading(path)) do |name, contents|
+            contents ? code_secret?(name, contents, example) : !descriptor_name?(name) && !keyish_only?(name)
+          end
+          carry ||= [ :heredoc, heredocs ] if heredocs
+          # A value left open outranks a bare open call, whose argument line it hands on as well.
+          carry = [ *open, carry&.first == :opener ] if open && (carry.nil? || carry.first == :opener)
           result = result.sub(DOCKER_ENV) do |m|
             match = Regexp.last_match
             # Docker reads an instruction in any case; elsewhere `env NAME value` is a shell command.
@@ -765,6 +825,623 @@ module RailsAiContext
         out
       end
 
+      # Each literal a secret's value written as code can evaluate to (ValueExpression), all of them filtered when
+      # the block says one is a secret; the heredocs such a value opens, for the lines after; and a value the line
+      # leaves open, as a `[:code, ...]` carry the next line resumes. One that ends on an operand is resumed only by
+      # a line that starts with an operator, past blank and comment lines. The block gets the name and the literals'
+      # contents, or nil for a heredoc. A name once found to hold a secret keeps filtering on the lines after.
+      #
+      # A line read on in a string may be code instead, when the quote that opened the string was misread, so it is
+      # read both ways. What each reading leaves open is carried beside the first, in the carry's doubts, and read on
+      # the lines after until it closes: a line shows only what no reading filters.
+      def code_values(line, keep_placeholders:, resume: nil, templates: false, prose: false, &verdict)
+        reading = { keep_placeholders: keep_placeholders, templates: templates, prose: prose }
+        doubts = resume&.[](4)
+        unless doubts || (resume && ValueExpression.in_string?(resume[1]))
+          from, passed = resumed(line, resume)
+          edits, heredocs, open = code_read(line, from, 0, **reading, &verdict)
+          return [ shown(line, edits), heredocs, open || passed ] unless open && ValueExpression.opened_at(open[1])
+
+          held = carried(merged([ open, heredocs && [ :heredoc, heredocs ], *after_quote(line, open, edits, reading, &verdict), passed ].compact))
+          return [ shown(line, edits), *held ]
+        end
+
+        edits = []
+        froms = []
+        kept = []
+        fresh = false
+        covered = false
+        [ resume[1] && resume, *doubts ].each do |held|
+          case held&.first
+          when nil then fresh = true
+          when :code
+            from, passed = resumed(line, held)
+            kept << passed if passed
+            froms << from if from
+            fresh ||= from.nil?
+            # Only a reading that scans for names on this line covers it; one inside a bracket does not.
+            covered ||= from && !ValueExpression.in_string?(from[1]) && ValueExpression.trailing?(from[1])
+          when :heredoc
+            text, rest = BundlerCredentials.continue(line, held)
+            edits << [ line[/\A[ \t]*/].bytesize, line.bytesize ] unless text == line
+            kept << rest if rest
+            covered = true
+          else
+            edits << [ line[/\A[ \t]*/].bytesize, line.bytesize ] unless line.strip.empty?
+            kept << [ :doubt, held[1] - 1 ] if held[1] > 1
+            covered = true
+          end
+        end
+        froms << nil if fresh || !covered
+        opened = froms.flat_map do |from|
+          more, heredocs, open = code_read(line, from, 0, **reading, &verdict)
+          edits.concat(more)
+          [ open, heredocs && [ :heredoc, heredocs ], *after_quote(line, open, edits, reading, &verdict) ].compact
+        end
+        [ shown(line, edits), *carried(merged(opened + kept)) ]
+      end
+
+      # A string a reading opens and the line does not close may be a misread quote too, so the rest of the line is
+      # read as code as well, its edits added to `edits`; what that leaves open. Past two such quotes on a line the
+      # rest of it is filtered.
+      def after_quote(line, open, edits, reading, &verdict)
+        left = 2
+        held = []
+        while open && (at = ValueExpression.opened_at(open[1]))
+          if left.zero?
+            edits << [ at + 1, line.bytesize ]
+            break
+          end
+
+          more, heredocs, open = code_read(line, nil, at + 1, **reading, &verdict)
+          edits.concat(more)
+          held.push(*[ open, heredocs && [ :heredoc, heredocs ] ].compact)
+          left -= 1
+        end
+        held
+      end
+
+      # Readings that leave the same value open are one, which holds every name either found to be a secret.
+      def merged(open)
+        open.each_with_object({}) do |carry, seen|
+          same = seen[carry.first(2)]
+          next seen[carry.first(2)] = carry unless same && carry[0] == :code
+
+          seen[carry.first(2)] = [ :code, carry[1], same[2] | carry[2], [ same[3], carry[3] ].max, nil ]
+        end.values
+      end
+
+      # At most this many readings are carried beside the first; past it the lines after are filtered whole, as far as
+      # a value is carried.
+      MAX_DOUBTS = 3
+
+      # The heredocs and the open value code_values returns for what its readings leave open.
+      def carried(open)
+        return [ nil, nil ] if open.empty?
+        return [ open[0][1], nil ] if open.size == 1 && open[0][0] == :heredoc
+        return [ nil, open[0] ] if open.size == 1 && open[0][0] == :code
+
+        first = open.index { |carry| carry[0] == :code }
+        head = first ? open.delete_at(first) : [ :code, nil, [], 0, nil ]
+        if open.size > MAX_DOUBTS
+          # A code reading closes within CARRY_LINES anyway, where a heredoc may run on past them, so code goes first.
+          open = open.each_with_index.sort_by { |carry, i| [ carry[0] == :heredoc ? 0 : 1, i ] }.map(&:first)
+          open = [ *open.first(MAX_DOUBTS - 1), [ :doubt, BundlerCredentials::CARRY_LINES ] ]
+        end
+        [ nil, [ *head.first(4), open ] ]
+      end
+
+      # What a reading goes on from on this line, nil when it reads the line from no value; and the value it keeps when
+      # the line only passes one that ended on an operand.
+      def resumed(line, resume)
+        return [ resume, nil ] unless resume && ValueExpression.trailing?(resume[1])
+
+        passed = [ :code, resume[1], resume[2], resume[3] > 1 ? resume[3] - 1 : resume[3], nil ] if line.match?(PASSING_LINE)
+        [ line.match?(LEADING_OPERATOR) ? resume : nil, passed ]
+      end
+
+      def shown(line, edits)
+        edits.empty? ? line : filtered_spans(line, line.b, edits)
+      end
+
+      # One reading of the line, from `resume` or from no value at byte `at`: its edits, heredocs and open value.
+      def code_read(line, resume, at, keep_placeholders:, templates:, prose:, &verdict)
+        return [ [], nil, nil ] unless resume || line.match?(CODE_HINT)
+
+        text = line.b
+        edits = []
+        heredocs = []
+        open = nil
+        secrets = resume ? resume[2] : []
+        pos = at
+        if resume
+          joined = ValueExpression.joined?(resume[1])
+          read = ValueExpression.read(text, 0, nil, resume: resume[1]) { |key| key_name(key) }
+          joined ||= read.open && ValueExpression.joined?(read.open)
+          code_edits(line, text, read, secrets, keep_placeholders, edits, heredocs, joined, &verdict)
+          pos = read.stop
+          open = [ :code, read.open, secrets, resume[3] - 1, nil ] if read.open && resume[3] > 1
+        end
+        start = pos
+        strings = comment = nil
+        while (open.nil? || ValueExpression.trailing?(open[1])) && (head = CODE_HEAD.match(text, pos))
+          pos = head.end(0)
+          next if head[:assign]&.strip == ":" && ternary_branch?(text, head.begin(0))
+          next unless (name = key_name(head[:name]))
+
+          strings ||= string_spans(text, start)
+          strings.shift while strings.any? && strings.first[1] < head.begin(0)
+          quoted = strings.any? && strings.first[0] < head.begin(0)
+          read = ValueExpression.read(text, pos, name, quoted: quoted, labeled: prose && head[:assign]&.strip == ":", templates: templates) { |key| key_name(key) }
+          pos = read.stop if read.stop > pos
+          joined = read.open && ValueExpression.joined?(read.open)
+          code_edits(line, text, read, secrets, keep_placeholders, edits, heredocs, joined, &verdict)
+          next unless read.open && (comment ||= comment_start(text)) >= head.begin(0)
+
+          open = [ :code, read.open, secrets, BundlerCredentials::CARRY_LINES, nil ]
+        end
+        [ edits, heredocs.empty? ? nil : heredocs, open ]
+      end
+
+      # A string across lines, or joined to the next line's, is judged by its name too, as a heredoc's body is: a
+      # part of it may be no secret alone.
+      def code_edits(line, text, read, secrets, keep_placeholders, edits, heredocs, joined)
+        read.literals.group_by(&:last).each do |key, spans|
+          contents = spans.map { |from, to, _| text.byteslice(from...to).force_encoding(line.encoding).scrub }
+          next unless secrets.include?(key) || yield(key, contents) || (joined && yield(key, nil))
+
+          secrets << key unless secrets.include?(key)
+          spans.each_with_index do |(from, to, _), i|
+            content = contents[i]
+            edits << [ from, to ] unless content.empty? || content == FILTERED || (keep_placeholders && placeholder?(content))
+          end
+        end
+        read.heredocs.each { |key, mode, tag| heredocs << [ mode, tag ] if yield(key, nil) }
+      end
+
+      # Whether a secret's value on the line goes on to the next: a heredoc it opens, or a value it leaves open,
+      # or ends on an operand that `following`, the next line no blank or comment line passes, goes on from.
+      def opens_code_value?(line, following, path)
+        return false unless line.match?(CODE_HINT) && (line.match?(MAY_OPEN) || following.to_s.match?(LEADING_OPERATOR))
+
+        _, heredocs, open = code_values(line, keep_placeholders: true, **code_reading(path)) { |_name, contents| contents.nil? }
+        return true if heredocs
+
+        !open.nil? && (!ValueExpression.trailing?(open[1]) || following.to_s.match?(LEADING_OPERATOR))
+      end
+
+      # Ruby source, or text with no path that parses as Ruby: the [from, to] byte spans on each line, by index, of
+      # every literal a secret's value written as code can be (RubyValues), judged as code_values judges one. The
+      # line reader still reads every line; a line shows only what neither filters. Any failure leaves the line
+      # reader alone.
+      def ruby_value_spans(lines, path)
+        ruby = path.to_s.match?(RUBY_SOURCE)
+        return {} unless ruby || path.to_s.empty?
+
+        # The file's own text when it ended on a line break, so a parse an introspector made is shared.
+        text = lines.map(&:b).push("".b).join("\n")
+        hints = ruby_hints(text) or return {}
+
+        require_relative "ast_cache" unless defined?(RailsAiContext::AstCache)
+        result = RailsAiContext::AstCache.parse_string(text.dup.force_encoding(Encoding::UTF_8))
+        return {} unless ruby || result.errors.empty?
+
+        starts = lines.each_with_object([ 0 ]) { |line, at| at << at.last + line.bytesize + 1 }
+        example = path.to_s.match?(EXAMPLE_FILE)
+        hidden = {}
+        RubyValues.each(result.value, text, hints, ->(raw) { ruby_key(raw) }, ->(name, child) { inherits?(name, child) }) do |name, value|
+          ruby_value_edits(name, value, text, starts, example) do |from, to|
+            index = line_at(starts, from)
+            (hidden[index] ||= []) << [ from - starts[index], to - starts[index] ]
+          end
+        end
+        hidden
+      rescue StandardError, SystemStackError
+        {}
+      end
+
+      # YAML, by Psych's tree: the [from, to] byte spans on each line, by index, of a scalar that runs past its key's
+      # line (a block scalar, a plain or quoted one that goes on, one on the line after its key) under a name
+      # yaml_scalar reads, or in the `value` of a mapping a secret's name names (named_values); and of one on its key's
+      # line too where yaml_scalar does not see the name: in a flow mapping, a sequence's item, the anchor an alias
+      # stands for, a child of a mapping under a name secrets go by. The scalar's lines are judged as code_secret?
+      # judges a Ruby value's literals. Text Psych cannot read keeps the line reader alone, as a locale file does.
+      def yaml_value_spans(lines, path)
+        return {} if path.to_s.match?(%r{(?:\A|/)locales?/}) || lines.none? { |line| line.match?(CODE_HINT) }
+
+        require "psych"
+        example = path.to_s.match?(EXAMPLE_FILE)
+        hidden = {}
+        edit = ->(index, from, to) { (hidden[index] ||= []) << [ from, to ] }
+        anchors = Hash.new { |all, anchor| all[anchor] = [] }
+        aliased = []
+        ordered = {}
+        read = {}
+        # A file the blanked text no longer parses is read with its ERB tags, then as it is.
+        tree = begin
+          Psych.parse_stream(yaml_text(lines))
+        rescue Psych::SyntaxError
+          begin
+            Psych.parse_stream(yaml_text(lines, erb: false))
+          rescue Psych::SyntaxError
+            Psych.parse_stream(lines.join("\n"))
+          end
+        end
+        stack = tree.children.map { |node| [ node, nil ] }
+        loop do
+          while (entry = stack.pop)
+            node, named = entry
+            anchors[node.anchor] << node if node.respond_to?(:anchor) && node.anchor && !node.is_a?(Psych::Nodes::Alias)
+            if node.is_a?(Psych::Nodes::Sequence) && named
+              # Each item is a value under the sequence's name, on its key's line too, which yaml_scalar does not read.
+              node.children.each do |item|
+                case item
+                when Psych::Nodes::Scalar
+                  anchors[item.anchor] << item if item.anchor
+                  yaml_value_edits(named, nil, item, lines, example, shaped: true, &edit)
+                when Psych::Nodes::Alias then aliased << [ item, named ]
+                else stack << [ item, nil ]
+                end
+              end
+              next
+            end
+            unless node.is_a?(Psych::Nodes::Mapping)
+              stack.concat(Array(node.children).map { |child| [ child, nil ] })
+              next
+            end
+
+            # A `key` or `name` child names the `value` beside it, which a secret's name above names too; under a name
+            # secrets go by, every child is that secret's but a label and one that describes it (inherits?).
+            pairs = node.children.each_slice(2).select { |key, _| key.is_a?(Psych::Nodes::Scalar) }
+            given = pairs.find { |key, value| YAML_LABELS.include?(key.value) && value.is_a?(Psych::Nodes::Scalar) }
+            naming = given && key_name(given[1].value)
+            inherited = named && secrets_parent?(named) ? named : nil
+            pairs.each do |key, value|
+              own = key_name(key.value.delete_prefix(":"))
+              name = key.value == "value" ? naming || named || own : own || (inherited if inherits?(inherited, key.value))
+              stack << [ value, name ]
+              aliased << [ value, name ] if name && value.is_a?(Psych::Nodes::Alias)
+              # yaml_scalar reads neither a value in a flow mapping nor one under a name its own key does not give.
+              after = key unless node.style == Psych::Nodes::Mapping::FLOW || name != own
+              yaml_value_edits(name, after, value, lines, example, shaped: own.nil? && key.value != "value", &edit) if name
+            end
+          end
+          break if aliased.empty?
+
+          # An alias under a name is its anchor's value, wherever the anchor sits; each anchor is read once a name.
+          link, name = aliased.pop
+          target = yaml_anchor(anchors, link, ordered)
+          next if target.nil? || read[[ target.object_id, name ]]
+
+          read[[ target.object_id, name ]] = true
+          target.is_a?(Psych::Nodes::Scalar) ? yaml_value_edits(name, nil, target, lines, example, &edit) : stack << [ target, name ]
+        end
+        hidden
+      rescue StandardError, SystemStackError
+        {}
+      end
+
+      # The node an alias stands for: the last one before it given its anchor. The walk records every anchor before
+      # the first alias is read, so each anchor's nodes are put in order once.
+      def yaml_anchor(anchors, link, ordered)
+        nodes = ordered[link.anchor] ||= anchors[link.anchor].uniq(&:object_id).sort_by { |node| [ node.start_line, node.start_column ] }
+        at = [ link.start_line, link.start_column ]
+        after = nodes.bsearch_index { |node| ([ node.start_line, node.start_column ] <=> at) >= 0 } || nodes.size
+        nodes[after - 1] if after.positive?
+      end
+
+      # The lines as Psych can read them with its lines and character columns kept: each ERB tag is spaces, and so is
+      # each CR, NEL, LS and PS, line breaks to Psych that the split does not count.
+      def yaml_text(lines, erb: true)
+        text = lines.join("\n")
+        if erb && text.include?("<%")
+          scanner = StringScanner.new(text)
+          blanked = String.new(encoding: text.encoding)
+          while (plain = scanner.scan_until(/(?=<%)/))
+            blanked << plain
+            tag = scanner.scan(/<%.*?%>/m) or break
+            blanked << tag.gsub(/[^\n]/, " ")
+          end
+          text = blanked << scanner.rest
+        end
+        YAML_BREAKS.each_char.any? { |char| text.include?(char) } ? text.tr(YAML_BREAKS, " ") : text
+      end
+
+      # The content of each line a scalar covers past its key's line, or of every line it covers with no key, filtered
+      # when one of them, or all of them read as one, is a secret.
+      def yaml_value_edits(name, key, value, lines, example, shaped: false)
+        return unless value.is_a?(Psych::Nodes::Scalar)
+
+        last = value.end_line
+        last -= 1 if value.end_column.zero? && last > value.start_line
+        return unless key.nil? || last > key.start_line
+
+        block = [ Psych::Nodes::Scalar::LITERAL, Psych::Nodes::Scalar::FOLDED ].include?(value.style)
+        quoted = [ Psych::Nodes::Scalar::SINGLE_QUOTED, Psych::Nodes::Scalar::DOUBLE_QUOTED ].include?(value.style)
+        pieces = ((block ? value.start_line + 1 : value.start_line)..last).filter_map do |index|
+          line = lines[index] or next
+          if index == value.start_line
+            # Psych's columns count characters, and the scalar starts at its anchor or tag.
+            column = value.start_column + line[value.start_column..].to_s[/\A(?:[&!][^ \t]*+[ \t]++)*+/].length
+            from = line[0, column].bytesize + (quoted ? 1 : 0)
+          else
+            from = line[/\A[ \t]*/].bytesize
+          end
+          to = index == last && !block ? line[0, value.end_column].bytesize - (quoted ? 1 : 0) : line.bytesize
+          to -= 1 while to > from && [ 32, 9, 13 ].include?(line.getbyte(to - 1))
+          [ index, from, to, line.byteslice(from...to) ] if to > from
+        end
+        return unless shaped ? shaped_secret?(pieces.map(&:last)) : code_secret?(name, pieces.map(&:last), example)
+
+        pieces.each do |index, from, to, content|
+          yield index, from, to unless content == FILTERED || placeholder?(content)
+        end
+      end
+
+      # Each literal of a value to filter, as byte spans none of which crosses a line: every one of them when one is a
+      # secret or all of them read as one are, or when the value runs over lines under a name that holds a secret.
+      def ruby_value_edits(name, value, text, starts, example, &edit)
+        singles = value.singles.map { |from, to| [ from, to, ruby_content(text, from, to) ] }
+        pieces = value.across.flat_map { |from, to| ruby_line_pieces(text, from, to, starts) }
+        literals = singles + pieces
+        named = value.named && !descriptor_name?(name) && !keyish_only?(name)
+        return unless value.shaped ? shaped_secret?(literals.map(&:last)) : code_secret?(name, literals.map(&:last), example) || (named && (value.joined || !value.across.empty?))
+
+        literals.each do |from, to, content|
+          edit.call(from, to) unless content.empty? || content == FILTERED || placeholder?(content)
+        end
+      end
+
+      # A literal across lines, as one piece per line with the piece's indent left out.
+      def ruby_line_pieces(text, from, to, starts)
+        index = line_at(starts, from)
+        pieces = []
+        while from < to && index < starts.size - 1
+          finish = [ to, starts[index + 1] - 1 ].min
+          if from == starts[index]
+            from += 1 while from < finish && [ 32, 9 ].include?(text.getbyte(from))
+          end
+          pieces << [ from, finish, ruby_content(text, from, finish) ] if finish > from
+          index += 1
+          from = starts[index]
+        end
+        pieces
+      end
+
+      def ruby_content(text, from, to)
+        text.byteslice(from...to).scrub
+      end
+
+      # The name a key or a variable spells, when it is a secret's.
+      def ruby_key(raw)
+        key_name(raw.to_s.b.force_encoding(Encoding::UTF_8).scrub)
+      end
+
+      # Where the text names a secret, as the sorted byte offsets of each such name and each heredoc's opener (a
+      # heredoc's body lies outside its node, so the walk passes through the opener to reach it); nil when no name
+      # stands where a write, a pair, an argument, a method or a call with a block can follow it, as a cheap check
+      # before a parse.
+      def ruby_hints(text)
+        down = text.downcase
+        found = RUBY_HINTS.flat_map do |word|
+          at = -1
+          [].tap { |offsets| offsets << at while (at = down.index(word, at + 1)) }
+        end
+        return nil if found.empty?
+
+        hints = []
+        head = false
+        names = {}
+        ended = 0
+        line_end = -1
+        comment = false
+        found.sort.each do |at|
+          next if at < ended
+
+          start = at
+          start -= 1 while start > ended && word_byte?(text.getbyte(start - 1))
+          ended = at
+          ended += 1 while ended < text.bytesize && word_byte?(text.getbyte(ended))
+          next unless names.fetch(text.byteslice(start...ended)) { |word| names[word] = ruby_secret_name?(word) }
+
+          hints << start
+          next if head
+
+          # Read once per line, so a long line of names costs its length once.
+          if start > line_end
+            line_end = text.index("\n", start) || text.bytesize
+            line = text.byteslice(((text.rindex("\n", start) || -1) + 1)...line_end)
+            comment = line.match?(/\A[ \t]*+#/) && !line.include?("\#{")
+          end
+          head = !comment && ruby_head?(text, start, ended)
+        end
+        return nil unless head
+
+        at = -1
+        hints << at while (at = text.index(RUBY_HEREDOC, at + 1))
+        hints.sort
+      end
+
+      # Whether what stands around a name can make it a head: a write, a pair, an argument, a method's name, a call with
+      # a block or an `ENV[...]` read.
+      def ruby_head?(text, start, ended)
+        text.byteslice(ended, 256).match?(RUBY_HEAD_AFTER) || text.byteslice([ start - 64, 0 ].max...start).match?(RUBY_HEAD_BEFORE)
+      end
+
+      def ruby_secret_name?(word)
+        name = ruby_key(word)
+        !name.nil? && !descriptor_name?(name)
+      end
+
+      def line_at(starts, offset)
+        starts.bsearch_index { |start| start > offset } - 1
+      end
+
+      def word_byte?(byte)
+        byte == 95 || byte == 45 || byte >= 128 || (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+      end
+
+      # The line as the line reader showed it with the spans filtered too. What the reader filtered is found where
+      # its FILTERED marks stand between the parts it kept; when a kept part could sit in more than one place, the
+      # widest stretch any placing gives is filtered, and the line as shown stands only when every span lies in what
+      # every placing filters. A line the reader changed some other way is filtered whole.
+      def with_spans(line, shown, spans)
+        text = line.b
+        wide, sure = shown.b == text ? [ [], [] ] : reader_spans(text, shown.b)
+        return line.sub(/\S.*/, FILTERED) unless wide
+        # Stretches start and end in order, so the last to start at or before a span is the one that can hold it.
+        return shown if spans.all? do |from, to|
+          at = sure.bsearch_index { |start, _| start > from } || sure.size
+          at.positive? && to <= sure[at - 1][1]
+        end
+
+        merged = []
+        (wide + spans).sort.each do |from, to|
+          next merged << [ from, to ] if merged.empty? || from > merged.last[1]
+
+          merged.last[1] = to if to > merged.last[1]
+        end
+        out = +"".b
+        copied = 0
+        merged.each do |from, to|
+          out << text.byteslice(copied...from) << FILTERED
+          copied = to
+        end
+        (out << text.byteslice(copied..)).force_encoding(line.encoding)
+      end
+
+      # The spans of `text` the reader replaced with FILTERED to give `shown`, or nil when `shown` is no such
+      # rewrite, as the widest stretches and the ones every placing filters. Each kept part is placed as early and as
+      # late as it can go; a widest stretch runs from the end of the earliest placing of the part before it to the
+      # start of the latest placing of the part after it, a sure one from the end of the latest to the start of the
+      # earliest.
+      def reader_spans(text, shown)
+        parts = shown.split(FILTERED.b, -1)
+        last = parts.size - 1
+        return nil if last.zero? || !text.start_with?(parts[0]) || !text.end_with?(parts[last])
+
+        tail = text.bytesize - parts[last].bytesize
+        early = [ 0 ]
+        (1...last).each do |i|
+          at = text.index(parts[i], early.last + parts[i - 1].bytesize) or return nil
+          early << at
+        end
+        return nil if tail < early.last + parts[last - 1].bytesize
+
+        late = [ tail ]
+        (last - 1).downto(1) do |i|
+          at = text.rindex(parts[i], late.first - parts[i].bytesize)
+          return nil if at.nil? || at < parts[0].bytesize
+
+          late.unshift(at)
+        end
+        late.unshift(0)
+        early << tail
+        [ (1..last).map { |i| [ early[i - 1] + parts[i - 1].bytesize, late[i] ] }.reject { |from, to| to <= from },
+          (1..last).map { |i| [ late[i - 1] + parts[i - 1].bytesize, early[i] ] }.reject { |from, to| to <= from } ]
+      end
+
+      # How a file's code is read: a backtick opens a string in JavaScript, and in YAML or prose `name: if` is
+      # text, where in Ruby it is a statement as the value.
+      def code_reading(path)
+        path = path.to_s
+        { templates: path.match?(BundlerCredentials::JS_FILE), prose: !path.empty? && (path.match?(YAML_FILE) || !path.match?(CODE_FILE)) }
+      end
+
+      # For each line, the next line after it that is no blank or comment line.
+      def next_code_lines(lines)
+        after = nil
+        lines.each_index.reverse_each.with_object(Array.new(lines.size)) do |index, following|
+          following[index] = after
+          after = lines[index] unless lines[index].match?(PASSING_LINE)
+        end
+      end
+
+      # Each string literal from `from` on, as [opening quote, closing quote or the line's end], up to a comment.
+      def string_spans(text, from)
+        scanner = StringScanner.new(text)
+        scanner.pos = from
+        spans = []
+        while scanner.skip_until(STRING_OR_COMMENT)
+          at = scanner.pos - 1
+          quote = text.getbyte(at)
+          break unless [ 34, 39, 96 ].include?(quote)
+
+          spans << [ at, scanner.skip(QUOTE_BODIES[quote]) ? scanner.pos - 1 : text.bytesize ]
+        end
+        spans
+      end
+
+      # Where the line's comment starts, or its length when it has none: a name a comment holds (`# Set the
+      # password:`) opens no value on the lines after it.
+      def comment_start(text)
+        return 0 if text.match?(%r{\A[ \t]*//})
+
+        found = text =~ /(?:\A|[ \t])#(?!\{)/
+        found ? found + (text.getbyte(found) == 35 ? 0 : 1) : text.bytesize
+      end
+
+      def filtered_spans(line, text, edits)
+        out = +"".b
+        copied = 0
+        edits.sort.each do |from, to|
+          if from < copied
+            copied = to if to > copied
+            next
+          end
+
+          out << text.byteslice(copied...from) << FILTERED
+          copied = to
+        end
+        (out << text.byteslice(copied..)).force_encoding(line.encoding)
+      end
+
+      # A name after `?` is a ternary's branch followed by its `:`, not a key and its value.
+      def ternary_branch?(text, at)
+        at -= 1 while at.positive? && [ 32, 9 ].include?(text.getbyte(at - 1))
+        at.positive? && text.getbyte(at - 1) == 63
+      end
+
+      # A value under a parent's name is judged by its shape, as a bare `_KEY` name's value is.
+      def shaped_secret?(contents)
+        return true if contents.include?(FILTERED)
+
+        candidates = contents.reject(&:empty?)
+        candidates.any? { |content| key_credential?(content) } || (candidates.size > 1 && key_credential?(candidates.join))
+      end
+
+      # One literal of the value that is a secret, or all of them read as one, makes every literal of it one.
+      def code_secret?(name, contents, example)
+        return true if contents.include?(FILTERED)
+
+        candidates = contents.reject(&:empty?)
+        candidates.any? { |content| keyed_secret?(name, content, example) } ||
+          (candidates.size > 1 && keyed_secret?(name, candidates.join, example))
+      end
+
+      # A config value is filtered under its name alone, as QUOTED_SECRET filters it; a bare `_KEY` needs a
+      # credential-shaped literal. A heredoc's body is read line by line after its opening line.
+      def config_code_values(value)
+        carry = nil
+        value.each_line.map do |line|
+          body = line.chomp
+          ending = line.byteslice(body.bytesize..)
+          if carry&.first == :heredoc
+            body, carry = BundlerCredentials.continue(body, carry)
+            next body + ending
+          end
+
+          body, heredocs, open = code_values(body, keep_placeholders: false, resume: carry) do |name, contents|
+            next false if descriptor?(name)
+            next contents && contents.any? { |content| content == FILTERED || key_credential?(content) } if keyish_only?(name)
+
+            contents.nil? || contents.any? { |content| !content.empty? }
+          end
+          carry = heredocs ? [ :heredoc, heredocs ] : open
+          body + ending
+        end.join
+      end
+
       # A matched name and literal, with the literal filtered when it holds a secret.
       def filter_literal(text, match, example)
         name = key_name(match[:name])
@@ -916,6 +1593,20 @@ module RailsAiContext
         return false unless secret_name?(name)
 
         !policy_value?(value)
+      end
+
+      SECRETS_PARENT = /(?:\A|_)(?:#{SECRET_WORD}|key)s?\z/i
+
+      # A name secrets go by, one that ends in a secret's word (`api_keys`, `stripe_credentials`): the values of a
+      # mapping under it are those secrets. `credentials_reminder` names something else.
+      def secrets_parent?(name)
+        snake_name(name).match?(SECRETS_PARENT)
+      end
+
+      # Whether a child of a mapping under `name` is that secret's: `name` is one secrets go by, and the child's key,
+      # when given, is no label and describes nothing (`file`, `url`, `scope`), as `password_file` describes.
+      def inherits?(name, child)
+        !name.nil? && secrets_parent?(name) && (child.nil? || !(YAML_LABELS.include?(child) || descriptor_name?("_#{child}")))
       end
 
       def pem_inline?(text)
