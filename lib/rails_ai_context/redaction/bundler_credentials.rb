@@ -975,10 +975,12 @@ module RailsAiContext
         end
 
         # The value of a credential's name written on the lines under it: a scalar, a list, or a mapping whose
-        # keys other than the descriptive ones may hold it.
+        # keys other than the descriptive ones may hold it. YAML lets the list sit at the name's own indent.
         def continue_nextval(line, column, path, placeholder)
           return [ line, [ :nextval, column ] ] if line.strip.empty?
-          return [ line, nil ] if line[/\A[ \t]*/].size <= column
+
+          indent = line[/\A[ \t]*/].size
+          return [ line, nil ] if indent < column || (indent == column && !(kind_of(path).yaml && line.match?(YAML_ITEM_PREFIX)))
 
           lead = line[/\A(?:[ \t]*-[ \t]+|[ \t]*)/]
           mapping = line.match(MAPPING_LINE)
@@ -992,7 +994,10 @@ module RailsAiContext
 
             at = colon + 1 + line[(colon + 1)..][/\A[ \t]*/].size
           end
-          shown, carry = redact_value(line, at, path: path, &placeholder)
+          # A plain scalar goes on over the lines deeper than the name; a list item's lines, and the items after
+          # it, are read here again.
+          shown, carry = redact_value(line, at, path: path, column: column, &placeholder)
+          carry = nil if carry&.first == :block && lead.include?("-")
           [ shown, carry || [ :nextval, column ] ]
         end
 
