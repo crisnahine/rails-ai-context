@@ -8,7 +8,7 @@ module RailsAiContext
         "Use when: checking data patterns, verifying migrations, debugging data issues. " \
         "Safety: SQL validation + database-level READ ONLY + statement timeout + row limit. " \
         "Development/test only by default. " \
-        "Key params: sql (SELECT only), limit (default 100), format (table/csv)."
+        "Key params: sql (SELECT, WITH, SHOW, EXPLAIN, DESCRIBE), limit (default 100), format (table/csv)."
 
       input_schema(
         properties: {
@@ -70,9 +70,12 @@ module RailsAiContext
           return refusal
         end
 
-        unless config.allow_query_in_production || rails_env_name != "production"
+        # The HTTP endpoint's rule: a staging or demo env often holds copied
+        # real data, so every env but development and test needs the opt-in.
+        env = rails_env_name
+        unless config.allow_query_in_production || McpEdge::LOCAL_ENVIRONMENTS.include?(env)
           return error_response(
-            "rails_query is disabled in production for data privacy. " \
+            "rails_query is disabled in #{env} for data privacy. " \
             "Set config.allow_query_in_production = true to override."
           )
         end

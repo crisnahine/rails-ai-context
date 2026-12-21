@@ -475,7 +475,7 @@ module RailsAiContext
     attr_reader :query_row_limit              # Max rows returned (default: 100, hard cap: 1000)
     attr_accessor :query_redacted_columns     # Column names a query may not reference, redacted in output
     attr_accessor :query_allowed_columns      # Column names to exempt from the built-in sensitive list
-    attr_accessor :allow_query_in_production  # Allow rails_query in production (default: false)
+    attr_accessor :allow_query_in_production  # Allow rails_query outside development and test (default: false)
 
     # Log reading settings (rails_read_logs)
     attr_reader :log_lines                    # Default lines to tail (default: 50)

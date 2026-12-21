@@ -29,7 +29,7 @@ No. The gem works three ways:
 
 ### Is this safe for production?
 
-The gem is designed for development environments. All tools are read-only. The query tool is disabled in production by default. Sensitive files (.env, *.key, credentials) are blocked.
+The gem is designed for development environments. All tools are read-only. The query tool is disabled outside development and test by default. Sensitive files (.env, *.key, credentials) are blocked.
 
 ### Does it work without a database?
 

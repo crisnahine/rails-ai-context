@@ -204,7 +204,7 @@ fits neither that shape nor the conventional one.
 | `query_row_limit` | Integer | `100` | 1 to 1000 | Maximum rows returned |
 | `query_redacted_columns` | Array | 14 patterns | - | Column names that cause a query to be rejected, on top of a fixed built-in list (see [SECURITY.md](SECURITY.md)) |
 | `query_allowed_columns` | Array | `[]` | - | Column names exempted from the built-in secret column names and from `query_redacted_columns`. It does not release an `encrypts` column |
-| `allow_query_in_production` | Boolean | `false` | - | Allow `rails_query` tool in production |
+| `allow_query_in_production` | Boolean | `false` | - | Allow `rails_query` tool outside development and test (production, staging) |
 
 `rails_query` treats a column as a secret column when one of these holds:
 

@@ -246,7 +246,7 @@ module RailsAiContext
             # built-in list is checked on top of them.
             # config.query_redacted_columns += %w[my_app_specific_secret]
 
-            # rails_query is DISABLED in production by default. Setting
+            # rails_query is DISABLED outside development and test by default. Setting
             # this to true is rarely correct - only do so if you have
             # audit logging + access controls around your AI client.
             # config.allow_query_in_production = false

@@ -274,7 +274,7 @@ Turning root files off (`config.generate_root_files = false`) does not shrink wh
 
 ### "rails_query is disabled in production"
 
-By design. The answer is an error response: `isError` over MCP and exit 1 from the CLI. Override if needed:
+By design, and the same in staging or any environment but development and test, where the message names it. The answer is an error response: `isError` over MCP and exit 1 from the CLI. Override if needed:
 
 ```ruby
 config.allow_query_in_production = true

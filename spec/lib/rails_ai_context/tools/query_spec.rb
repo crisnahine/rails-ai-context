@@ -354,6 +354,12 @@ RSpec.describe RailsAiContext::Tools::Query do
         expect([ result.error?, result.content.first[:text] ]).to match([ true, a_string_including("disabled in production") ])
       end
 
+      it "blocks a staging or other non-local env by default, naming it" do
+        allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("staging"))
+        result = described_class.call(sql: "SELECT 1 AS test")
+        expect([ result.error?, result.content.first[:text] ]).to match([ true, a_string_including("rails_query is disabled in staging") ])
+      end
+
       it "allows in production when config overrides" do
         allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("production"))
         RailsAiContext.configuration.allow_query_in_production = true

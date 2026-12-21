@@ -11,7 +11,7 @@
 ---
 
 > [!CAUTION]
-> This gem is designed for **development environments**. The query tool, and MCP over HTTP from inside the app, are disabled in production by default. Sensitive files are blocked. All 35 tools are read-only.
+> This gem is designed for **development environments**. The query tool, and MCP over HTTP from inside the app, are disabled outside development and test by default. Sensitive files are blocked. All 35 tools are read-only.
 
 ## Design principles
 
@@ -326,9 +326,9 @@ way: an encrypted-at-rest attribute is not meant to be read back raw.
 ### Environment guard
 
 > [!WARNING]
-> Disabled in production by default. Only enable with `config.allow_query_in_production = true` if you understand the implications.
+> Disabled in every environment but development and test by default - production, and a staging or demo app that often holds copied real data - as the HTTP endpoint is. Only enable with `config.allow_query_in_production = true` if you understand the implications.
 
-The refusal is an error response, `isError` over MCP and exit 1 from the CLI: "rails_query is disabled in production for data privacy. Set config.allow_query_in_production = true to override."
+The refusal is an error response, `isError` over MCP and exit 1 from the CLI, and names the environment: "rails_query is disabled in production for data privacy. Set config.allow_query_in_production = true to override."
 
 ---
 
