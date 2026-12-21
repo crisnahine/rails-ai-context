@@ -221,7 +221,7 @@ BUNDLE_GEMS__EXAMPLE__COM: usr7k:Pw9 #T4il
 @ x.yml N86-yaml-dq-then-comment
 BUNDLE_GEMS__EXAMPLE__COM: "usr7k:Pw9T4il" # x
 @ x.yml N87-yaml-dq-uni
-BUNDLE_GEMS__EXAMPLE__COM: "usr7k:Pw9Til"
+BUNDLE_GEMS__EXAMPLE__COM: "usr7k\u003aPw9T4il"
 @ x.yml N88-yaml-sq-dbl
 BUNDLE_GEMS__EXAMPLE__COM: 'usr7k:Pw9''T4il'
 @ x.yml N89-yaml-key-no-space
@@ -335,9 +335,9 @@ env: [ "BUNDLE_GEMS__EXAMPLE__COM=usr7k:Pw9T4il" , "X=1" ]
 @ x.json N125-json-unicode-key
 { "BUNDLE_GEMS__EXAMPLE__COM": "usr7k:Pw9T4il" , "é": "é" }
 @ x.json N126-json-escaped-name
-{ "BUNDLE_GEMS__EXAMPLE__COM": "usr7k:Pw9T4il" }
+{ "BUNDLE\u005fGEMS__EXAMPLE__COM": "usr7k:Pw9T4il" }
 @ x.json N127-json-esc-key-underscore
-{ "BUNDLE_GEMS__EXAMPLE__COM": "usr7k:Pw9T4il" }
+{ "BUNDLE_GEMS__EXAMPLE\u005f_COM": "usr7k:Pw9T4il" }
 @ x.json N128-json-sp-after
 { "BUNDLE_GEMS__EXAMPLE__COM" : "usr7k:Pw9T4il" }
 @ x.json N129-json-line-comment

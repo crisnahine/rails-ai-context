@@ -141,11 +141,12 @@ module RailsAiContext
         # The block says whether a value is no secret; `path` says which formats keep a space in an unquoted value.
         # `opener` says the line before ended in an open call, so a name followed by a comma is an argument.
         def redact(line, path: nil, opener: false, &placeholder)
-          unless line.include?("BUNDLE_") || line.include?("bundle") || line.include?("Bundler") || host_key_hint?(line)
+          text, spans = spelled_names(line)
+          unless spans || line.include?("BUNDLE_") || line.include?("bundle") || line.include?("Bundler") || host_key_hint?(line)
             return [ line, path.to_s.match?(RUBY_FILE) && line.sub(/[ \t]+#.*\z/, "").rstrip.end_with?("(") ? [ :opener ] : nil ]
           end
 
-          text = line.b
+          text ||= line.b
           scanner = StringScanner.new(text)
           kind = kind_of(path)
           edits = []
@@ -203,7 +204,7 @@ module RailsAiContext
           carry ||= statement_carry(text, tail, kind)
           carry ||= [ :follow, CARRY_LINES ] if kind.ruby && tail && tail[1]
           carry ||= [ :opener ] if kind.ruby && text.sub(/[ \t]+#.*\z/, "").rstrip.end_with?("(")
-          [ apply_edits(line, text, edits), carry ]
+          [ spans ? apply_edits(line, line.b, written_edits(spans, edits)) : apply_edits(line, text, edits), carry ]
         end
 
         # A line a previous line's open quote, block scalar, heredoc, header or value hands on: its secret is
@@ -245,9 +246,10 @@ module RailsAiContext
         # `{"name": "BUNDLE_X", "value": "..."}` and its flow-map spellings on one line: every key other than the
         # descriptive ones holds a value that may be the secret.
         def inline_pairs(line, path, &placeholder)
-          return line unless line.include?("BUNDLE_") && (name = line.match(INLINE_NAME)) && credential?(name[:n])
+          text, spans = spelled_names(line)
+          text ||= line.b
+          return line unless text.include?("BUNDLE_") && (name = text.match(INLINE_NAME)) && credential?(name[:n])
 
-          text = line.b
           kind = kind_of(path)
           scanner = StringScanner.new(text)
           state = Quotes.new
@@ -265,18 +267,19 @@ module RailsAiContext
             edits << [ start, word[:stop], word[:replacement] ]
             at = word[:stop]
           end
-          apply_edits(line, text, edits)
+          spans ? apply_edits(line, line.b, written_edits(spans, edits)) : apply_edits(line, text, edits)
         end
 
         # Name and value written as sibling keys of one object (`name: BUNDLE_X` beside `value: ...`, in either
         # order, on one line or several), in JSON, YAML and flow maps.
         def name_value_pairs(lines, path, &placeholder)
-          return lines unless lines.any? { |line| line.include?("BUNDLE_") }
+          names = lines.map { |line| spelled(line) }
+          return lines unless names.any? { |line| line.include?("BUNDLE_") }
 
           grouped = group_ids(lines)
           credential = {}
           grouped.each_with_index do |id, i|
-            named = id && lines[i].match(NAMING_PAIR)
+            named = id && names[i].match(NAMING_PAIR)
             credential[id] = true if named && credential?(named[:n])
           end
           return lines if credential.empty?
@@ -293,6 +296,12 @@ module RailsAiContext
             line, carry = redact_value(line, head.end(0), path: path, column: line[/\A[ \t]*(?:-[ \t]+)?/].size, &placeholder)
             line
           end
+        end
+
+        # The line with each escaped credential name in it decoded, to find the name by; the line itself when it has none.
+        def spelled(line)
+          text, = spelled_names(line)
+          text ? text.force_encoding(line.encoding) : line
         end
 
         private
@@ -1370,12 +1379,14 @@ module RailsAiContext
 end
 
 require_relative "bundler_credentials/fail_closed"
+require_relative "bundler_credentials/escaped_names"
 
 module RailsAiContext
   module Redaction
     module BundlerCredentials
       class << self
         include FailClosed
+        include EscapedNames
       end
     end
   end

@@ -401,7 +401,27 @@ module BundlerCredentialRows
       [ "cmd-setx", "bin/setup.cmd", "setx BUNDLE_GEMS__EXAMPLE__COM usr7k:Pw9T4il",
         "setx BUNDLE_GEMS__EXAMPLE__COM [FILTERED]" ],
       [ "ruby-hash-bare-name", "config/boot.rb", "h = {\n  BUNDLE_JOBS: 4,\n  BUNDLE_GEMS__EXAMPLE__COM: creds,\n}",
-        "h = {\n  BUNDLE_JOBS: 4,\n  BUNDLE_GEMS__EXAMPLE__COM: creds,\n}" ]
+        "h = {\n  BUNDLE_JOBS: 4,\n  BUNDLE_GEMS__EXAMPLE__COM: creds,\n}" ],
+      [ "json-escaped-name", "x.json", "{ \"BUNDLE\\u005fGEMS__EXAMPLE__COM\": \"usr7k:Pw9T4il\" }",
+        "{ \"BUNDLE\\u005fGEMS__EXAMPLE__COM\": \"[FILTERED]\" }" ],
+      [ "json-escaped-host-underscore", "devcontainer.json", "{ \"BUNDLE_GEMS__EXAMPLE\\u005f_COM\": \"usr7k:Pw9T4il\" }",
+        "{ \"BUNDLE_GEMS__EXAMPLE\\u005f_COM\": \"[FILTERED]\" }" ],
+      [ "yaml-escaped-name", "x.yml", "\"BUNDLE\\x5fGEMS__EXAMPLE__COM\": \"usr7k:Pw9T4il\"",
+        "\"BUNDLE\\x5fGEMS__EXAMPLE__COM\": \"[FILTERED]\"" ],
+      [ "json-escaped-host-key", "x.json", "{ \"gems\\u002eexample.com\": \"usr7k:Pw9T4il\" }",
+        "{ \"gems\\u002eexample.com\": \"[FILTERED]\" }" ],
+      [ "json-escaped-name-pair", "x.json", "{\"name\": \"BUNDLE\\u005fGEMS__EXAMPLE__COM\", \"value\": \"usr7k:Pw9T4il\"}",
+        "{\"name\": \"BUNDLE\\u005fGEMS__EXAMPLE__COM\", \"value\": \"[FILTERED]\"}" ],
+      [ "json-escaped-name-pair-lines", "x.json", "{\n  \"name\": \"BUNDLE\\u005fGEMS__EXAMPLE__COM\",\n  \"value\": \"usr7k:Pw9T4il\"\n}",
+        "{\n  \"name\": \"BUNDLE\\u005fGEMS__EXAMPLE__COM\",\n  \"value\": \"[FILTERED]\"\n}" ],
+      [ "json-escaped-name-mapping", "app.json", "{\n  \"BUNDLE\\u005fGEMS__EXAMPLE__COM\": {\n    \"value\": \"usr7k:Pw9 T4il\"\n  }\n}",
+        "{\n  \"BUNDLE\\u005fGEMS__EXAMPLE__COM\": {\n    \"value\": \"[FILTERED]\"\n  }\n}" ],
+      [ "json-escaped-url-exec", "Dockerfile", "RUN [\"bundle\", \"config\", \"set\", \"https:\\/\\/gems.example.com\\/\", \"usr7k:Pw9T4il\"]",
+        "RUN [\"bundle\", \"config\", \"set\", \"https:\\/\\/gems.example.com\\/\", \"[FILTERED]\"]" ],
+      [ "ruby-escaped-name", "config/boot.rb", "ENV[\"BUNDLE\\u{5f}GEMS__EXAMPLE__COM\"] = \"usr7k:Pw9T4il\"",
+        "ENV[\"BUNDLE\\u{5f}GEMS__EXAMPLE__COM\"] = \"[FILTERED]\"" ],
+      [ "json-escaped-setting-kept", "x.json", "{ \"BUNDLE\\u005fJOBS\": \"4\", \"BUNDLE\\u0047EMS__EXAMPLE__COM\": \"$TOKEN\" }",
+        "{ \"BUNDLE\\u005fJOBS\": \"4\", \"BUNDLE\\u0047EMS__EXAMPLE__COM\": \"$TOKEN\" }" ]
   ].freeze
 end
 
@@ -592,7 +612,8 @@ RSpec.describe RailsAiContext::Redaction, "gem server credentials" do
       ->(size) { "BUNDLE_-" * (size / 8) } => 200_000,
       ->(size) { "ENV['BUNDLE_A__B'] = a ||\n" * (size / 24) } => 200_000,
       ->(size) { "RUN bundle config set a.b \\\n# c\n" * (size / 30) } => 200_000,
-      ->(size) { "BUNDLE_A__B=<<X " * (size / 16) } => 150_000
+      ->(size) { "BUNDLE_A__B=<<X " * (size / 16) } => 150_000,
+      ->(size) { %("BUNDLE\\u005fA__B": ) * (size / 20) } => 200_000
     }
     paths = [ "docker-compose.yml", "bin/setup", "config/boot.rb", ".env" ]
     # Eight times the input costs about 8 times the CPU when linear and 64 times when quadratic, on any machine.

@@ -778,7 +778,7 @@ module RailsAiContext
             line, carry = BundlerCredentials.continue(line, carry, path: path) { |literal| placeholder?(literal) }
             next line if carry
           end
-          if (naming = line.match(NAMING_LINE))
+          if (naming = line.match(NAMING_LINE) || BundlerCredentials.spelled(line).match(NAMING_LINE))
             named = { name: naming[:name], indent: naming[:indent].size }
             next line
           end
