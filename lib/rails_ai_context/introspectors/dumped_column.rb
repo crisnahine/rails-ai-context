@@ -104,11 +104,11 @@ module RailsAiContext
       end
 
       # A SQLite default as the adapter reads it (extract_value_from_default, has_default_function?): an expression without its
-      # outer parentheses, and nothing that is no literal, number or function. Rails 7.0 reads a quoted literal with a | in it as one.
+      # outer parentheses, and nothing that is no literal, number or function. Before 7.1.0.rc1 a quoted literal with a | in it reads as one.
       # shortcut: an x'..' blob literal reads as no default, where Rails 7.1 on reads its bytes; decode it if a tool shows one.
       def sqlite_default(text, type, rails_version, scale = nil)
         text = SqlScan.unwrap(text, family: :sqlite)
-        current = RailsVersion.at_least?(rails_version, "7.1")
+        current = RailsVersion.at_least?(rails_version, "7.1.0.rc1")
         if RailsVersion.at_least?(rails_version, "8.1.4") ? text.match?(/\A(?:true|false)\z/i) : RailsVersion.at_least?(rails_version, "8.1") && %w[TRUE FALSE].include?(text)
           sqlite_truth(text, type, scale, rails_version)
         elsif (literal = text.match(current ? /\A(['"])([^|]*)\1\z/m : /\A(['"])(.*)\1\z/m))
@@ -269,13 +269,21 @@ module RailsAiContext
         end
       end
 
-      # MySQL stores a bare literal or number as the value, which reads back as the column's type casts it; one in
-      # parentheses is an expression it keeps.
+      # NOW() and its synonyms, which MySQL stores as CURRENT_TIMESTAMP with the same fraction digits.
+      MYSQL_NOW = /\A(?:NOW\s*\(\s*(?<digits>\d?)\s*\)|(?:CURRENT_TIMESTAMP|LOCALTIME|LOCALTIMESTAMP)(?:\s*\(\s*(?<digits>\d?)\s*\))?)\z/i
+
+      # MySQL stores a bare literal or number as the value, which reads back as the column's type casts it, NULL as no
+      # default, and NOW() as CURRENT_TIMESTAMP, which the adapter reads as the default function; one in parentheses is an
+      # expression it keeps.
       def mysql_value(sql, col)
         case sql
         when /\A'.*'\z/m then SqlScan.unquote(sql, family: :mysql)
         when MYSQL_NUMBER then mysql_number(Regexp.last_match, col)
         when /\A(?:true|false)\z/i then sql.casecmp?("true") ? "1" : "0"
+        when /\ANULL\z/i then NO_DEFAULT
+        when MYSQL_NOW
+          digits = Regexp.last_match(:digits).to_s
+          "-> { #{(digits.empty? ? "CURRENT_TIMESTAMP" : "CURRENT_TIMESTAMP(#{digits})").inspect} }"
         end
       end
 

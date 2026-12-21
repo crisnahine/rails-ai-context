@@ -22,9 +22,10 @@ module RailsAiContext
 
         private
 
+        # A computed name (`namespace ns do`) still scopes the tasks inside it, so it is
+        # kept as [INFERRED] rather than dropped: `db:demo` must not read as `demo`.
         def extract_namespace(node)
           name = extract_first_symbol(node)
-          return if name == RailsAiContext::Confidence::INFERRED
 
           @results << {
             type:       :namespace,

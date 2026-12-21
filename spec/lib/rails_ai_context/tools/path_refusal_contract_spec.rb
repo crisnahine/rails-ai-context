@@ -90,9 +90,10 @@ RSpec.describe "path refusal contract" do
 
   # The lists above are what someone remembered to type. These two are what the
   # code says they have to hold, and they catch different halves: the schema
-  # names the parameters that are paths, and the guard call sites name the
-  # tools that already know they take one - including the two whose parameter
-  # is a name the tool turns into a path, which no parameter name reveals.
+  # names the parameters that are paths, and the refusal sites name the tools
+  # that already know they take one - including the two whose parameter is a
+  # name the tool turns into a path, which no parameter name reveals. A tool
+  # refuses through the shared guard or words the refusal itself, so both count.
   it "covers every tool that takes a path-shaped parameter" do
     path_params = %w[path file files partial]
     takers = RailsAiContext::Server.builtin_tools.select do |tool|
@@ -107,7 +108,7 @@ RSpec.describe "path refusal contract" do
     tools_dir = File.expand_path("../../../../lib/rails_ai_context/tools", __dir__)
     guarding = RailsAiContext::Server.builtin_tools.select do |tool|
       file = File.join(tools_dir, "#{tool.tool_name.sub(/\Arails_/, '')}.rb")
-      File.exist?(file) && File.read(file).include?("refuse_unsafe_paths")
+      File.exist?(file) && File.read(file).match?(/refuse_unsafe_paths|unsafe_path_message|Path not allowed/)
     end
 
     expect(guarding).not_to be_empty

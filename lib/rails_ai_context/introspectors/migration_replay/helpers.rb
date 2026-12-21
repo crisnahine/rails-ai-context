@@ -48,7 +48,9 @@ module RailsAiContext
 
         # A migration's private methods run where up or change call them, and
         # not when only down does; a rescue clause is the exceptional path.
-        def follow_local_methods(tree, entries, wrappers)
+        # down: the line ranges of down blocks (reversible's dir.down), which
+        # run only on rollback, so a call made there is not followed either.
+        def follow_local_methods(tree, entries, wrappers, down: [])
           klass = tree && migration_class(tree)
           return entries unless klass
 
@@ -69,7 +71,7 @@ module RailsAiContext
             own = entries.select { |e| range.cover?(e[:location]) && rescues.none? { |r| r.cover?(e[:location]) } }
             called = calls(def_node).select do |call|
               call.receiver.nil? && local.key?(call.name) && !stack.include?(call.name) &&
-                rescues.none? { |r| r.cover?(call.location.start_line) }
+                (rescues + down).none? { |r| r.cover?(call.location.start_line) }
             end
             items = own.map { |e| [ e[:location], 0, e ] } + called.map { |c| [ c.location.start_line, 1, c ] }
             items.sort_by.with_index { |(line, kind, _), i| [ line, kind, i ] }.each do |_, kind, item|
@@ -107,10 +109,10 @@ module RailsAiContext
           calls(tree).each_with_object([]) do |call, entries|
             next unless call.receiver.nil? && helpers.key?(call.name)
 
-            source = forwarded_source(helpers[call.name], call)
-            if source
+            parsed = forwarded_parse(helpers[call.name], call)
+            if parsed
               listener = { migration: -> { Listeners::MigrationDslListener.new } }
-              SourceIntrospector.walk_source(source, listener)[:migration].each do |entry|
+              SourceIntrospector.walk_dispatch(parsed, listener)[:migration].each do |entry|
                 entries << entry.merge(location: call.location.start_line)
               end
             elsif reaches_schema?(helpers[call.name], helpers)
@@ -191,9 +193,9 @@ module RailsAiContext
           AstWalk.each(node).grep(Prism::CallNode)
         end
 
-        # The helper's one statement with the caller's arguments in place of its
-        # parameters; nil when it is more than that or the arguments do not fit.
-        def forwarded_source(helper, call)
+        # The parse of the helper's one statement with the caller's arguments in place
+        # of its parameters; nil when it is more than that or the arguments do not fit.
+        def forwarded_parse(helper, call)
           statements = helper.body.is_a?(Prism::StatementsNode) ? helper.body.body : []
           return nil unless statements.size == 1
 
@@ -204,7 +206,13 @@ module RailsAiContext
           values = parameter_values(helper.parameters, call)
           return nil unless values
 
-          substitute(inner, values)
+          source = substitute(inner, values)
+          return nil unless source
+
+          # Each call's text is new, so the shared cache would only lose entries to it.
+          # A `key: value` hash put in where a keyword list cannot stand is not Ruby.
+          parsed = RailsAiContext::AstCache.parse_uncached(source)
+          parsed if parsed.success?
         end
 
         # {param name => caller's argument source}, or nil when they do not line up.
@@ -218,7 +226,9 @@ module RailsAiContext
 
           # A copy: the node belongs to the shared parse cache.
           args = (call.arguments&.arguments || []).dup
-          keywords = args.last.is_a?(Prism::KeywordHashNode) ? args.pop.elements : []
+          # Ruby takes a trailing `key: value` as keywords only when the method has some;
+          # else it is one positional Hash, as CallSiteExpansion.bind reads it.
+          keywords = args.last.is_a?(Prism::KeywordHashNode) && params.keywords.any? ? args.pop.elements : []
           return nil if args.any? { |a| a.is_a?(Prism::SplatNode) } || keywords.any? { |e| !e.is_a?(Prism::AssocNode) }
 
           positional = params.requireds + params.optionals

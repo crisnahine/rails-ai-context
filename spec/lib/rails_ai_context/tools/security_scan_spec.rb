@@ -32,7 +32,6 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
     # is not what a reader whose machine already has it needs to do.
     context "when brakeman is on the machine but cannot be run at all" do
       before do
-        described_class.instance_variable_set(:@brakeman_available, nil)
         allow(described_class).to receive(:load_brakeman).and_return(false)
         allow(described_class).to receive(:brakeman_on_machine).and_return("8.0.6")
         allow(described_class).to receive(:run_brakeman_unbundled).and_return([ nil, nil ])
@@ -76,9 +75,6 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
       end
     end
 
-    # One machine, one scanner: the gem is installed, the app's bundle does
-    # not carry it, and the scan runs it from outside the bundle rather than
-    # refusing and pointing at another command.
     context "when the app's lockfile carries brakeman and no run answers" do
       it "says to install the locked gem rather than add it" do
         allow(described_class).to receive(:load_brakeman).and_return(false)
@@ -92,6 +88,9 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
       end
     end
 
+    # One machine, one scanner: the gem is installed, the app's bundle does
+    # not carry it, and the scan runs it from outside the bundle rather than
+    # refusing and pointing at another command.
     context "when brakeman can only be reached outside the app's bundle" do
       let(:report) do
         {
@@ -125,9 +124,16 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
         expect(text).to include("[Medium] app/controllers/admin/users_controller.rb:9")
       end
 
+      # Listed last and in the file that sorts last, so neither brakeman's
+      # order nor the file names put it first: only its confidence does.
       it "sorts them the way the in-process scan does" do
+        report["warnings"] << {
+          "warning_type" => "SQL Injection", "message" => "Possible SQL injection",
+          "file" => "lib/tasks/import.rake", "line" => 12, "confidence" => "High", "code" => nil, "cwe_id" => [ 89 ]
+        }
         text = described_class.call.content.first[:text]
 
+        expect(text.index("SQL Injection")).to be < text.index("Mass Assignment")
         expect(text.index("Mass Assignment")).to be < text.index("Unmaintained Dependency")
       end
 
@@ -341,7 +347,6 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
       def fake_brakeman(body)
         script = File.join(bin_dir, "brakeman")
         File.write(script, body)
-        described_class.instance_variable_set(:@brakeman_available, nil)
         allow(described_class).to receive(:load_brakeman).and_return(false)
         allow(described_class).to receive(:brakeman_on_machine).and_return("8.0.6")
         allow(described_class).to receive(:brakeman_command).and_return([ RbConfig.ruby, script ])
@@ -596,8 +601,18 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
         scan_outside
         text = described_class.call(files: [ "app/models/user.rb", long ]).content.first[:text]
 
-        expect(text).to start_with("No security warnings found in app/models/user.rb, #{shortened}. (1 check run: SQL)")
+        expect(text).to start_with("No security warnings found in app/models/user.rb. (1 check run: SQL)")
+        expect(text).to include("File(s) not found, not scanned: #{shortened}.")
         expect(text.length).to be < 400
+      end
+
+      # A typo next to a real file was named as scanned and clean.
+      it "names a missing file next to a real one as not scanned" do
+        scan_outside
+        text = described_class.call(files: [ "app/models/user.rb", "app/models/usr.rb" ]).content.first[:text]
+
+        expect(text).to start_with("No security warnings found in app/models/user.rb. (1 check run: SQL)")
+        expect(text).to include("File(s) not found, not scanned: app/models/usr.rb.")
       end
 
       it "shortens a check brakeman says it cannot find" do
@@ -644,7 +659,6 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
 
     context "when brakeman is nowhere on the machine" do
       before do
-        described_class.instance_variable_set(:@brakeman_available, nil)
         allow(described_class).to receive(:load_brakeman).and_return(false)
         allow(described_class).to receive(:brakeman_on_machine).and_return(nil)
       end
@@ -660,7 +674,6 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
     # The memo was one process-wide boolean, so whichever tier answered first
     # decided for every later call in the process.
     it "does not reuse one tier's availability answer for the other" do
-      described_class.instance_variable_set(:@brakeman_available, nil)
       allow(described_class).to receive(:load_brakeman).and_return(false, true)
       allow(described_class).to receive(:brakeman_on_machine).and_return(nil)
       allow(RailsAiContext).to receive(:static_tier?).and_return(false, true)
@@ -687,11 +700,9 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
           file: mock_file,
           line: 15,
           message: "Possible SQL injection near line 15",
-          code: double(to_s: 'User.where("name = #{params[:name]}")'),
-          format_code: 'User.where("name = #{params[:name]}")',
+          code: 'User.where("name = #{params[:name]}")',
           cwe_id: [ 89 ],
-          link: "https://brakemanscanner.org/docs/warning_types/sql_injection/",
-          check_name: "CheckSQL"
+          link: "https://brakemanscanner.org/docs/warning_types/sql_injection/"
         )
       end
 
@@ -705,10 +716,8 @@ RSpec.describe RailsAiContext::Tools::SecurityScan do
           line: 42,
           message: "Unescaped model attribute near line 42",
           code: nil,
-          format_code: nil,
           cwe_id: [ 79 ],
-          link: "https://brakemanscanner.org/docs/warning_types/cross-site_scripting/",
-          check_name: "CheckXSS"
+          link: "https://brakemanscanner.org/docs/warning_types/cross-site_scripting/"
         )
       end
 

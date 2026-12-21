@@ -9,7 +9,8 @@ require "fileutils"
 RSpec.describe RailsAiContext::Tools::GetModelDetails do
   before { described_class.reset_cache! }
 
-  def details_for(model, files)
+  # Columns, when given, are the users table's string columns in the schema.
+  def details_for(model, files, columns = nil)
     Dir.mktmpdir do |dir|
       files.each do |name, source|
         path = File.join(dir, "app", "models", name)
@@ -17,7 +18,9 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         File.write(path, source)
       end
       models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-      allow(described_class).to receive(:cached_context).and_return({ models: models })
+      context = { models: models }
+      context[:schema] = { tables: { "users" => { columns: columns.map { |c| { name: c, type: "string" } } } } } if columns
+      allow(described_class).to receive(:cached_context).and_return(context)
       described_class.call(model: model).content.first[:text]
     end
   end
@@ -153,9 +156,7 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     it "reads required: false as optional and query_constraints: as the foreign key" do
-      details_for("Profile", files)
-
-      profile = described_class.call(model: "Profile").content.first[:text]
+      profile = details_for("Profile", files)
       ticket = described_class.call(model: "Ticket").content.first[:text]
 
       expect(profile).to include("- `belongs_to` **user** [optional] (fk: user_id)")
@@ -362,22 +363,8 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   end
 
   describe "ignored_columns" do
-    def details_with_schema(model, files, columns)
-      Dir.mktmpdir do |dir|
-        files.each do |name, source|
-          path = File.join(dir, "app", "models", name)
-          FileUtils.mkdir_p(File.dirname(path))
-          File.write(path, source)
-        end
-        models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-        schema = { tables: { "users" => { columns: columns.map { |c| { name: c, type: "string" } } } } }
-        allow(described_class).to receive(:cached_context).and_return({ models: models, schema: schema })
-        described_class.call(model: model).content.first[:text]
-      end
-    end
-
     it "leaves an ignored column out of Columns and says the model drops it" do
-      text = details_with_schema("User", { "user.rb" => <<~RUBY }, %w[name legacy_col])
+      text = details_for("User", { "user.rb" => <<~RUBY }, %w[name legacy_col])
         class User < ApplicationRecord
           self.ignored_columns += ["legacy_col"]
         end
@@ -393,14 +380,14 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         "application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  self.ignored_columns = %w[old]\nend\n",
         "user.rb" => "class User < ApplicationRecord\n  self.ignored_columns += %i[legacy_col]\nend\n"
       }
-      text = details_with_schema("User", files, %w[name old legacy_col])
+      text = details_for("User", files, %w[name old legacy_col])
 
       expect(text).to include("**Ignored columns:** `old`, `legacy_col`")
       expect(text).not_to include("- **old**")
     end
 
     it "says when the ignored list is computed" do
-      text = details_with_schema("User", { "user.rb" => <<~RUBY }, %w[name legacy_col])
+      text = details_for("User", { "user.rb" => <<~RUBY }, %w[name legacy_col])
         class User < ApplicationRecord
           self.ignored_columns = LEGACY
           self.ignored_columns +=

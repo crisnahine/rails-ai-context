@@ -906,7 +906,7 @@ class RailsAiContextCLI < Thor
         next unless ai_tools.include?(tool.key)
 
         # The MCP config is this folder's, so it leaves the per-app list.
-        files = context_files ? "#{tool.files_label(mcp: false)} in each app" : "no context files"
+        files = context_files ? "#{tool.files} in each app" : "no context files"
         # A committed plugin serves where no server was written, and the app's own .mcp.json its own sessions.
         if tool_mode == :mcp
           served = held.include?(tool.key) ? plugin_label(plugin_off) : "#{tool.mcp_config_paths.join(' and ')} #{where}"
@@ -980,7 +980,7 @@ class RailsAiContextCLI < Thor
       $stderr.puts "Your setup:"
       ::RailsAiContext::Install::AiTool.all.each do |tool|
         next unless ai_tools.include?(tool.key)
-        files = context_files ? tool.files_label(mcp: tool_mode == :mcp) : "MCP config only"
+        files = context_files ? tool.files : "MCP config only"
         files = context_files ? "#{plugin_label(plugin_off)}; #{files}" : plugin_label(plugin_off) if held.include?(tool.key)
         $stderr.puts "  #{tool.name.ljust(16)} -> #{files}"
       end
@@ -989,11 +989,9 @@ class RailsAiContextCLI < Thor
         $stderr.puts "  Left alone on purpose: CLAUDE.md, AGENTS.md, the rules directories and .ai-context.json."
       end
       # Set up through --app-path from elsewhere, the commands name the app
-      # the same way, or they would read the folder they are run in.
-      result = @app_root_result
-      typed = @app_path_override || options[:app_path]
-      binary = "rails-ai-context"
-      binary = app_root.command_line([ "rails-ai-context", "--app-path", app_root.option_path(typed) ]) if result&.explicit && typed && result.root != result.cwd
+      # the same way, or they would read the folder they are run in; typed
+      # under bundle exec, they say so, as own_command does.
+      binary = own_command
       $stderr.puts ""
       # Counted first: loading the gem for the notes would make the count the booted server's.
       tools, notes = served_tool_count_and_notes

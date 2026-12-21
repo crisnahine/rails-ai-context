@@ -9,12 +9,12 @@ RSpec.describe RailsAiContext::ChangeWatch do
     it "has Listen ignore only the node_modules and bundles inside a declared root, which no look reads" do
       Dir.mktmpdir do |dir|
         root = File.realpath(dir)
-        {
+        write_files(root, {
           "config/application.rb" => "module Shop\n  class Application < Rails::Application\n    config.autoload_paths << \"\#{root}/frontend\"\n" \
                                      "    config.autoload_paths << \"\#{root}/lib_static\"\n  end\nend\n",
           "frontend/thing.rb" => "module Thing\nend\n", "frontend/node_modules/pkg/lib/k.rb" => "module K\nend\n",
           "frontend/widgets/tmp/t.rb" => "module T\nend\n", "lib_static/generated/g.rb" => "module G\nend\n", "app/models/post.rb" => "class Post\nend\n"
-        }.each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+        })
         RailsAiContext.configuration.excluded_paths |= [ "lib_static/generated" ]
         listen = Module.new
         listen.define_singleton_method(:to) { |*_dirs, **_options, &_block| }
@@ -40,11 +40,11 @@ RSpec.describe RailsAiContext::ChangeWatch do
     it "watches, and goes stale on, a log folder in app/models when the app also declares app/models, and ignores an app/* node_modules" do
       Dir.mktmpdir do |dir|
         root = File.realpath(dir)
-        {
+        write_files(root, {
           "config/application.rb" => "module Shop\n  class Application < Rails::Application\n    config.autoload_paths << \"\#{config.root}/app/models\"\n  end\nend\n",
           "app/models/post.rb" => "class Post\nend\n", "app/models/log/entry.rb" => "module Log\n  class Entry\n  end\nend\n",
           "app/services/node_modules/pkg/k.rb" => "module K\nend\n"
-        }.each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+        })
         app = Struct.new(:root).new(Pathname.new(root))
         mark = RailsAiContext::RunCache.around { RailsAiContext::Fingerprinter.mark(app) }
         listen = Module.new

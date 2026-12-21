@@ -52,7 +52,7 @@ module RailsAiContext
       Read = Struct.new(:found, :ranks, :defs, :outer)
       # A module a walk reached, with the class methods it gives (`module_defs`). Added at `at` ([line, order]), or
       # within each run of the code `added` names (`added_in`); an every-model module at the outermost rank.
-      Mixin = Struct.new(:label, :macro, :defs, :added, :at, :every)
+      Mixin = Struct.new(:label, :defs, :added, :at, :every)
       Reached = Struct.new(:included, :blocks, :mixins)
       # Each pass can reach one more module added inside a body, and a walk reads MAX_DEPTH levels;
       # one more pass shows nothing changed.
@@ -303,9 +303,7 @@ module RailsAiContext
       end
 
       # The names of every class method the class files and the modules the walks reached define.
-      def defined_names
-        (read.defs + @walks.each_value.flat_map { |walk| walk.mixins.each_value.flat_map { |mixin| mixin.defs.values.flatten } }).to_set(&:name)
-      end
+      def defined_names = defs_by_name.keys.to_set
 
       # Every call the classes may make, by name. Resolving one needs every walk,
       # so a body is read for any call of its name.
@@ -480,11 +478,11 @@ module RailsAiContext
         @providers = []
         inside = @walks.each_value.any? { |walk| walk.mixins.each_value.any? { |mixin| mixin.added&.first == :body } }
         PASSES.times do
-          # Cleared so each pass rereads them against the new providers.
-          @chains = {}
+          # Cleared so each pass rereads where code runs against the last pass's running sites.
           @events = {}
           @first = {}
           @providers = providers
+          # A chain is read off the providers alone, so it is reread once they change.
           @chains = {}
           running = running_sites
           signature = [ @providers.map { |provider| [ provider.rank, provider.group, provider.at, provider.defs.values.map(&:key) ] },
@@ -534,10 +532,12 @@ module RailsAiContext
         end
       end
 
-      def defs_named(name)
+      def defs_named(name) = defs_by_name.fetch(name, [])
+
+      # Every class method the class files and the modules the walks reached define, by name.
+      def defs_by_name
         @defs_named ||= (read.defs + @walks.each_value.flat_map { |walk| walk.mixins.each_value.flat_map { |mixin| mixin.defs.values.flatten } })
                         .group_by(&:name)
-        @defs_named.fetch(name, [])
       end
 
       def root(site) = Relayed.root(site)
@@ -1035,6 +1035,7 @@ module RailsAiContext
     # `entry` with every line it carries mapped through the block.
     def moved(entry)
       moved = entry.merge(location: yield(entry[:location]))
+      moved[:end_location] = yield(entry[:end_location]) if entry[:end_location].is_a?(Integer)
       moved[:proc_lines] = entry[:proc_lines].map { |line| yield(line) } if entry[:proc_lines].is_a?(Array)
       moved
     end

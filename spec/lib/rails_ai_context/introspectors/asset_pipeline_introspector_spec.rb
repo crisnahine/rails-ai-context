@@ -118,6 +118,39 @@ RSpec.describe RailsAiContext::Introspectors::AssetPipelineIntrospector do
       expect(introspect(lock).send(:detect_pipeline)).to eq("propshaft")
     end
 
+    it "does not report sprockets that another gem pulls in when the app loads no sprockets-rails" do
+      File.write(File.join(@root, "Gemfile"), "gem \"rails\"\ngem \"foo\"\n")
+      lock = <<~LOCK
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            foo (1.0)
+              sprockets
+            rails (7.1.0)
+            sprockets (4.2.1)
+
+        DEPENDENCIES
+          foo
+          rails
+      LOCK
+      expect(introspect(lock).send(:detect_pipeline)).to eq("none")
+    end
+
+    it "reports sprockets when the app declares sprockets-rails" do
+      lock = <<~LOCK
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            sprockets (4.2.1)
+            sprockets-rails (3.5.2)
+              sprockets
+
+        DEPENDENCIES
+          sprockets-rails
+      LOCK
+      expect(introspect(lock).send(:detect_pipeline)).to eq("sprockets")
+    end
+
     it "reports tailwindcss from the GIT section" do
       lock = <<~LOCK
         GIT
@@ -163,6 +196,11 @@ RSpec.describe RailsAiContext::Introspectors::AssetPipelineIntrospector do
     it "reports tailwindcss reached through a scoped plugin package" do
       pkg = { "devDependencies" => { "@tailwindcss/vite" => "^4.0.0" } }
       expect(introspect(pkg).send(:detect_css_framework)).to eq("tailwindcss")
+    end
+
+    it "reads the CSS framework from package.json when the app has no Gemfile.lock" do
+      File.write(File.join(@root, "package.json"), JSON.generate("devDependencies" => { "tailwindcss" => "^4.0.0" }))
+      expect(described_class.css_framework(@root)).to eq("tailwindcss")
     end
 
     it "reports a dependency named outright" do

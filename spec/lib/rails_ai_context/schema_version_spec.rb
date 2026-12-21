@@ -72,6 +72,18 @@ RSpec.describe RailsAiContext::SchemaVersion do
       end
     end
 
+    it "does not take a leftover schema.rb's version when the configured structure.sql records none" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "config"))
+        FileUtils.mkdir_p(File.join(root, "db"))
+        File.write(File.join(root, "config/application.rb"), "module A\n  class Application < Rails::Application\n    config.active_record.schema_format = :sql\n  end\nend\n")
+        File.write(File.join(root, "db/structure.sql"), "CREATE TABLE public.products (\n    id bigint NOT NULL\n);\n")
+        File.write(File.join(root, "db/schema.rb"), "ActiveRecord::Schema[7.1].define(version: 2020_01_01_000000) do\nend\n")
+
+        expect(described_class.current(root)).to be_nil
+      end
+    end
+
     it "reads the version from the define call, not from a comment above it" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "db"))

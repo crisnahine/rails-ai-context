@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::ConfigAssignmentListener do
   def assignments(source, *roots)
@@ -140,7 +139,7 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::ConfigAssignmentListene
     expect(results.map { |r| [ r[:path], r[:value] ] }).to eq([ [ [ :table_name_prefix ], "ce_" ], [ [ :table_name_suffix ], "_ce" ], [ [ :pluralize_table_names ], false ] ])
   end
 
-  it "reads the hook's block param and a ::ActiveSupport receiver as the hook's root" do
+  it "binds only the hook's own block param as its root: not a nested block's param of the same name, nor self when the hook yields" do
     source = <<~RUBY
       ::ActiveSupport.on_load(:active_record) do |base|
         base.table_name_prefix = "op_"
@@ -166,6 +165,59 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::ConfigAssignmentListene
     results = assignments(source, "Apartment.configure")
 
     expect(results.map { |r| r[:path] }).to eq([ [ :excluded_models ], [ :tenant_names ] ])
+  end
+
+  it "names the branch of an assignment under a case arm, an elsif or nested ifs" do
+    results = assignments(<<~RUBY)
+      case ENV["CACHE"]
+      when "redis" then config.cache_store = :redis_cache_store
+      else config.cache_store = :null_store
+      end
+      if Rails.env.local?
+        if ENV["X"]
+          config.x = 1
+        end
+      elsif ENV["Y"]
+        config.x = 2
+      end
+    RUBY
+
+    expect(results.map { |r| r[:condition] }).to eq([
+      "when ENV[\"CACHE\"] is \"redis\"", "when ENV[\"CACHE\"] is none of \"redis\"",
+      "if Rails.env.local? and if ENV[\"X\"]", "unless Rails.env.local? and if ENV[\"Y\"]"
+    ])
+  end
+
+  it "marks an assignment in the else of an if or unless with the arm it is the else of, and no other" do
+    results = assignments(<<~RUBY)
+      if a
+        unless b
+          config.x = 1
+        else
+          config.x = 2
+        end
+      end
+      if e
+        config.w = 1
+      elsif f
+        config.w = 2
+      else
+        config.w = 3
+      end
+      config.y = 1 unless c
+      config.y = 2 if c
+      case d
+      when 1 then config.z = 1
+      else config.z = 2
+      end
+    RUBY
+
+    expect(results.map { |r| [ r[:condition], r[:else_of] ] }).to eq([
+      [ "if a and unless b", nil ], [ "if a and if b", nil ],
+      [ "if e", nil ], [ "unless e and if f", nil ], [ "unless e and unless f", "unless e and if f" ],
+      [ "unless c", nil ], [ "if c", nil ],
+      [ "when d is 1", nil ], [ "when d is none of 1", nil ]
+    ])
   end
 
   it "reads a nested config assignment" do

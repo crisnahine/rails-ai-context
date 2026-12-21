@@ -10,6 +10,9 @@ module RailsAiContext
     # Keys that require symbol conversion (string → symbol or array of symbols)
     SYMBOL_KEYS = %i[tool_mode preset context_mode].freeze
 
+    # The most rows rails_query returns, whatever limit a call or query_row_limit asks for.
+    QUERY_ROW_CAP = 1000
+
     CONTEXT_MODES = %i[compact full].freeze
     TOOL_MODES = %i[mcp cli].freeze
     SYMBOL_ARRAY_KEYS = %i[ai_tools introspectors].freeze
@@ -58,6 +61,17 @@ module RailsAiContext
 
     # The lists that keep a file or tool out of reach, the YAML's entries kept beside the code's so no tier serves what another withholds.
     UNION_KEYS = %i[sensitive_patterns excluded_paths skip_tools].freeze
+
+    # The default of query_redacted_columns, here so a Configuration builds with no other part of the gem loaded.
+    DEFAULT_REDACTED_COLUMNS = %w[
+      password_digest encrypted_password password_hash
+      reset_password_token confirmation_token unlock_token
+      otp_secret session_data secret_key
+      api_key api_secret access_token refresh_token jti
+    ].freeze
+
+    # A block in these runs before .rails-ai-context.yml is read, and a key it assigns keeps the YAML off that key.
+    BEFORE_YAML = %r{\Aconfig/(?:application|environments/[^/]+)\.rb\z}
 
     # Load configuration from a YAML file, applying values to `config`.
     # Only keys present in the YAML are set; absent keys keep their defaults.
@@ -276,8 +290,13 @@ module RailsAiContext
       RailsAiContext::VERSION
     end
 
-    # Which introspectors to run
-    attr_accessor :introspectors
+    # Which introspectors to run. A name named twice runs once: `introspectors +=`
+    # on top of a preset that already holds it would otherwise run it twice.
+    attr_reader :introspectors
+
+    def introspectors=(value)
+      @introspectors = value.is_a?(Array) ? value.uniq : value
+    end
 
     # Paths to exclude from code search
     attr_accessor :excluded_paths
@@ -323,7 +342,8 @@ module RailsAiContext
     # Max characters for any single MCP tool response (safety net)
     attr_reader :max_tool_response_chars
 
-    # Live reload: auto-invalidate MCP tool caches on file changes
+    # Live reload: tell connected clients when files change, so they re-query.
+    # Answers follow edits either way: each tool call checks the files first.
     # :auto (default) - enable if `listen` gem is available, say so on stderr otherwise
     # true  - enable, raise if `listen` gem is missing
     # false - disable entirely
@@ -371,7 +391,7 @@ module RailsAiContext
     attr_reader :max_schema_file_size     # schema.rb / structure.sql parse limit (default: 10MB)
     # Doctor thresholds, not read caps: the view tools do not stop at them.
     attr_reader :max_view_total_size      # Size of app/views doctor warns past (default: 10MB)
-    attr_reader :max_view_file_size       # Accepted and stored; no check reads it (default: 1MB)
+    attr_reader :max_view_file_size       # Accepted so older configs load; nothing reads it, and new ones are not offered it
     attr_reader :max_search_results       # Max lines a search may emit, matches and context together (default: 200)
     attr_reader :max_validate_files       # Max files per validate call (default: 50)
 
@@ -472,7 +492,7 @@ module RailsAiContext
 
     # Database query tool settings (rails_query)
     attr_reader :query_timeout                # Statement timeout in seconds, a positive number (default: 5)
-    attr_reader :query_row_limit              # Max rows returned (default: 100, hard cap: 1000)
+    attr_reader :query_row_limit              # Max rows returned (default: 100, hard cap: QUERY_ROW_CAP)
     attr_accessor :query_redacted_columns     # Column names a query may not reference, redacted in output
     attr_accessor :query_allowed_columns      # Column names to exempt from the built-in sensitive list
     attr_accessor :allow_query_in_production  # Allow rails_query outside development and test (default: false)
@@ -553,7 +573,7 @@ module RailsAiContext
       @extra_app_paths          = []
       @query_timeout            = 5
       @query_row_limit          = 100
-      @query_redacted_columns   = SecretColumns::DEFAULT_REDACTED_COLUMNS.dup
+      @query_redacted_columns   = DEFAULT_REDACTED_COLUMNS.dup
       @query_allowed_columns    = []
       @allow_query_in_production = false
       @log_lines                = 50
@@ -575,6 +595,11 @@ module RailsAiContext
     # meant a configured skip silently kept the tool.
     def skip_tools=(value)
       @skip_tools = self.class.names(value, :skip_tools).map(&:to_s)
+    end
+
+    # The names to compare against: `config.skip_tools << :name` reaches the list without the writer.
+    def skipped_tool_names
+      skip_tools.map(&:to_s).uniq
     end
 
     # A YAML file can only carry strings, and an invalid one would otherwise
@@ -602,24 +627,6 @@ module RailsAiContext
       @http_port = value
     end
 
-    def cache_ttl=(value)
-      value = self.class.integer(value, :cache_ttl)
-      raise ArgumentError, "cache_ttl must be positive (got #{self.class.shown(value)})" unless value > 0
-      @cache_ttl = value
-    end
-
-    def claude_max_lines=(value)
-      value = self.class.integer(value, :claude_max_lines)
-      raise ArgumentError, "claude_max_lines must be positive (got #{self.class.shown(value)})" unless value > 0
-      @claude_max_lines = value
-    end
-
-    def max_tool_response_chars=(value)
-      value = self.class.integer(value, :max_tool_response_chars)
-      raise ArgumentError, "max_tool_response_chars must be positive (got #{self.class.shown(value)})" unless value > 0
-      @max_tool_response_chars = value
-    end
-
     # A fraction of a second is kept as given: each database family rounds it up to the least it can bound.
     def query_timeout=(value)
       number = self.class.number(value)
@@ -632,7 +639,9 @@ module RailsAiContext
 
     def query_row_limit=(value)
       value = self.class.integer(value, :query_row_limit)
-      raise ArgumentError, "query_row_limit must be between 1 and 1000 (got #{self.class.shown(value)})" unless value.between?(1, 1000)
+      unless value.between?(1, QUERY_ROW_CAP)
+        raise ArgumentError, "query_row_limit must be between 1 and #{QUERY_ROW_CAP} (got #{self.class.shown(value)})"
+      end
       @query_row_limit = value
     end
 

@@ -9,9 +9,15 @@ RSpec.describe RailsAiContext::FixtureKeys do
   end
 
   # ActiveRecord drops both, so `users(:DEFAULTS)` raises "No fixture named".
-  it "does not read the DEFAULTS anchor or an underscored key as one" do
+  it "does not read the DEFAULTS anchor or the _fixture key as one" do
     expect(described_class.name?("DEFAULTS")).to be(false)
     expect(described_class.name?("_fixture")).to be(false)
+  end
+
+  # ActiveRecord drops only the exact _fixture key, so `users(:_admin)` loads.
+  it "reads another key that starts with an underscore as a fixture name, as parse does" do
+    expect(described_class.name?("_admin")).to be(true)
+    expect(described_class.parse("_admin:\n  name: a\n").keys).to eq(%w[_admin])
   end
 
   # Rails renders ERB first, so `row_<%= i %>` loads as row_0, row_1 and so on.

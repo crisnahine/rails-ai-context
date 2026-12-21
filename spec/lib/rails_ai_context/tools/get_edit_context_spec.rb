@@ -3,6 +3,8 @@
 require "spec_helper"
 
 RSpec.describe RailsAiContext::Tools::GetEditContext do
+  before { described_class.reset_cache! }
+
   # A locale file gets only credential formats filtered, so the rules come from the file's name on
   # disk, which SafePath resolves; a case-insensitive disk opens it under the caller's spelling too.
   describe "a path typed in another spelling" do
@@ -100,7 +102,6 @@ RSpec.describe RailsAiContext::Tools::GetEditContext do
       end
     end
   end
-  before { described_class.reset_cache! }
 
   it "takes the method holding a match in a Ruby file that does not end in .rb" do
     Dir.mktmpdir do |root|
@@ -138,8 +139,8 @@ RSpec.describe RailsAiContext::Tools::GetEditContext do
       result = described_class.call(file: "app/models/user.rb", near: "has_many")
       text = result.content.first[:text]
       expect(text).to be_a(String)
-      expect(text).to include("app/models/user.rb")
-      expect(text).to include("has_many")
+      expect(text).to include("# app/models/user.rb (lines 1-9 of 13)")
+      expect(text).to include("   4    has_many :posts")
     end
 
     it "shows line numbers in the output" do
@@ -152,14 +153,8 @@ RSpec.describe RailsAiContext::Tools::GetEditContext do
     it "expands to full method when near matches a def" do
       result = described_class.call(file: "app/controllers/posts_controller.rb", near: "def create")
       text = result.content.first[:text]
-      expect(text).to include("def create")
-      expect(text).to include("post_params")
-    end
-
-    it "returns error when file is not found" do
-      result = described_class.call(file: "app/models/nonexistent.rb", near: "anything")
-      text = result.content.first[:text]
-      expect(text).to include("File not found")
+      expect(text).to include("# app/controllers/posts_controller.rb (lines 17-29 of 53)")
+      expect(text).to include("  17    def create\n  18      @post = Post.new(post_params)")
     end
 
     # The example path was built from the caller's own name, so it handed
@@ -175,6 +170,12 @@ RSpec.describe RailsAiContext::Tools::GetEditContext do
       text = result.content.first[:text]
       expect(text).to include("not found")
       expect(text).to include("Available methods")
+    end
+
+    it "answers a call with neither near nor line as an error" do
+      result = described_class.call(file: "app/models/user.rb")
+      expect(result.error?).to be(true)
+      expect(result.content.first[:text]).to include("`near` or `line` parameter is required")
     end
 
     it "blocks access to sensitive files" do
@@ -336,10 +337,8 @@ RSpec.describe RailsAiContext::Tools::GetEditContext do
     it "respects custom context_lines parameter" do
       result = described_class.call(file: "app/models/user.rb", near: "scope :active", context_lines: 1)
       text = result.content.first[:text]
-      expect(text).to include("scope")
-      # With context_lines: 1, output should be relatively short
-      code_lines = text.scan(/^\s*\d+\s+/).size
-      expect(code_lines).to be <= 10
+      # scope :active is line 11: one line either side, where the default of 5 shows 6-13.
+      expect(text).to include("# app/models/user.rb (lines 10-12 of 13)")
     end
   end
 end

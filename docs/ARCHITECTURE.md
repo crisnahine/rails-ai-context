@@ -26,7 +26,7 @@ graph TD
         subgraph engine["Introspection Engine"]
             direction LR
             I["Introspectors\n40 modules\nPresets\nCached"]
-            AST["AST Engine\nPrism\n47 listeners\nConfidence tags"]
+            AST["AST Engine\nPrism\n51 listeners\nConfidence tags"]
             H["Hydration Layer\nSchema hints\ninjected into\ntool responses"]
         end
 
@@ -104,7 +104,7 @@ flowchart LR
 40 modules that extract structured data from your Rails app. Each introspector:
 
 - Subclasses `Introspectors::Base`, which holds the `app` handle and its `root`
-- Returns a Hash, and raises on failure: `Introspector#call` turns a raised section into `{ error: msg }` and logs a warning, so one broken section costs only itself
+- Returns a Hash, and raises on failure: `Introspector#call` turns a raised section into `{ error: msg }` and logs a warning, so one broken section costs only itself. A collector that rescues its own error keeps the rest of the section and lands in `_warnings` with its name ([ADR 0015](adr/0015-a-failed-collector-is-a-warning.md))
 - Is registered in `INTROSPECTOR_MAP` with a symbol key
 - Belongs to one or both presets (`:standard`, `:full`)
 - Results are cached with TTL + fingerprint invalidation
@@ -166,7 +166,7 @@ Built on the official `mcp` Ruby SDK:
 - **Tools**: all active tools (builtin + custom − skip_tools)
 - **Resources**: 9 static resources + 5 dynamic VFS resource templates
 - **Instrumentation**: bridges to `ActiveSupport::Notifications`
-- **Live Reload**: watches files, invalidates caches, notifies clients
+- **Live Reload**: watches files and notifies clients; it drops no cache (each call checks the files itself, see [Caching](#caching))
 
 ### VFS (`lib/rails_ai_context/vfs.rb`)
 
@@ -210,7 +210,7 @@ Result: controller and view tools automatically include relevant schema informat
 | `JsonSerializer` | `.ai-context.json` |
 | `MarkdownSerializer` | The full-mode root file |
 | `CompactSerializerHelper` | The compact root file's sections |
-| `RuleScope` | When a rules file loads (every session, by path, or on request), written as each AI tool's frontmatter |
+| `RuleScope` | When a rules file loads (every session or by path), written as each AI tool's frontmatter |
 | `Budget` | Every size rule: the bytes per kind of file, the 240-character list line, and how many of each list a file names |
 | `ModelSection` | The model list, rendered once at the density its file takes |
 | `StackSections` | The header, gems, architecture and global before_actions, each rendered once at the density its file takes |
@@ -271,6 +271,7 @@ SHA256-based change detection:
 | Gem | Purpose | Required? |
 |:----|:--------|:----------|
 | `mcp` | MCP SDK - server, tools, transports | Yes |
+| `railties` | Rails integration (Railtie, engine, generators, rake tasks); sets the supported Rails range | Yes |
 | `prism` | AST parsing (stdlib in Ruby 3.3+) | Yes |
 | `concurrent-ruby` | Thread-safe caches | Yes |
 | `zeitwerk` | Autoloading | Yes |

@@ -143,6 +143,11 @@ RSpec.describe RailsAiContext::Introspectors::DumpedColumn do
     [ :mysql, { type: "integer", default_sql: "2.5" }, { type: "integer", default: "3" } ],
     [ :mysql, { type: "integer", limit: 8, default_sql: "-2.5e0" }, { type: "bigint", default: "-2" } ],
     [ :mysql, { type: "boolean", default_sql: "0.5e0" }, { type: "boolean", default: "false" } ],
+    # MySQL stores NOW() and its synonyms as CURRENT_TIMESTAMP, and NULL as no default (SHOW CREATE TABLE).
+    [ :mysql, { type: "datetime", default_sql: "NOW()" }, { type: "datetime", default: '-> { "CURRENT_TIMESTAMP" }' } ],
+    [ :mysql, { type: "datetime", default_sql: "now(6)" }, { type: "datetime", default: '-> { "CURRENT_TIMESTAMP(6)" }' } ],
+    [ :mysql, { type: "datetime", default_sql: "LOCALTIMESTAMP" }, { type: "datetime", default: '-> { "CURRENT_TIMESTAMP" }' } ],
+    [ :mysql, { type: "string", default_sql: "NULL" }, { type: "string" } ],
     [ :sqlite, { type: "integer", limit: 8 }, { type: "integer", limit: 8 } ],
     [ :sqlite, { type: "string", limit: 255 }, { type: "string", limit: 255 } ],
     [ :sqlite, { type: "text", limit: 70000 }, { type: "text", limit: 70000 } ],
@@ -161,14 +166,13 @@ RSpec.describe RailsAiContext::Introspectors::DumpedColumn do
 
   it "reads each column it writes back as itself, so a later statement can write it again" do
     ROWS.each do |family, declared, expected|
-      again = expected.except(:default).merge(expected.key?(:default) ? { default: expected[:default] } : {})
-      expect(dumped(again, family)).to eq(expected), "#{family} #{declared.inspect}"
+      expect(dumped(expected, family)).to eq(expected), "#{family} #{declared.inspect}"
     end
   end
 
   # [family, Rails version, declared, the column that version's schema.rb shows]
   [
-    # PostgreSQL's real reads as limit 24 from 7.2.2.1 (postgresql_adapter.rb:655); 7.1 reads it as the bare float.
+    # PostgreSQL's real reads as limit 24 from 7.2.2 (postgresql_adapter.rb:655); 7.1 reads it as the bare float.
     [ :postgresql, "7.1.5", { sql_type: "real" }, { type: "float" } ],
     [ :postgresql, "7.2.2", { sql_type: "real" }, { type: "float", limit: 24 } ],
     [ :postgresql, "7.1.5", { type: "float", limit: 24 }, { type: "float" } ],
@@ -176,8 +180,10 @@ RSpec.describe RailsAiContext::Introspectors::DumpedColumn do
     [ :sqlite, "8.1.4", { sql_type: "boolean", stored_default: "TRUE" }, { type: "boolean", default: "true" } ],
     [ :sqlite, "8.1.0", { sql_type: "integer", stored_default: "TRUE" }, { type: "integer", default: "0" } ],
     [ :sqlite, "7.1.5", { sql_type: "boolean", stored_default: "TRUE" }, { type: "boolean" } ],
-    # Rails 7.0 reads a quoted SQLite literal holding a | as one; 7.1 on as no default.
+    # Rails 7.0 and 7.1.0.beta1 read a quoted SQLite literal holding a | as one; 7.1.0.rc1 on as no default.
     [ :sqlite, "7.0.8", { sql_type: "varchar", stored_default: "'a|b'" }, { type: "string", default: "a|b" } ],
+    [ :sqlite, "7.1.0.beta1", { sql_type: "varchar", stored_default: "'a|b'" }, { type: "string", default: "a|b" } ],
+    [ :sqlite, "7.1.0.rc1", { sql_type: "varchar", stored_default: "'a|b'" }, { type: "string" } ],
     [ :sqlite, "7.1.5", { sql_type: "varchar", stored_default: "'a|b'" }, { type: "string" } ],
     # SQLite keeps a statement's expression as written, so a proc's SQL reads back as a dump's would.
     [ :sqlite, "7.1.5", { type: "string", default_sql: "'a|b'" }, { type: "string" } ]
@@ -185,6 +191,12 @@ RSpec.describe RailsAiContext::Introspectors::DumpedColumn do
     it "writes #{declared.inspect} on #{family} under Rails #{rails_version} as #{expected.inspect}" do
       expect(dumped(declared, family, rails_version)).to eq(expected)
     end
+  end
+
+  # has_default_function? takes || as a function from 7.1.0.rc1; 7.1.0.beta1 still reads the outer quotes as a literal.
+  it "reads a SQLite || default as a literal before Rails 7.1.0.rc1 and as a function from it" do
+    expect(described_class.sqlite_default("'a' || 'b'", "string", "7.1.0.beta1")).to eq("a' || 'b")
+    expect(described_class.sqlite_default("'a' || 'b'", "string", "7.1.0.rc1")).to eq(%(-> { "'a' || 'b'" }))
   end
 
   # Each row as PostgreSQL 13 to 17 read it back (pg_get_expr of the default): quote_ident leaves bare only a name of

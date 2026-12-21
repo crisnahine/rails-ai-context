@@ -10,7 +10,10 @@ module RailsAiContext
     module StructureSqlReader
       module_function
 
-      # @return [Hash] { dialect: Symbol, tables: { name => { columns:, indexes:, foreign_keys: } } }
+      # @return [Hash] { dialect: Symbol, tables: { name => { columns:, indexes:, foreign_keys: } },
+      #   qualified_tables: Hash (tables only a schema-qualified name finds), names: PgNaming::Names,
+      #   enums: [{ name:, values: }], views: { name => { materialized:, sql: } },
+      #   virtual_tables: { name => { module:, arguments: } }, extensions: Array }
       # search_path: the database's configured schema_search_path. rails_version: the app's,
       # whose connection names extensions and enum types (PgNaming). dialect: the database's, when the caller knows it.
       # own_sequences: keep the own_sequence mark on each column a serial's sequence backs, which a bigint key's name does not
@@ -56,7 +59,7 @@ module RailsAiContext
 
         content.scan(/ALTER TABLE\s+(?:ONLY\s+)?#{QUALIFIED_NAME}\s+ADD CONSTRAINT\s+#{CONSTRAINT_NAME}\s+UNIQUE\s*(NULLS\s+(?:NOT\s+)?DISTINCT\s*)?\(([^)]*)\)([^;]*)/m) do |table, *name, nulls, cols, tail|
           table = all.dig(qualified_name(table), :table) or next
-          add_unique_key(table, unique_constraint(SqlScan.unquote_name(*name), cols.scan(/\w+/), "#{nulls}#{tail}"), rails_version)
+          add_unique_key(table, unique_constraint(SqlScan.unquote_name(*name), SqlScan.names(cols), "#{nulls}#{tail}"), rails_version)
         end
 
         content.scan(/ALTER TABLE\s+(?:ONLY\s+)?#{QUALIFIED_NAME}\s+ADD CONSTRAINT\s+#{CONSTRAINT_NAME}\s+EXCLUDE\b([^;]*)/m) do |table, *name, rest|
@@ -75,12 +78,12 @@ module RailsAiContext
 
         content.scan(/ALTER TABLE\s+(?:ONLY\s+)?#{QUALIFIED_NAME}\s+ADD CONSTRAINT[^;]*?PRIMARY KEY\s*\(([^)]*)\)/m) do |table, cols|
           table = all.dig(qualified_name(table), :table)
-          table[:primary_key] = SchemaConventions.primary_key_value(cols.scan(/\w+/)) if table
+          table[:primary_key] = SchemaConventions.primary_key_value(SqlScan.names(cols)) if table
         end
 
         content.scan(/ALTER TABLE\s+(?:ONLY\s+)?#{QUALIFIED_NAME}\s+ADD CONSTRAINT\s+#{CONSTRAINT_NAME}\s+FOREIGN KEY\s*\(([^)]*)\)\s*REFERENCES\s+#{QUALIFIED_NAME}\s*\(([^)]*)\)([^;]*)/m) do |from, *name, cols, to, pks, tail|
           from = qualified_name(from)
-          all.dig(from, :table, :foreign_keys)&.push(SchemaConventions.foreign_key_entry(table_key(local.(from)), table_key(local.(qualified_name(to))), cols.scan(/\w+/), pks.scan(/\w+/),
+          all.dig(from, :table, :foreign_keys)&.push(SchemaConventions.foreign_key_entry(table_key(local.(from)), table_key(local.(qualified_name(to))), SqlScan.names(cols), SqlScan.names(pks),
                                                                                          name: SqlScan.unquote_name(*name), **foreign_key_actions(tail)))
         end
 
@@ -400,15 +403,16 @@ module RailsAiContext
         :unknown
       end
 
-      # MySQL keeps indexes and foreign keys inside the CREATE TABLE body as
-      # KEY / UNIQUE KEY / CONSTRAINT lines; the other dialects emit separate
-      # statements, so those lines simply never match here.
+      # Keys written inside the CREATE TABLE body: MySQL's KEY / UNIQUE KEY /
+      # CONSTRAINT lines, SQLite's inline FOREIGN KEY, and the inline CHECK and
+      # UNIQUE constraints a PostgreSQL dump can hold. A key a dialect writes as
+      # a separate statement is read where that statement is, not here.
       def parse_sql_table_body(body, table_name, dialect:, enums:, domains:, local:, rails_version:)
         # One definition per line whatever the dump's layout: SQLite writes a
         # table on one line and its foreign key clause across three.
         body = SqlScan.new(body, family: dialect).split(",").map { |definition| definition.gsub(/(?<!\s)\s*\n\s*/, " ") }.join("\n")
 
-        key = body[/^[^\S\n]*PRIMARY KEY\s*\(([^)]*)\)/i, 1]&.scan(/\w+/)
+        key = body[/^[^\S\n]*PRIMARY KEY\s*\(([^)]*)\)/i, 1]&.then { |cols| SqlScan.names(cols) }
         columns, raw_types = parse_sql_columns(body, dialect: dialect, enums: enums, domains: domains, key: Array(key), table_name: table_name, local: local, rails_version: rails_version)
         table = { columns: columns, indexes: [], foreign_keys: [] }
         table[:primary_key] = SchemaConventions.primary_key_value(key) if key
@@ -533,10 +537,10 @@ module RailsAiContext
         SchemaConventions.unique_constraint_entry(name, keys, deferrable_mode(clause), clause.match?(/\bNULLS\s+NOT\s+DISTINCT\b/i))
       end
 
-      # Rails 7.1 dumps a unique constraint as one, with nulls_not_distinct from 8.0; 7.0 as the unique index behind it
+      # Rails 7.1 dumps a unique constraint as one, with nulls_not_distinct from 8.0.0.rc2; 7.0 as the unique index behind it
       # (unique_constraints_in_create).
       def add_unique_key(table, constraint, rails_version)
-        constraint = constraint.except(:nulls_not_distinct) unless RailsVersion.at_least?(rails_version, "8.0")
+        constraint = constraint.except(:nulls_not_distinct) unless RailsVersion.at_least?(rails_version, "8.0.0.rc2")
         return (table[:unique_constraints] ||= []) << constraint if RailsVersion.at_least?(rails_version, "7.1")
 
         table[:indexes] << SchemaConventions.index_entry(constraint[:name], constraint[:columns], unique: true)

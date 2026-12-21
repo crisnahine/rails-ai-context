@@ -10,10 +10,13 @@ require "spec_helper"
 RSpec.describe "Hand-rolled result-hash guards" do
   # Across all of lib, not just the tools: the serializers and the facts
   # formatter ask the same question about the same hashes, and pinning only
-  # the tools left the rest free to grow.
-  CEILING = 115
+  # the tools left the rest free to grow. The ceiling is the count lib holds
+  # now: lower it in the same change that moves a guard onto the seam.
+  CEILING = 20
 
-  GUARD = /\.is_a\?\(Hash\)\s*&&\s*!\s*\w+\[:error\]|unless\s+\w+\.is_a\?\(Hash\)\s*&&\s*!/
+  # The receiver may be indexed (`models[name][:error]`) and the error asked
+  # for with key? as well as [], so a guard written either way is counted.
+  GUARD = /\.is_a\?\(Hash\)\s*&&\s*!\s*[\w.]+(?:\[[^\]]*\])*(?:\[:error\]|\.key\?\(:error\))|unless\s+\w+\.is_a\?\(Hash\)\s*&&\s*!/
 
   it "does not grow" do
     lib_root = File.expand_path("../../../../../lib", __FILE__)
@@ -23,7 +26,8 @@ RSpec.describe "Hand-rolled result-hash guards" do
 
     counts = (Dir.glob(File.join(lib_root, "**", "*.rb")) - [ owner ]).to_h { |file|
       hits = File.readlines(file).reject { |l| l.strip.start_with?("#") }.count { |l| l.match?(GUARD) }
-      [ File.basename(file), hits ]
+      # Keyed by path: lib has more than one base.rb.
+      [ file.delete_prefix("#{lib_root}/"), hits ]
     }.reject { |_, n| n.zero? }
 
     total = counts.values.sum

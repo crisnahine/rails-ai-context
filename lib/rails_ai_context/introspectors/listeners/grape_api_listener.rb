@@ -62,7 +62,9 @@ module RailsAiContext
           return [ :body ] if owner.nil? || node.receiver || in_endpoint?
 
           args = Array(node.arguments&.arguments)
-          case node.name
+          # Anywhere inside a params block Grape's `group` is `requires` (Grape::DSL::Parameters: `alias group requires`).
+          name = node.name == :group && @blocks.any? { |frame| frame.first == :params } ? :requires : node.name
+          case name
           when *VERBS
             @results << { kind: :endpoint, owner: owner, verb: node.name.to_s.upcase, path: literal_string(args.first) || "",
                           namespace: namespace, params: inherited_params + @pending }
@@ -83,8 +85,8 @@ module RailsAiContext
           when *PARAMS
             if @blocks.last&.first == :params
               type = keyword(node, :type)
-              args.filter_map { |arg| literal_string(arg) }.each do |name|
-                @pending << { name: name, type: type, required: node.name == :requires }
+              args.filter_map { |arg| literal_string(arg) }.each do |param|
+                @pending << { name: param, type: type, required: name == :requires }
               end
             end
             [ :body ]

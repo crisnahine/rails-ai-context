@@ -55,7 +55,7 @@ module RailsAiContext
           args = node.arguments&.arguments || []
           return if args.empty?
 
-          engine, path = node.name == :mount ? [ resolve_engine(args), resolve_path(args) ] : resolve_rack_endpoint(args)
+          engine, path = node.name == :mount ? [ resolve_engine(args), resolve_path(node, args) ] : resolve_rack_endpoint(args)
           return unless engine
 
           record = { engine: engine, path: attached_path(node, path), location: node.location.start_line }
@@ -67,10 +67,10 @@ module RailsAiContext
           end
           # The mount's route name, which names an engine's route proxy.
           if node.name == :mount
-            as = @routes.literal_or_bound(extract_keyword_nodes(node)[:as])&.to_s
-            record[:as] = as if as
-            names = @scopes.filter_map { |scope| scope[:name] }.reject(&:empty?)
-            record[:name_prefix] = names.join("_") if names.any?
+            options = @routes.route_options(node)
+            record[:as] = read_name(options[:as]) unless options[:as].nil?
+            prefix = name_prefix
+            record[:name_prefix] = prefix if prefix.present?
           end
           keys = @routes.held_keys
           @held[record] = keys if keys.any?
@@ -90,40 +90,64 @@ module RailsAiContext
         # the unprefixed one.
         def scope_prefix(node)
           first = node.arguments&.arguments&.first
-          path_node = extract_keyword_nodes(node)[:path]
-          # `path: ADMIN_PATH` or `path: "/v#{n}"` is a prefix too, and one this
-          # walk cannot read.
-          # `path: nil` is Rails' way of adding no segment, which is known.
-          return nil if path_node.is_a?(Prism::NilNode)
-          return :unknown if path_node && !@routes.literal_or_bound(path_node)
-
-          options = { path: path_node && @routes.literal_or_bound(path_node)&.to_s }
           literal = @routes.literal_or_bound(first)&.to_s
+          # Rails' scope takes a positional path over `path:` and never reads
+          # the option then, as RoutesDslListener#enter_scope does, so one this
+          # walk cannot read leaves the prefix unknown whatever `path:` says.
+          if node.name == :scope
+            return "/#{literal.delete_prefix("/")}" if literal
+            return :unknown if positional_prefix?(node)
+          end
+
+          options = @routes.route_options(node)
+          # `path: nil` is Rails' way of adding no segment, which is known.
+          return nil if options.key?(:path) && options[:path].nil?
+
+          # `path: ADMIN_PATH` or `path: "/v#{n}"` is a prefix too, and one this walk cannot read.
+          path = read_option(options[:path])
+          return :unknown if options.key?(:path) && path.nil?
 
           if node.name == :namespace
-            name = options[:path] || literal
+            name = path || literal
             return :unknown if name.nil?
 
-            "/#{name.to_s.delete_prefix("/")}"
+            "/#{name.delete_prefix("/")}"
           else
-            # `scope module: :admin` and `scope constraints: {...}` add no path
-            # segment at all, and a first argument that is not a literal adds
-            # one this walk cannot read - which is not the same as none.
-            path = options[:path] || literal
-            return :unknown if path.nil? && positional_prefix?(node)
-
-            path.nil? ? nil : "/#{path.to_s.delete_prefix("/")}"
+            # `scope module: :admin` and `scope constraints: {...}` add no path segment at all.
+            path.nil? ? nil : "/#{path.delete_prefix("/")}"
           end
         end
 
-        # What a scope adds to the names inside it: `namespace :admin` adds
-        # admin, a scope only its `as:`.
+        # What a scope adds to the names inside it: `namespace :admin` adds admin, a scope only its `as:`, which a
+        # with_options around it may give. An explicit `as: nil` adds no name of its own.
         def scope_name(node)
-          as = @routes.literal_or_bound(extract_keyword_nodes(node)[:as])&.to_s
-          return as if as
+          options = @routes.route_options(node)
+          if options.key?(:as)
+            return options[:as].nil? ? RoutesDslListener::NIL_AS : read_name(options[:as])
+          end
           return unless node.name == :namespace
 
-          @routes.literal_or_bound(node.arguments&.arguments&.first)&.to_s
+          read_name(@routes.literal_or_bound(node.arguments&.arguments&.first))
+        end
+
+        # A name the walk cannot read stays in the names built on it as the INFERRED marker, as the routes walk leaves it.
+        def read_name(value)
+          read_option(value) || RailsAiContext::Confidence::INFERRED
+        end
+
+        # An option's string or symbol with no part the routes walk could not read.
+        def read_option(value)
+          value.to_s if (value.is_a?(String) || value.is_a?(Symbol)) && !value.to_s.include?(RailsAiContext::Confidence::INFERRED)
+        end
+
+        # Rails' @scope[:as], joined by merge_as_scope: under a name, `as: nil` and `as: ""` leave "outer_".
+        def name_prefix
+          @scopes.map { |scope| scope[:name] }.reduce(nil) do |outer, part|
+            next outer if part.nil?
+            next (outer && "#{outer}_") if part == RoutesDslListener::NIL_AS
+
+            outer ? "#{outer}_#{part}" : part
+          end
         end
 
         def attached_path(node, path)
@@ -174,22 +198,13 @@ module RailsAiContext
           end
         end
 
-        def resolve_path(args)
-          # Check keyword options: mount Engine, at: "/path"
-          args.each do |arg|
-            next unless arg.is_a?(Prism::KeywordHashNode)
+        # Rails' mount takes at:, which a with_options around it may give, unless the app is a hash key. For `App => path`
+        # Rails before 8.1 takes the pair's path; 8.1 takes at: and falls back to the pair only when at: is not given.
+        def resolve_path(node, args)
+          at = @routes.route_options(node)[:at]
+          hash_app = args.first.is_a?(Prism::KeywordHashNode) || args.first.is_a?(Prism::HashNode)
+          return read_option(at) && at unless hash_app && (!at || @routes.before_8_1?)
 
-            arg.elements.each do |assoc|
-              next unless assoc.is_a?(Prism::AssocNode)
-
-              key = extract_key(assoc.key)
-              if key == :at
-                return literal_path(assoc.value)
-              end
-            end
-          end
-
-          # Check hash rocket syntax: mount Engine => "/path"
           args.each do |arg|
             next unless arg.is_a?(Prism::KeywordHashNode) || arg.is_a?(Prism::HashNode)
 

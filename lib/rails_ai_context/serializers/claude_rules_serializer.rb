@@ -160,16 +160,18 @@ module RailsAiContext
         lines
       end
 
-      # The model named after the table. Another database's table of that name
-      # is some other model's: the one that reads from that database.
+      # The model whose table this is, in this database: the one named after the
+      # table first, else the one whose table_name it is (a namespaced model, a
+      # self.table_name). Another database's table of that name is some other model's.
       def table_model(models, table, database, schema)
+        database ||= "primary"
+        owns = ->(data) { data.is_a?(Hash) && data[:table_name] == table && Payload.model_databases(schema, data).include?(database) }
         named = models[table.classify]
-        return named unless database
-        return named if named.is_a?(Hash) && Payload.model_databases(schema, named).include?(database)
+        return named if owns.call(named)
 
-        models.keys.sort.map { |name| models[name] }.find do |data|
-          data.is_a?(Hash) && data[:table_name] == table && Payload.model_databases(schema, data).include?(database)
-        end
+        found = models.keys.sort.map { |name| models[name] }.find(&owns)
+        # A model whose table_name was not read is taken at its class name.
+        found || (named if named.is_a?(Hash) && named[:table_name].nil? && database == "primary")
       end
 
       def render_models_reference

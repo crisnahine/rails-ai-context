@@ -50,6 +50,12 @@ RSpec.describe "What a class declares, booted and static" do
     RailsAiContext.tier = previous
   end
 
+  # The strong params the static tier reads for one controller, as [name, from, permits].
+  def strong_params(static, name)
+    payload = RailsAiContext::Introspectors::ControllerIntrospector.new(static).static_call
+    payload[:controllers][name][:strong_params].map { |sp| [ sp[:name], sp[:from], Array(sp[:permits]).map(&:to_s) ] }
+  end
+
   # What the app's classes add: an app on load_defaults gives ActionController::Base its forgery protection callbacks.
   def booted_chain(klass) = filter_names(klass) - filter_names(ActionController::Base)
 
@@ -676,9 +682,7 @@ RSpec.describe "What a class declares, booted and static" do
     owner = Tracker::PostsController.instance_method(:post_params).owner.name
     expect(owner).to eq("Tracker::Postable")
 
-    payload = RailsAiContext::Introspectors::ControllerIntrospector.new(static).static_call
-    found = payload[:controllers]["Tracker::PostsController"][:strong_params].map { |sp| [ sp[:name], sp[:from], Array(sp[:permits]).map(&:to_s) ] }
-    expect(found).to eq([ [ "post_params", owner, %w[title] ] ])
+    expect(strong_params(static, "Tracker::PostsController")).to eq([ [ "post_params", owner, %w[title] ] ])
   end
 
   it "reads a strong params method two concerns define from the one included last" do
@@ -691,9 +695,7 @@ RSpec.describe "What a class declares, booted and static" do
     owner = Tracker::PostsController.instance_method(:post_params).owner.name
     expect(owner).to eq("Tracker::Bodied")
 
-    payload = RailsAiContext::Introspectors::ControllerIntrospector.new(static).static_call
-    found = payload[:controllers]["Tracker::PostsController"][:strong_params].map { |sp| [ sp[:name], sp[:from], Array(sp[:permits]).map(&:to_s) ] }
-    expect(found).to eq([ [ "post_params", owner, %w[body] ] ])
+    expect(strong_params(static, "Tracker::PostsController")).to eq([ [ "post_params", owner, %w[body] ] ])
   end
 
   # `include A, B` adds B first, so A is nearer: ancestors [C, A, B], and B's included block runs first.
@@ -706,8 +708,7 @@ RSpec.describe "What a class declares, booted and static" do
     end
 
     def answers(static, name)
-      payload = RailsAiContext::Introspectors::ControllerIntrospector.new(static).static_call
-      [ payload[:controllers][name][:strong_params].map { |sp| [ sp[:name], sp[:from], Array(sp[:permits]).map(&:to_s) ] }, static_chain(static, name, "create") ]
+      [ strong_params(static, name), static_chain(static, name, "create") ]
     end
 
     it "reads the class's methods and filters in Ruby's order, written in the class or in a module it includes" do
@@ -735,11 +736,6 @@ RSpec.describe "What a class declares, booted and static" do
       "module Tracker\n  module Postable\n    extend ActiveSupport::Concern\n\n    private\n\n    def post_params\n      params.require(:post).permit(:title)\n    end\n  end\nend\n"
     end
     let(:bodied) { "    private\n\n    def post_params\n      params.require(:post).permit(:body)\n    end\n" }
-
-    def strong_params(static, name)
-      payload = RailsAiContext::Introspectors::ControllerIntrospector.new(static).static_call
-      payload[:controllers][name][:strong_params].map { |sp| [ sp[:name], sp[:from], Array(sp[:permits]).map(&:to_s) ] }
-    end
 
     it "keeps the parent's method when the class includes again a module the parent included" do
       static = app(

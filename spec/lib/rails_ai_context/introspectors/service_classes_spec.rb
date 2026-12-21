@@ -5,6 +5,15 @@ require "tmpdir"
 require "fileutils"
 
 RSpec.describe RailsAiContext::Introspectors::ServiceClasses do
+  # The names the GetServicePattern summary lists as "- Name" bullets for the app at root.
+  def listed_services(root)
+    allow(Rails.application).to receive(:root).and_return(Pathname.new(root))
+    RailsAiContext::Tools::GetServicePattern.reset_cache!
+
+    RailsAiContext::Tools::GetServicePattern.call(detail: "summary").content.first[:text]
+      .lines.filter_map { |l| l[/\A- (.+)\n/, 1] }
+  end
+
   # The tool's listing and the generated files' Services line each had their
   # own idea of which classes are services and which are only a base.
   it "names the same services the listing names" do
@@ -13,11 +22,7 @@ RSpec.describe RailsAiContext::Introspectors::ServiceClasses do
       File.write(File.join(root, "app", "services", "base_service.rb"), "class BaseService; end\n")
       File.write(File.join(root, "app", "services", "follow_service.rb"), "class FollowService < BaseService; end\n")
       File.write(File.join(root, "app", "services", "admin", "suspend_service.rb"), "class Admin::SuspendService; end\n")
-      allow(Rails.application).to receive(:root).and_return(Pathname.new(root))
-      RailsAiContext::Tools::GetServicePattern.reset_cache!
-
-      listed = RailsAiContext::Tools::GetServicePattern.call(detail: "summary").content.first[:text]
-        .lines.filter_map { |l| l[/\A- (.+)\n/, 1] }
+      listed = listed_services(root)
 
       expect(described_class.names(root)).to eq(listed.sort)
     end
@@ -30,11 +35,7 @@ RSpec.describe RailsAiContext::Introspectors::ServiceClasses do
       File.write(File.join(root, "app", "services", "base_service.rb"), "class BaseService; end\n")
       File.write(File.join(root, "app", "services", "admin", "base_service.rb"), "module Admin\n  class BaseService; end\nend\n")
       File.write(File.join(root, "app", "services", "admin", "report_service.rb"), "class Admin::ReportService < BaseService; end\n")
-      allow(Rails.application).to receive(:root).and_return(Pathname.new(root))
-      RailsAiContext::Tools::GetServicePattern.reset_cache!
-
-      listed = RailsAiContext::Tools::GetServicePattern.call(detail: "summary").content.first[:text]
-        .lines.filter_map { |l| l[/\A- (.+)\n/, 1] }
+      listed = listed_services(root)
 
       expect(described_class.names(root)).to eq(%w[Admin::BaseService Admin::ReportService])
       expect(listed.sort).to eq(%w[Admin::BaseService Admin::ReportService])
@@ -196,11 +197,7 @@ RSpec.describe RailsAiContext::Introspectors::ServiceClasses do
     it "lists the same set the tool does" do
       Dir.mktmpdir do |root|
         tree(root)
-        allow(Rails.application).to receive(:root).and_return(Pathname.new(root))
-        RailsAiContext::Tools::GetServicePattern.reset_cache!
-
-        listed = RailsAiContext::Tools::GetServicePattern.call(detail: "summary").content.first[:text]
-          .lines.filter_map { |l| l[/\A- (.+)\n/, 1] }
+        listed = listed_services(root)
 
         expect(listed).to eq(%w[AssetManager::AssetDeleter])
       end
@@ -237,11 +234,7 @@ RSpec.describe RailsAiContext::Introspectors::ServiceClasses do
     it "leaves it out of the tool's listing too" do
       Dir.mktmpdir do |root|
         tree(root)
-        allow(Rails.application).to receive(:root).and_return(Pathname.new(root))
-        RailsAiContext::Tools::GetServicePattern.reset_cache!
-
-        listed = RailsAiContext::Tools::GetServicePattern.call(detail: "summary").content.first[:text]
-          .lines.filter_map { |l| l[/\A- (.+)\n/, 1] }
+        listed = listed_services(root)
 
         expect(listed).to eq(%w[IncomingEmails::Sorter])
       end

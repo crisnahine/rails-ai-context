@@ -85,11 +85,18 @@ module RailsAiContext
 
         # `validates_with RecordValidator` names a validator class, not an
         # attribute; the attributes, when there are any, come as an option.
+        # Rails registers every class the call names, each with the options,
+        # and extract_options! reads a trailing braced hash as options too.
         def extract_validates_with(node)
-          validator = extract_arg_values(node).first
+          args = Array(node.arguments&.arguments)
+          braced = args.last.is_a?(Prism::HashNode) ? args.pop : nil
           options = declared_options(node)
+          braced&.elements&.grep(Prism::AssocNode)&.each { |assoc| options[extract_key(assoc.key)] = value_or_source(assoc.value) }
+          args = args.grep_v(Prism::KeywordHashNode)
           attributes = Array(options.delete(:attributes)).map(&:to_s)
-          record(node, "validates_with", attributes, options, validator: validator.to_s)
+          args.each do |arg|
+            record(node, "validates_with", attributes, options, validator: value_or_source(arg).to_s)
+          end
         end
 
         def extract_custom_validate(node)
@@ -108,13 +115,19 @@ module RailsAiContext
         end
 
         # The validators `has_secure_password` registers. Rails 7.1 turned the
-        # length one into a `validate` block, so it carries the version it
-        # stops at and the model tier keeps it by the app's Rails version.
+        # length one into a `validate` block, and the confirmation one went from
+        # allow_blank to allow_nil in both 7.2.3 and 8.0.3, so each carries the
+        # Rails ranges it holds for and the model tier keeps it by the app's
+        # Rails version.
         def extract_secure_password(node)
           return if node.receiver || extract_keyword_options(node)[:validations] == false
 
           attribute = extract_symbol_args(node).first || :password
-          added(node, "has_secure_password", [ [ :length, attribute, { maximum: 72 }, "7.1" ], [ :confirmation, attribute, {} ] ])
+          added(node, "has_secure_password", [
+                  [ :length, attribute, { maximum: 72 }, [ [ nil, "7.1" ] ] ],
+                  [ :confirmation, attribute, { allow_blank: true }, [ [ nil, "7.2.3" ], [ "8.0.0", "8.0.3" ] ] ],
+                  [ :confirmation, attribute, { allow_nil: true }, [ [ "7.2.3", "8.0.0" ], [ "8.0.3", nil ] ] ]
+                ])
         end
 
         # Devise's :validatable module, with the options Devise::Models::Validatable
@@ -147,13 +160,15 @@ module RailsAiContext
           when Prism::ArrayNode then values.elements.map { |e| literal_string(e) }
           end
           inclusion = keys&.all? ? { in: keys } : {}
-          added(node, "enum validate: true", [ [ :inclusion, name.unescaped, inclusion.merge(validate.is_a?(Prism::HashNode) ? extract_value(validate) : {}), nil, "7.1" ] ])
+          added(node, "enum validate: true", [ [ :inclusion, name.unescaped, inclusion.merge(validate.is_a?(Prism::HashNode) ? extract_value(validate) : {}), [ [ "7.1", nil ] ] ] ])
         end
 
+        # `rails` lists the [from, to) Rails ranges a validator holds for, nil
+        # for an open end; none means every Rails.
         def added(node, macro, validators)
-          validators.each do |kind, attribute, options, before_rails, since_rails|
+          validators.each do |kind, attribute, options, rails|
             @results << { kind: kind.to_s, attributes: [ attribute.to_s ], options: options, added_by: macro,
-                          before_rails: before_rails, since_rails: since_rails, location: node.location.start_line,
+                          rails: rails, location: node.location.start_line,
                           confidence: confidence_for(node), owner: @owner_stack.dup }.compact
           end
         end

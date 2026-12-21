@@ -64,8 +64,11 @@ RSpec.describe RailsAiContext::Watcher do
       expect(w.app).to eq(Rails.application)
     end
 
-    it "computes an initial fingerprint without raising" do
-      expect { described_class.new(app) }.not_to raise_error
+    # The gate compares a change batch with the fingerprint taken here, so a
+    # batch that changed nothing regenerates nothing.
+    it "takes the fingerprint the first change batch is checked against" do
+      expect(RailsAiContext).not_to receive(:generate_context)
+      expect { watcher.handle_change }.not_to output(/Change watch error/).to_stderr
     end
   end
 
@@ -99,7 +102,7 @@ RSpec.describe RailsAiContext::Watcher do
     end
   end
 
-  describe "handle_change (private)" do
+  describe "#handle_change" do
     context "when fingerprint has changed" do
       before do
         allow(RailsAiContext::Fingerprinter).to receive(:stale?).and_return(true)
@@ -114,17 +117,17 @@ RSpec.describe RailsAiContext::Watcher do
       # and wrote them at all under an MCP-only install.
       it "regenerates the context files the configuration asks for" do
         expect(RailsAiContext).to receive(:generate_context).with(no_args)
-        watcher.send(:handle_change)
+        watcher.handle_change
       end
 
       it "logs written files" do
         expect($stderr).to receive(:puts).with("  Updated: /tmp/CLAUDE.md")
-        watcher.send(:handle_change)
+        watcher.handle_change
       end
 
       it "logs skipped files" do
         expect($stderr).to receive(:puts).with("  Unchanged: /tmp/.cursorrules")
-        watcher.send(:handle_change)
+        watcher.handle_change
       end
     end
 
@@ -140,7 +143,7 @@ RSpec.describe RailsAiContext::Watcher do
 
       it "logs it with its reason" do
         expect($stderr).to receive(:puts).with("  Not applicable: /tmp/.claude/rules/rails-models.md (no models)")
-        watcher.send(:handle_change)
+        watcher.handle_change
       end
     end
 
@@ -151,7 +154,7 @@ RSpec.describe RailsAiContext::Watcher do
 
       it "does not regenerate context" do
         expect(RailsAiContext).not_to receive(:generate_context)
-        watcher.send(:handle_change)
+        watcher.handle_change
       end
     end
 
@@ -165,7 +168,7 @@ RSpec.describe RailsAiContext::Watcher do
 
       it "rescues the error and logs it" do
         expect($stderr).to receive(:puts).with("[rails-ai-context] Error regenerating: write failure")
-        expect { watcher.send(:handle_change) }.not_to raise_error
+        expect { watcher.handle_change }.not_to raise_error
       end
 
       # Regeneration runs on the main thread, where a file mid-edit that does
@@ -174,14 +177,13 @@ RSpec.describe RailsAiContext::Watcher do
         allow(RailsAiContext).to receive(:generate_context).and_raise(SyntaxError, "app/models/post.rb:4: syntax error")
 
         expect($stderr).to receive(:puts).with("[rails-ai-context] Error regenerating: app/models/post.rb:4: syntax error")
-        expect { watcher.send(:handle_change) }.not_to raise_error
+        expect { watcher.handle_change }.not_to raise_error
       end
     end
-  end
-  # The whole point of watch mode is that the generated files track the app.
-  # Regenerating without reloading rewrote them from the constants the watcher
-  # booted with, so a model added while it ran never appeared.
-  describe "#handle_change" do
+
+    # The whole point of watch mode is that the generated files track the app.
+    # Regenerating without reloading rewrote them from the constants the watcher
+    # booted with, so a model added while it ran never appeared.
     it "reloads the app's code before regenerating" do
       watcher = described_class.new(Rails.application)
       allow(RailsAiContext::Fingerprinter).to receive(:stale?).and_return(true)
@@ -190,7 +192,7 @@ RSpec.describe RailsAiContext::Watcher do
       allow($stderr).to receive(:puts)
 
       expect(RailsAiContext::CodeReloader).to receive(:reload!)
-      watcher.send(:handle_change)
+      watcher.handle_change
     end
 
     # The static tier reloads no code, so only the folder lists say where models live.
@@ -199,10 +201,7 @@ RSpec.describe RailsAiContext::Watcher do
       config = RailsAiContext.configuration
       saved = [ RailsAiContext.tier, config.app_root, config.ai_tools ]
       Dir.mktmpdir do |root|
-        write = lambda do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(root, path)))
-          File.write(File.join(root, path), source)
-        end
+        write = ->(path, source) { write_file(root, path, source) }
         write.("config/application.rb", "module Shop; class Application < Rails::Application; end; end\n")
         write.("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         edit_user = lambda do |stamp|

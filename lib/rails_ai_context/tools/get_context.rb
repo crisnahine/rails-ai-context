@@ -21,9 +21,11 @@ module RailsAiContext
         "security"    => [ "rails_security_scan", { detail: "summary" } ]
       }.freeze
 
-      description "Get cross-layer context in a single call - combines schema, model, controller, routes, views, stimulus, and tests. " \
+      description "Get cross-layer context in a single call - controller (and action): its source, model, routes and views; " \
+        "model: model details, schema and tests; feature: the feature analysis and schema tables. " \
+        "Stimulus, tests for a controller and the rest come only with include. " \
         "Use when: you need full context for implementing a feature or modifying an action. " \
-        "Specify controller:\"PostsController\" action:\"create\" to get everything for that action in one call."
+        "Specify controller:\"PostsController\" action:\"create\" to get the action, its model, routes and views in one call."
 
       input_schema(
         properties: {
@@ -41,7 +43,7 @@ module RailsAiContext
           },
           feature: {
             type: "string",
-            description: "Feature keyword (e.g. 'post'). Like analyze_feature but includes schema columns and scope bodies."
+            description: "Feature keyword (e.g. 'post'). Like analyze_feature but includes the schema columns of matching models."
           },
           include: {
             type: "array",
@@ -55,7 +57,7 @@ module RailsAiContext
         order: 1,
         mcp: "rails_get_context(model:\"X\")",
         cli_args: "model=X",
-        summary: "**Start here** - schema + model + controller + routes + views in one call"
+        summary: "**Start here** - model + schema + tests in one call (controller: gives routes and views)"
       )
 
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
@@ -95,14 +97,17 @@ module RailsAiContext
 
       private_class_method def self.controller_action_context(controller_name, action_name)
         # Controller + action source + private methods + instance vars
-        ctrl_text = controller_text(compose(GetControllers, controller: controller_name, action: action_name), controller_name, action_name)
+        ctrl_result = compose_without_hints(GetControllers, controller: controller_name, action: action_name)
+        ctrl_text = controller_text(ctrl_result, controller_name, action_name)
 
         # Infer model from controller
         snake = RailsAiContext::Payload.controller_route_key(cached_context, controller_name)
         model_name = snake.split("/").last.singularize.camelize
 
-        text = sections(ctrl_text, section_text(compose(GetModelDetails, model: model_name)),
-                        section_text(compose(GetRoutes, controller: snake)), view_section(snake))
+        model_text = section_text(compose(GetModelDetails, model: model_name))
+        routes_text = section_text(compose(GetRoutes, controller: snake))
+        view_result, view_note = controller_views(snake)
+        text = sections(ctrl_text, model_text, routes_text, view_section(view_result, view_note))
         extras = []
 
         # Cross-reference: controller ivars vs view ivars. The action's own
@@ -131,16 +136,23 @@ module RailsAiContext
           extras << ivar_check if ivar_check
         end
 
-        # Hydrate: inject schema hints for models referenced in controller + view ivars
         if RailsAiContext.configuration.hydration_enabled
-          all_ivars = (ctrl_ivars | view_ivars).to_a
-          hydration = Hydrators::ViewHydrator.call(all_ivars, context: cached_context)
-          hydration_text = Hydrators::HydrationFormatter.format(hydration)
-          # Skip if get_controllers already injected schema hints
-          extras << hydration_text unless hydration_text.empty? || text.include?("## Schema Hints")
+          ivar_models = Hydrators::ViewHydrator.model_names((ctrl_ivars | view_ivars).to_a)
+          extras << schema_hints([ ctrl_result, view_result ], ivar_models)
         end
 
         [ text, *extras ].reject(&:empty?).join("\n\n")
+      end
+
+      # One Schema Hints block for the models the sections' hints name and the
+      # extra names, or none when a section's answer already carries a block.
+      private_class_method def self.schema_hints(responses, names = [])
+        return "" if responses.any? { |response| hydrated?(response) }
+
+        names = responses.flat_map { |response| hint_models(response) } + names
+        return "" if names.empty?
+
+        Hydrators::HydrationFormatter.format(Hydrators::ModelHints.resolve(names, context: cached_context))
       end
 
       # The controller section. With rails_get_controllers off it is empty, so a controller
@@ -177,8 +189,7 @@ module RailsAiContext
       # convention - on a namespaced app they belong to another component
       # entirely.
       #
-      private_class_method def self.view_section(snake)
-        view_result, view_note = controller_views(snake)
+      private_class_method def self.view_section(view_result, view_note)
         return nil if empty?(view_result)
 
         [ view_note, response_text(view_result) ].compact.join("\n")
@@ -187,13 +198,13 @@ module RailsAiContext
       # @return [Array(MCP::Tool::Response, String, nil)] the view section and
       #   a note naming the directory it came from
       private_class_method def self.controller_views(snake)
-        namespaced = compose(GetView, controller: snake, detail: "standard")
+        namespaced = compose_without_hints(GetView, controller: snake, detail: "standard")
         return [ namespaced, "_Views from `app/views/#{snake}`._" ] unless empty?(namespaced)
 
         basename = snake.to_s.split("/").last
         return [ namespaced, nil ] if basename.nil? || basename == snake
 
-        flat = compose(GetView, controller: basename, detail: "standard")
+        flat = compose_without_hints(GetView, controller: basename, detail: "standard")
         return [ namespaced, nil ] if empty?(flat)
 
         [ flat, "_No templates under `app/views/#{snake}`; these are `app/views/#{basename}`, which Rails resolves for this controller only if it sets its own view path._" ]
@@ -247,28 +258,29 @@ module RailsAiContext
                    "this action or a filter it runs has to set them._"
         end
 
-        (missing_ivars.any? || all.any?) ? lines.join("\n") : nil
+        lines.join("\n")
       end
 
       # [template, format] for each template the action renders; one inside a
       # `format.json { ... }` block renders that format's template only.
       private_class_method def self.rendered_with_formats(action_body)
         found = []
-        visit = lambda do |node, format|
+        visit = lambda do |node, format, collector|
           if node.is_a?(Prism::CallNode)
             template = node.receiver.nil? && node.name == :render && rendered_template(node)
             found << [ template, format ] if template
-            format = node.name.to_s if format_block?(node)
+            format = node.name.to_s if format_block?(node, collector)
+            collector = RailsAiContext::RespondToBlock.collector(node.block) if node.name == :respond_to && node.block.is_a?(Prism::BlockNode)
           end
-          node.compact_child_nodes.each { |child| visit.call(child, format) }
+          node.compact_child_nodes.each { |child| visit.call(child, format, collector) }
         end
-        visit.call(RailsAiContext::AstCache.parse_uncached(action_body).value, nil)
+        visit.call(RailsAiContext::AstCache.parse_uncached(action_body).value, nil, :format)
         found.uniq
       end
 
       # `format.json { ... }`; `format.any(:html, :json) { ... }` names no one format.
-      private_class_method def self.format_block?(call)
-        call.block.is_a?(Prism::BlockNode) && call.arguments.nil? && call.receiver.respond_to?(:name) && call.receiver.name == :format
+      private_class_method def self.format_block?(call, collector = :format)
+        call.block.is_a?(Prism::BlockNode) && call.arguments.nil? && RailsAiContext::RespondToBlock.collector?(call.receiver, collector)
       end
 
       # A string with a slash is a template path, which may sit under another controller.
@@ -306,8 +318,6 @@ module RailsAiContext
 
           resolver.assigned_ivars(body).each { |ivar| found[ivar] ||= name }
         end
-      rescue => e
-        RailsAiContext.debug_fail(e, {}, label: "ivar_origins")
       end
 
       # The instance method of exactly this name that the owner defines itself.
@@ -328,10 +338,14 @@ module RailsAiContext
       end
 
       private_class_method def self.controller_context(controller_name)
-        ctrl_text = controller_text(compose(GetControllers, controller: controller_name), controller_name)
+        ctrl_result = compose_without_hints(GetControllers, controller: controller_name)
+        ctrl_text = controller_text(ctrl_result, controller_name)
         snake = RailsAiContext::Payload.controller_route_key(cached_context, controller_name)
 
-        sections(ctrl_text, section_text(compose(GetRoutes, controller: snake)), view_section(snake))
+        routes_text = section_text(compose(GetRoutes, controller: snake))
+        view_result, view_note = controller_views(snake)
+        text = sections(ctrl_text, routes_text, view_section(view_result, view_note))
+        [ text, schema_hints([ ctrl_result, view_result ]) ].reject(&:empty?).join("\n\n")
       end
 
       private_class_method def self.model_context(model_name)
@@ -402,12 +416,10 @@ module RailsAiContext
             parts << section_text(compose(GetSchema, table: table_name))
           end
 
-          # Also include schema for related models (associated tables) if the
-          # primary model was found but the feature analysis missed controllers/services
-          analyze_text = response_text(analyze_result)
-          has_controllers = analyze_text.include?("## Controllers")
-          unless has_controllers
-            # Check if any controllers or services reference this feature by name
+          # When the feature analysis listed no controllers (or is turned
+          # off), name the controllers whose name holds the keyword.
+          analyzed = own_served?(AnalyzeFeature) && !analyze_result.error? && !empty?(analyze_result)
+          unless analyzed && AnalyzeFeature.matched_controllers(ctx, feature_name).any?
             related_ctrls = Payload.controllers(ctx).select { |c_name, _| AnalyzeFeature.feature_word_match?(c_name, feature_name) }
             if related_ctrls.any?
               related << "## Related Controllers (by name)"
@@ -426,10 +438,6 @@ module RailsAiContext
         return "The model names that hold '#{echo_input(feature_name)}': #{matched_models.sort.join(', ')}." if matched_models.any?
 
         "No matches found for '#{echo_input(feature_name)}'. No model or controller name holds this keyword.#{AnalyzeFeature.model_names_hint(ctx)}"
-      rescue => e
-        # Fall back to plain analyze_feature on error
-        RailsAiContext.debug_fail(e, label: "feature_context")
-        response_text(compose(AnalyzeFeature, feature: feature_name))
       end
     end
   end

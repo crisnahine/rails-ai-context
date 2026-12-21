@@ -22,6 +22,16 @@ RSpec.describe RailsAiContext::Install::InitializerFile do
     end
   end
 
+  describe ".configure_block" do
+    it "reads the block under every spelling of the gem's constant" do
+      %w[RailsAiContext ::RailsAiContext Object::RailsAiContext].each do |name|
+        block = described_class.configure_block("# note\n#{name}.configure do |c|\n  c.tool_mode = :mcp\nend\n")
+
+        expect([ block.param, block.call_line, block.close_line ]).to eq([ "c", 2, 4 ])
+      end
+    end
+  end
+
   describe ".bare_guard?" do
     it "tells the old guard from the current one" do
       expect(described_class.bare_guard?(bare)).to be true

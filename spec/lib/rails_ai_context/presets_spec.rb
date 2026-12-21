@@ -69,6 +69,19 @@ RSpec.describe RailsAiContext::Presets do
       expect(err.string).to include("[error] runtime_info: boom")
     end
 
+    it "answers false when every tool answered with an error, and puts each error on err" do
+      RailsAiContext::Tools::BaseTool.reset_cache!
+      allow(RailsAiContext).to receive(:introspect).and_raise("boom")
+      out = StringIO.new
+      err = StringIO.new
+
+      expect(described_class.run("architecture", out: out, err: err)).to be false
+      expect(err.string.scan(/\[error\].*boom/).size).to eq(3)
+      expect(out.string).not_to include("boom")
+    ensure
+      RailsAiContext::Tools::BaseTool.reset_cache!
+    end
+
     it "answers false when every tool raised, so the preset produced nothing" do
       allow(RailsAiContext::CLI::ToolRunner).to receive(:new).and_raise("boom")
       err = StringIO.new

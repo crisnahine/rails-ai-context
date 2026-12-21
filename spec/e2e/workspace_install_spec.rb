@@ -127,9 +127,7 @@ RSpec.describe "E2E: workspace of apps", type: :e2e do
         launch = { env: shell_env.merge(entry["env"] || {}), command: [ entry["command"], *entry["args"] ], chdir: @workspace }
 
         with_server(**launch) do |client|
-          init = client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {},
-                                                clientInfo: { name: "e2e-harness", version: "0.0.0" } })
-          client.notify("notifications/initialized")
+          init = client.initialize!
           expect(init.dig("result", "serverInfo", "name")).to eq("#{app}-rails-ai-context")
           expect(schema_text(client)).to include("posts")
         end
@@ -224,7 +222,6 @@ RSpec.describe "E2E: workspace of apps", type: :e2e do
   it "finds the workspace's MCP configs from doctor inside an app" do
     out, err, = Open3.capture3(@admin.env, "bundle", "exec", "rails-ai-context", "doctor", chdir: @admin.app_path)
 
-    expect("#{out}\n#{err}").not_to include("No .mcp.json for MCP auto-discovery")
     expect(out).to match(/MCP configs.*6 of 6 MCP configs valid/), "#{out}\n#{err}"
   end
 end

@@ -7,8 +7,11 @@ module RailsAiContext
   module Tools
     class MigrationAdvisor < BaseTool
       tool_name "rails_migration_advisor"
-      description "Generates migration code for schema changes. Given an action (add_column, " \
-        "remove_column, rename_column, add_index, add_association, change_type), generates " \
+
+      # One list for the description, the schema enum and the check in call.
+      VALID_ACTIONS = %w[add_column remove_column rename_column add_index add_association change_type create_table].freeze
+
+      description "Generates migration code for schema changes. Given an action (#{VALID_ACTIONS.join(', ')}), generates " \
         "the migration, flags irreversible operations, and shows affected models. " \
         "Use when: adding fields, changing schema, planning database changes. " \
         "Key params: action, table, column, type, new_name (for rename_column)."
@@ -17,7 +20,7 @@ module RailsAiContext
         properties: {
           action: {
             type: "string",
-            enum: %w[add_column remove_column rename_column add_index add_association change_type create_table],
+            enum: VALID_ACTIONS,
             description: "Migration action to perform"
           },
           table: {
@@ -54,8 +57,6 @@ module RailsAiContext
 
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
-      VALID_ACTIONS = %w[add_column remove_column rename_column add_index add_association change_type create_table].freeze
-
       # Stamped on generated migrations when neither the app's context nor a
       # loaded Rails names a version. The bracket selects a compatibility
       # mode, so the tool says so in its output when it falls back here.
@@ -78,7 +79,7 @@ module RailsAiContext
         long_name = names.find { |_, value| name_too_long?(value) }
         if long_name || options.to_s.length > MAX_OPTIONS_LENGTH
           param, value = long_name || [ "options", options ]
-          return text_response("**Error:** `#{param}` #{echo_input(value)} is longer than any migration takes.")
+          return error_response("**Error:** `#{param}` #{echo_input(value)} is longer than any migration takes.")
         end
 
         # Normalize model names to table names: "Post" → "posts", and
@@ -86,29 +87,32 @@ module RailsAiContext
         # `admin/action_logs` an underscore would build.
         if table.match?(/\A[A-Z]/)
           answer = Payload.model_table(cached_context, table)
-          return text_response("**Error:** the table of `#{table}` is set by `#{answer.set_by}`, which the static tier did not read; pass the table name.") unless answer.table
+          return error_response("**Error:** the table of `#{table}` is set by `#{answer.set_by}`, which the static tier did not read; pass the table name.") unless answer.table
 
           table = answer.table
         end
 
-        return text_response("**Error:** `action` is required. Valid actions: #{VALID_ACTIONS.join(', ')}") if action.empty?
-        return text_response("**Error:** `table` is required (e.g., 'users', 'posts').") if table.empty?
+        return error_response("**Error:** `action` is required. Valid actions: #{VALID_ACTIONS.join(', ')}") if action.empty?
+        return error_response("**Error:** `table` is required (e.g., 'users', 'posts').") if table.empty?
 
         # Validate identifier characters to produce valid migration code
         unless table.match?(/\A[a-z_][a-z0-9_]*\z/)
-          return text_response("**Error:** Invalid table name `#{echo_input(table)}`. Use lowercase letters, digits, and underscores only.")
+          return error_response("**Error:** Invalid table name `#{echo_input(table)}`. Use lowercase letters, digits, and underscores only.")
         end
         rename_to = new_name.to_s.strip.presence || type.to_s.strip.presence if action == "rename_column"
         # create_table's column param is a comma-separated list of name:type definitions.
-        written = action == "create_table" ? column.to_s.split(",").map { |definition| definition.split(":").first.to_s.strip } : [ column, rename_to ]
+        written = action == "create_table" ? column_entries(column).map { |definition| definition.split(":").first.to_s.strip } : [ column, rename_to ]
+        if (long = written.compact.find { |name| name_too_long?(name) })
+          return error_response("**Error:** `column` #{echo_input(long)} is longer than any migration takes.")
+        end
         if (invalid = written.compact.find { |name| !name.match?(/\A[a-z_][a-z0-9_]*\z/) })
-          return text_response("**Error:** Invalid column name `#{echo_input(invalid)}`. Use lowercase letters, digits, and underscores only.")
+          return error_response("**Error:** Invalid column name `#{echo_input(invalid)}`. Use lowercase letters, digits, and underscores only.")
         end
 
         unless VALID_ACTIONS.include?(action)
           suggestion = VALID_ACTIONS.find { |a| a.start_with?(action) || a.include?(action) }
           hint = suggestion ? " Did you mean `#{suggestion}`?" : ""
-          return text_response("**Error:** Unknown action `#{echo_input(action)}`.#{hint} Valid actions: #{VALID_ACTIONS.join(', ')}")
+          return error_response("**Error:** Unknown action `#{echo_input(action)}`.#{hint} Valid actions: #{VALID_ACTIONS.join(', ')}")
         end
 
         schema = Payload.section(cached_context, :schema)
@@ -128,7 +132,7 @@ module RailsAiContext
         lines.concat(database_lines)
 
         if (unknown = unknown_type(action, column, type))
-          return text_response((lines + [ unknown ]).join("\n"))
+          return error_response((lines + [ unknown ]).join("\n"))
         end
         # What the app's migrations already hold: a file the generator's name
         # collides with, and a pending one that makes the same change.
@@ -148,9 +152,8 @@ module RailsAiContext
         end
         lines.concat(generated)
         # A missing param writes no migration, so nothing below applies to one.
-        return text_response(lines.join("\n")) if generated.first.to_s.start_with?("**Error:**")
+        return error_response(lines.join("\n")) if generated.first.to_s.start_with?("**Error:**")
 
-        # Show affected models
         lines.concat(show_affected_models(table, models, action: action, column: column))
         # A column change breaks the code that reads the column, which no
         # association names: that code is what the reader has to update.
@@ -313,20 +316,46 @@ module RailsAiContext
           COLUMN_TYPES
         end
 
-        # A create_table column's name, type and index modifier as GeneratedAttribute.parse reads them:
-        # `title:index` is an indexed string.
+        # create_table's column param split into its definitions; a comma inside
+        # braces, as in `price:decimal{10,2}`, belongs to its definition.
+        def column_entries(columns)
+          depth = 0
+          entries = [ +"" ]
+          columns.to_s.each_char do |char|
+            depth += 1 if char == "{"
+            depth -= 1 if char == "}" && depth.positive?
+            char == "," && depth.zero? ? entries << +"" : entries.last << char
+          end
+          # String#split drops the empty entries at the end.
+          entries.pop while entries.last&.empty?
+          entries
+        end
+
+        # A create_table column's name, type, index modifier and type options as GeneratedAttribute.parse
+        # reads them: `title:index` is an indexed string, `price:decimal{10,2}` a decimal with precision 10.
         def column_definition(definition)
           name, type, *modifier = definition.strip.split(":").map(&:strip)
           modifier = modifier.join(":").presence
           modifier, type = type, nil if %w[index uniq].include?(type)
-          [ name, type.presence || "string", modifier ]
+          type, braces = type.to_s.match(/\A(\w+)\{(.*)\}\z/)&.captures || [ type, nil ]
+          [ name, type.presence || "string", modifier, braces && type_options(type, braces) ]
+        end
+
+        # GeneratedAttribute.parse_type_and_options for the braces after a type; :invalid when it reads none.
+        def type_options(type, braces)
+          case braces
+          when /\A[a-z]+\z/ then %w[text binary].include?(type) ? ", size: :#{braces}" : :invalid
+          when /\A\d+\z/ then %w[string text binary integer].include?(type) ? ", limit: #{braces}" : :invalid
+          when /\A(\d+)[,.-](\d+)\z/ then type == "decimal" ? ", precision: #{$1}, scale: #{$2}" : :invalid
+          else :invalid
+          end
         end
 
         # A type no adapter knows writes a migration that fails when it runs.
         def unknown_type(action, column, type)
           written = case action
           when "add_column", "change_type" then [ type ]
-          when "create_table" then column.to_s.split(",").map { |definition| column_definition(definition)[1] }
+          when "create_table" then column_entries(column).map { |definition| column_definition(definition)[1] }
           end
           bad = Array(written).compact.reject(&:empty?).find { |t| !column_types.include?(t) }
           return nil unless bad
@@ -359,13 +388,19 @@ module RailsAiContext
           env_name = elsewhere&.first
           configuring = "#{RailsAiContext::AppDatabases.environment_phrase(elsewhere)} #{elsewhere.one? ? "configures" : "configure"}" if elsewhere
           configured = Array(found.values.first.last["migrations_paths"])
-          dirs = configured.any? ? configured.map { |path| File.expand_path(path, root.to_s) } : [ File.join(root.to_s, "db", "#{names.first}_migrate") ]
+          # Rails falls back to db/migrate when migrations_paths is unset (ConnectionPool#migrations_paths).
+          dirs = configured.any? ? configured.map { |path| File.expand_path(path, root.to_s) } : [ File.join(root.to_s, "db", "migrate") ]
           target = { flag: " --database #{names.first}", env: env_name, dirs: dirs }
           paths = configured.join(", ")
+          landing = if configured.empty?
+            "db/migrate, which every database without its own migrations_paths reads, and " \
+              "#{"#{env_name}'s " if env_name}`bin/rails db:migrate` runs it on each of them."
+          else
+            "#{env_name ? paths : "that database's migrations_paths"} and #{"#{env_name}'s " if env_name}`bin/rails db:migrate` runs it there."
+          end
           note = "**Database:** `#{table}` is in #{[ names[0..-2].join(", "), names.last ].reject(&:empty?).join(" and ")}" \
                  "#{", which #{configuring} and this environment does not" if env_name}: generate with #{"`RAILS_ENV=#{env_name}` and " if env_name}`#{target[:flag].strip}` " \
-                 "so the migration lands in #{env_name && !paths.empty? ? paths : "that database's migrations_paths"} and " \
-                 "#{"#{env_name}'s " if env_name}`bin/rails db:migrate` runs it there."
+                 "so the migration lands in #{landing}"
           groups = found.group_by { |_, (_, entry)| Array(entry["migrations_paths"]) }
           if groups.size > 1
             note += " Those databases read different migrations_paths, so generate it once per database: " \
@@ -384,6 +419,15 @@ module RailsAiContext
           note ? "**Warning:** Table `#{table}` is not in the schema the replay built. #{note}" : "**Warning:** Table `#{table}` not found in current schema. #{consequence}"
         end
 
+        # The warning for a migration on a column the schema lacks: a missing table, which a replay that
+        # skipped helper calls may only have missed, or a missing column on a table it has.
+        def missing_column_lines(table, column, schema = cached_context[:schema])
+          return [ absent_table_warning(schema, table, "This migration will fail."), "" ] unless RailsAiContext::Payload.schema_table(schema, table)
+          return [] if column_exists?(table, column)
+
+          [ "**Warning:** Column `#{column}` does not exist on `#{table}`. This migration will fail with `ActiveRecord::StatementInvalid`.", "" ]
+        end
+
         def generate_add_column(table, column, type, options, table_exists, target = nil, schema = nil)
           return [ "**Error:** column name is required for add_column" ] unless column
           type ||= "string"
@@ -395,7 +439,7 @@ module RailsAiContext
           end
 
           if table_exists && column_exists?(table, column)
-            lines << "**Warning:** Column `#{column}` already exists on `#{table}`. This migration will fail with `DuplicateColumn` error."
+            lines << "**Warning:** Column `#{column}` already exists on `#{table}`. This migration will fail with `ActiveRecord::StatementInvalid`."
             lines << ""
           end
 
@@ -443,20 +487,11 @@ module RailsAiContext
 
           lines = []
 
-          table_exists = !RailsAiContext::Payload.schema_table(schema, table).nil?
-          unless table_exists
-            lines << absent_table_warning(schema, table, "This migration will fail.")
-            lines << ""
-          end
-
-          if table_exists && !column_exists?(table, column)
-            lines << "**Warning:** Column `#{column}` does not exist on `#{table}`. This migration will fail with `ActiveRecord::StatementInvalid`."
-            lines << ""
-          end
+          lines.concat(missing_column_lines(table, column, schema))
 
           class_name = migration_class_name("remove", table, column)
 
-          # Check if column is referenced
+          # The type the reversible remove_column needs, from the schema when it has the column.
           col_type = find_column_type(table, column, schema) || type || "string"
 
           lines.push("**Run:** `#{generate_command("#{class_name} #{column}#{":#{col_type}" if bare_type?(col_type)}", target)}`", "") unless target == false
@@ -493,13 +528,10 @@ module RailsAiContext
 
           lines = []
 
-          if !column_exists?(table, column)
-            lines << "**Warning:** Column `#{column}` does not exist on `#{table}`. This migration will fail with `ActiveRecord::StatementInvalid`."
-            lines << ""
-          end
+          lines.concat(missing_column_lines(table, column))
 
           lines << "```ruby"
-          lines << "class Rename#{column.camelize}To#{new_name.camelize}In#{table.camelize} < ActiveRecord::Migration[#{rails_version}]"
+          lines << "class #{migration_name("rename_column", table, column, new_name, nil)} < ActiveRecord::Migration[#{rails_version}]"
           lines << "  def change"
           lines << "    rename_column :#{table}, :#{column}, :#{new_name}"
           lines << "  end"
@@ -516,21 +548,18 @@ module RailsAiContext
 
           lines = []
 
-          if !column_exists?(table, column)
-            lines << "**Warning:** Column `#{column}` does not exist on `#{table}`. This migration will fail with `ActiveRecord::StatementInvalid`."
-            lines << ""
-          end
+          lines.concat(missing_column_lines(table, column))
 
           existing = index_exists?(table, column)
           if existing
-            lines << "**Warning:** An index on `#{table}.#{column}` already exists. This migration will fail with `DuplicateIndex` error."
+            lines << "**Warning:** An index on `#{table}.#{column}` already exists. This migration will fail with `ActiveRecord::StatementInvalid`."
             lines << ""
           end
 
           opts = options ? ", #{options}" : ""
 
           lines << "```ruby"
-          lines << "class AddIndexTo#{table.camelize}On#{column.camelize} < ActiveRecord::Migration[#{rails_version}]"
+          lines << "class #{migration_name("add_index", table, column, nil, nil)} < ActiveRecord::Migration[#{rails_version}]"
           lines << "  def change"
           lines << "    add_index :#{table}, :#{column}#{opts}"
           lines << "  end"
@@ -605,7 +634,7 @@ module RailsAiContext
           foreign_key = fk_target && !given_key ? foreign_key_option(schema, fk_target, reference) : ""
           reference_call = "add_reference :#{table}, :#{reference}#{key_type_option(schema, table, to_table)}#{", #{options}" if options}"
           lines << "```ruby"
-          lines << "class Add#{written.camelize}To#{table.camelize} < ActiveRecord::Migration[#{rails_version}]"
+          lines << "class #{migration_name("add_association", table, column, nil, type)} < ActiveRecord::Migration[#{rails_version}]"
           lines << "  def change"
           lines << "    #{reference_call}#{foreign_key}"
           lines << "  end"
@@ -685,7 +714,7 @@ module RailsAiContext
         # optional (a root has no parent) and names its children.
         def association_model_lines(table, reference, to_table)
           owner = table_owner(table)
-          lines = [ "**Also add to models:**", "```ruby", "# #{model_path(owner)}" ]
+          lines = [ "**Also add to models:**", "```ruby", "# #{owner_file(table, owner) || NO_OWNER % table}" ]
           unless to_table
             lines << "belongs_to :#{reference}, class_name: \"...\" # the model of the table it points at"
             return lines << "```"
@@ -698,7 +727,7 @@ module RailsAiContext
             lines << "has_many :children, class_name: \"#{class_name_for(target, target)}\", foreign_key: :#{reference}_id, inverse_of: :#{reference}, dependent: :destroy"
           else
             lines << "belongs_to :#{reference}#{class_option}"
-            lines << "" << "# #{model_path(target)}"
+            lines << "" << "# #{owner_file(to_table, target) || NO_OWNER % to_table}"
             inverse = class_option.empty? ? "" : ", foreign_key: :#{reference}_id, inverse_of: :#{reference}"
             lines << "has_many :#{table}#{class_name_option(target, table.camelize.singularize, owner)}#{inverse}, dependent: :destroy"
           end
@@ -724,6 +753,16 @@ module RailsAiContext
 
         def model_path(model)
           Payload.model_file(cached_context, model) || "app/models/#{model.underscore}.rb"
+        end
+
+        NO_OWNER = "no model reads `%s` in the migration's database"
+
+        # The owner's file, or nil when models read the table only in another database:
+        # the conventional name would point at one of those.
+        def owner_file(table, owner)
+          models = Payload.models(cached_context)
+          recorded = models.any? { |_, data| data.is_a?(Hash) && data[:table_name].to_s == table }
+          model_path(owner) unless recorded && models_for_table(table, models).empty?
         end
 
         def schema_known?(schema)
@@ -795,10 +834,7 @@ module RailsAiContext
 
           lines = []
 
-          if !column_exists?(table, column)
-            lines << "**Warning:** Column `#{column}` does not exist on `#{table}`. This migration will fail with `ActiveRecord::StatementInvalid`."
-            lines << ""
-          end
+          lines.concat(missing_column_lines(table, column))
 
           opts = options ? ", #{options}" : ""
 
@@ -809,8 +845,8 @@ module RailsAiContext
           lines << "**Warning:** Changing column type may cause data loss if types are incompatible."
           lines << ""
           lines << "```ruby"
-          lines << "class Change#{column.camelize}TypeIn#{table.camelize} < ActiveRecord::Migration[#{rails_version}]"
-          up_cast = options.to_s.include?("using:") ? "" : using(table, column, original_type, type)
+          lines << "class #{migration_name("change_type", table, column, nil, type)} < ActiveRecord::Migration[#{rails_version}]"
+          up_cast = option_value(options, :using) ? "" : using(table, column, original_type, type)
           lines << "  def up"
           # PostgreSQL casts the default with the column, and refuses one it cannot cast; the down sets it back.
           lines << "    change_column_default :#{table}, :#{column}, nil" if !up_cast.empty? && current_default?(table, column)
@@ -841,18 +877,22 @@ module RailsAiContext
             lines << ""
           end
           lines << "```ruby"
-          lines << "class Create#{table.camelize} < ActiveRecord::Migration[#{rails_version}]"
+          lines << "class #{migration_name("create_table", table, nil, nil, nil)} < ActiveRecord::Migration[#{rails_version}]"
           lines << "  def change"
           schema = cached_context[:schema]
           key_type = app_key_type(schema) unless option_value(options, :id)
           lines << "    create_table :#{table}#{", id: :#{key_type}" if key_type}#{", #{options}" if options} do |t|"
 
           if columns_str
-            columns_str.split(",").each do |col|
-              name, type, modifier = column_definition(col)
+            column_entries(columns_str).each do |col|
+              name, type, modifier, type_options = column_definition(col)
               index = { "index" => "", "uniq" => ", unique: true" }[modifier] if modifier
               if modifier && !index
                 return [ "**Error:** `#{echo_input(col.strip)}`: only `index` and `uniq` can follow a column's type." ]
+              end
+              if type_options && (type_options == :invalid || %w[references belongs_to].include?(type))
+                return [ "**Error:** `#{echo_input(col.strip)}`: here, braces after a type take a limit (`string{40}`), " \
+                         "a size (`text{medium}`) or a precision and scale (`decimal{10,2}`)." ]
               end
               if %w[references belongs_to].include?(type)
                 to_table = name.to_s.pluralize
@@ -866,7 +906,7 @@ module RailsAiContext
                 unique = ", index: { unique: true }" if modifier == "uniq"
                 lines << "      t.#{type} :#{name}#{key_type_option(schema, table, to_table)}#{unique}#{foreign_key}"
               else
-                lines << "      t.#{type} :#{name}"
+                lines << "      t.#{type} :#{name}#{type_options}"
                 lines << "      t.index :#{name}#{index}" if index
               end
             end
@@ -887,14 +927,16 @@ module RailsAiContext
         # when the gem is actually present in the project's Gemfile.lock.
         #
         # Catalog covers the most common breaking-change patterns (columns, indexes);
-        # add_association's warning lives with the reference it rewrites.
+        # add_association's warning lives with the reference it rewrites. strong_migrations
+        # lets add_column with null: false and no default through (the database refuses it
+        # on a table with rows), so not_null_warning, not this section, covers that one.
         # Not exhaustive - see https://github.com/ankane/strong_migrations#checks for the full list.
         def strong_migrations_warnings(action, table, column, options)
           warnings = case action
           when "remove_column"
             [
               "**`remove_column` is unsafe under load.** strong_migrations requires:",
-              "  1. Add the column to `self.ignored_columns += %w[#{column}]` in `#{model_path(table_owner(table))}` first.",
+              "  1. Add the column to `self.ignored_columns += %w[#{column}]` #{ignored_columns_home(table)} first.",
               "  2. Deploy that change.",
               "  3. THEN run the migration in a separate deploy.",
               "  Or wrap in `safety_assured do ... end` if you accept the risk."
@@ -911,23 +953,13 @@ module RailsAiContext
             ]
           when "add_index"
             # strong_migrations only requires algorithm: :concurrently on
-            # PostgreSQL (its ACCESS EXCLUSIVE lock is the problem) - it
+            # PostgreSQL (its SHARE lock blocks writes) - it
             # doesn't flag plain add_index on MySQL/MariaDB or SQLite at all.
-            if family(table).postgresql? && !options.to_s.include?("concurrently")
+            algorithm = option_value(options, :algorithm)
+            if family(table).postgresql? && !(algorithm.is_a?(Prism::SymbolNode) && algorithm.unescaped == "concurrently")
               [
-                "**`add_index` without `algorithm: :concurrently`** acquires an `ACCESS EXCLUSIVE` lock on Postgres and blocks writes.",
+                "**`add_index` without `algorithm: :concurrently`** takes a `SHARE` lock on Postgres, which blocks writes to the table until the index is built.",
                 "Use `add_index :#{table}, :#{column}, algorithm: :concurrently` and add `disable_ddl_transaction!` at the top of the migration."
-              ]
-            end
-          when "add_column"
-            if not_null_without_default?(options)
-              [
-                if family(table).postgresql?
-                  "**Adding a `NOT NULL` column without a default rewrites the table** on older Postgres and fails on existing rows."
-                else
-                  "**Adding a `NOT NULL` column without a default** needs a value for every existing row."
-                end,
-                "Safer pattern: add the column nullable, backfill in batches, then add the NOT NULL constraint with `change_column_null`."
               ]
             end
           end
@@ -953,6 +985,11 @@ module RailsAiContext
           version.nil? || Gem::Version.new(version).release >= Gem::Version.new("2.7")
         rescue => e
           RailsAiContext.debug_fail(e, true, label: "strong_migrations_checks_mysql_foreign_keys?")
+        end
+
+        def ignored_columns_home(table)
+          file = owner_file(table, table_owner(table))
+          file ? "in `#{file}`" : "in the model on this table (#{NO_OWNER % table})"
         end
 
         # Every STI subclass records its base's table, so the owner is one whose
@@ -1045,12 +1082,28 @@ module RailsAiContext
         # table are looked up rather than derived: "admin_action_logs"
         # camelizes to a constant no app declares. The derived name is the
         # fallback for a payload whose models record no table.
+        # Only the models that read the table in the migration's database count.
         def models_for_table(table, models)
-          named = models.select { |_, d| d.is_a?(Hash) && d[:table_name].to_s == table }.keys.map(&:to_s)
-          return named if named.any?
+          named = models.select { |_, d| d.is_a?(Hash) && d[:table_name].to_s == table }
+          if named.any?
+            schema = Payload.section(cached_context, :schema)
+            database = migration_database(table, schema)
+            named = named.select { |_, d| Payload.model_databases(schema, d).include?(database) } if database
+            return named.keys.map(&:to_s)
+          end
 
           derived = Introspectors::TableName.model_for(table.singularize.camelize, nil, models)
           derived ? [ derived ] : []
+        end
+
+        # The database the migration runs on: the primary when it holds the
+        # table, else the one database that does. nil when none or several do.
+        def migration_database(table, schema)
+          databases = Payload.schema_databases(schema, table)
+          return nil if databases.empty?
+          return "primary" if on_primary?(table)
+
+          databases.first if databases.one?
         end
 
         def column_exists?(table, column)

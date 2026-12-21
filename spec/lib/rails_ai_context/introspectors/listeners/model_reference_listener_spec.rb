@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::ModelReferenceListener do
   def detect_models(source)

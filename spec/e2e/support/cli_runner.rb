@@ -9,6 +9,10 @@ module E2E
       def success? = status.success?
       def exit_status = status.exitstatus
       def output = "#{stdout}\n#{stderr}"
+      # SafeCall answers a tool that raises with "Tool rails_x failed:
+      # NoMethodError: ..." and the CLI exits 1, the same status as an
+      # ordinary error answer, so a crash shows only in this line.
+      def crash = output[/^Tool rails_.* failed: .*$/]
       def to_s
         "[#{command.inspect}] exit=#{exit_status}\nstdout:\n#{stdout}\nstderr:\n#{stderr}"
       end
@@ -18,12 +22,10 @@ module E2E
       @app = app_builder
     end
 
-    # Run `rails ai:tool[name]` via bin/rails (in-Gemfile path).
+    # Run `rails ai:tool[name]` via bin/rails (in-Gemfile path). Each param
+    # is its own argv word (`table=users detail=full`), as the task reads them.
     def rake_tool(tool_name, params = {})
-      param_str = params.map { |k, v| "#{k}=#{v}" }.join(" ")
-      cmd = [ "bin/rails", "ai:tool[#{tool_name}]" ]
-      cmd << param_str unless param_str.empty?
-      run(cmd)
+      run([ "bin/rails", "ai:tool[#{tool_name}]", *params.map { |k, v| "#{k}=#{v}" } ])
     end
 
     # Run `rails-ai-context tool <name>` via the CLI binary.

@@ -44,6 +44,41 @@ RSpec.describe "RailsAiContext.debug_fail" do
     expect(output).to eq("[rails-ai-context] detect_form_builders failed: boom\n")
   end
 
+  describe "inside collecting_failures" do
+    it "records each failure by its label and keeps the first error" do
+      ENV.delete("DEBUG")
+      value, failures = RailsAiContext.collecting_failures do
+        RailsAiContext.debug_fail(error, [], label: "extract_turbo_frames")
+        RailsAiContext.debug_fail(RuntimeError.new("again"), [], label: "extract_turbo_frames")
+        RailsAiContext.debug_fail(RuntimeError.new("other"), nil, label: "detect_morph_meta")
+        :answered
+      end
+
+      expect(value).to eq(:answered)
+      expect(failures).to eq([ { collector: "extract_turbo_frames", error: "boom" }, { collector: "detect_morph_meta", error: "other" } ])
+    end
+
+    it "records nothing for a rescue that loses nothing" do
+      ENV.delete("DEBUG")
+      _, failures = RailsAiContext.collecting_failures { RailsAiContext.debug_fail(error, label: "eager_load_dir app/models", missing: false) }
+
+      expect(failures).to eq([])
+    end
+
+    it "records nothing outside the block, and a nested run does not leak into the outer one" do
+      ENV.delete("DEBUG")
+      RailsAiContext.debug_fail(error, [], label: "before")
+      _, outer = RailsAiContext.collecting_failures do
+        _, inner = RailsAiContext.collecting_failures { RailsAiContext.debug_fail(error, [], label: "inner") }
+        expect(inner).to eq([ { collector: "inner", error: "boom" } ])
+        RailsAiContext.debug_fail(error, [], label: "outer")
+      end
+
+      expect(outer).to eq([ { collector: "outer", error: "boom" } ])
+      expect(Thread.current[RailsAiContext::COLLECTOR_FAILURES]).to be_nil
+    end
+  end
+
   it "still returns the fallback under DEBUG" do
     result = nil
     with_debug("1") { result = RailsAiContext.debug_fail(error, { a: 1 }, label: "thing") }

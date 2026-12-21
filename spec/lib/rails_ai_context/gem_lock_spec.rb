@@ -67,10 +67,6 @@ RSpec.describe RailsAiContext::GemLock do
     expect(lock.present?("rails")).to be true
   end
 
-  it "names each PATH section's remote, as the one lockfile reader" do
-    expect(lock.path_remotes).to eq([ "engines/billing" ])
-  end
-
   # The binary hands a command to the app's own copy of the gem, which it
   # finds through the section that copy is locked from.
   it "names the source each gem is locked from" do
@@ -83,7 +79,7 @@ RSpec.describe RailsAiContext::GemLock do
   it "names a PATH remote in a lockfile with CRLF line ends" do
     File.write(File.join(@root, "Gemfile.lock"), lock_text.gsub("\n", "\r\n"))
 
-    expect(described_class.for(@root).path_remotes).to eq([ "engines/billing" ])
+    expect(described_class.for(@root).source("billing")).to eq([ :path, "engines/billing" ])
   end
 
   it "matches a name exactly, so a longer gem name is not its prefix" do
@@ -276,6 +272,18 @@ RSpec.describe RailsAiContext::GemLock do
     end
   end
 
+  it "reads the Gemfile's ruby line when the lockfile names no gems" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "Gemfile"), "source \"https://rubygems.org\"\n\nruby \"3.2.4\"\n")
+      File.write(File.join(dir, "Gemfile.lock"), "not a lockfile\n")
+
+      spec = described_class.for(dir)
+
+      expect(spec.reason).to eq("Gemfile.lock has no specs section")
+      expect(spec.ruby_version).to eq("3.2.4")
+    end
+  end
+
   it "reads gems.locked beside gems.rb, the pair Bundler uses before Gemfile" do
     Dir.mktmpdir do |dir|
       File.write(File.join(dir, "gems.rb"), "source \"https://rubygems.org\"\nruby \"3.4.9\"\ngem \"devise\"\n")
@@ -464,6 +472,41 @@ RSpec.describe RailsAiContext::GemLock do
       end
     end
 
+    it "reads .mise.toml over mise.toml and .mise.local.toml over mise.local.toml, as mise does" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "mise.toml"), "[tools]\nruby = \"2.7.8\"\n")
+        File.write(File.join(dir, ".mise.toml"), "[tools]\nruby = \"2.6.10\"\n")
+        expect(described_class.for(dir).ruby_versions).to eq(".mise.toml" => "2.6.10")
+
+        File.write(File.join(dir, "mise.local.toml"), "[tools]\nruby = \"3.3.6\"\n")
+        File.write(File.join(dir, ".mise.local.toml"), "[tools]\nruby = \"3.4.9\"\n")
+        expect(described_class.for(dir).ruby_versions).to eq(".mise.local.toml" => "3.4.9")
+      end
+    end
+
+    # mise's config filenames, lowest precedence first per directory, read in reverse; a conf.d glob's later name wins,
+    # and conf.d/*.toml takes the *.local.toml fragments while mise's env_conf_d is off, its default.
+    it "reads every project file mise reads, in mise's order" do
+      order = %w[.mise.local.toml mise.local.toml mise/config.local.toml mise/conf.d/web/mise.local.toml .mise/config.local.toml
+                 .mise/conf.d/web/mise.local.toml .config/mise.local.toml .config/mise/mise.local.toml .config/mise/config.local.toml
+                 .config/mise/conf.d/web/mise.local.toml .mise.toml mise.toml mise/config.toml mise/conf.d/web/mise.toml mise/conf.d/b.toml
+                 mise/conf.d/a.local.toml .mise/config.toml .mise/conf.d/web/mise.toml .mise/conf.d/b.toml .config/mise.toml
+                 .config/mise/mise.toml .config/mise/config.toml .config/mise/conf.d/web/mise.toml .config/mise/conf.d/b.toml]
+      Dir.mktmpdir do |dir|
+        [ *order, "mise/conf.d/.z.toml", "mise/conf.d/.web/mise.toml" ].each_with_index do |name, index|
+          write_file(dir, name, "[tools]\nruby = \"3.0.#{index}\"\n")
+        end
+
+        read = order.each_with_index.map do |name, index|
+          found = described_class.for(dir).ruby_versions
+          File.delete(File.join(dir, name))
+          found == { name => "3.0.#{index}" } ? name : found
+        end
+        expect(read).to eq(order)
+        expect(described_class.for(dir).ruby_versions).to eq({})
+      end
+    end
+
     it "reads the ruby tool written as its own [tools.ruby] table" do
       Dir.mktmpdir do |dir|
         File.write(File.join(dir, "mise.toml"), "[tools.ruby]\nversion = \"3.3.6\"\n\n[env]\nversion = \"no\"\n")
@@ -475,8 +518,7 @@ RSpec.describe RailsAiContext::GemLock do
     it "reads the project config mise keeps in .mise/config.toml and .config/mise/config.toml" do
       %w[.mise/config.toml .config/mise/config.toml].each do |name|
         Dir.mktmpdir do |dir|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), "[tools]\nruby = \"3.3.6\"\n")
+          write_file(dir, name, "[tools]\nruby = \"3.3.6\"\n")
           expect(described_class.for(dir).ruby_versions).to eq(name => "3.3.6")
         end
       end

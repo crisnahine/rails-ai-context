@@ -340,7 +340,6 @@ module RailsAiContext
       end
 
       def extract_columns(table)
-        schema_defaults = parse_schema_defaults_for_table(table)
         key = nil
 
         connection.columns(table).map do |col|
@@ -366,8 +365,6 @@ module RailsAiContext
             key ||= Array(connection.primary_key(table))
             entry[:type] = DumpedColumn.serial_name(entry[:type], key == [ col.name ])
           end
-          # Supplement with schema.rb default when live DB returns nil
-          entry[:default] = schema_defaults[col.name] if entry[:default].nil? && schema_defaults[col.name]
           DumpedColumn.without_nils(entry)
         end
       end
@@ -412,13 +409,6 @@ module RailsAiContext
       rescue => e
         # Some adapters don't support foreign_keys.
         RailsAiContext.debug_fail(e, [], label: "extract_foreign_keys")
-      end
-
-      # Supplements live DB column data when the adapter returns nil defaults.
-      def parse_schema_defaults_for_table(table)
-        schema_reader.defaults_for(table)
-      rescue => e
-        RailsAiContext.debug_fail(e, {}, label: "parse_schema_defaults_for_table")
       end
 
       def schema_reader
@@ -697,9 +687,10 @@ module RailsAiContext
           end
           dumps[name] = {
             adapter: "static_parse", tables: tables, total_tables: SchemaConventions.table_count(tables), **replayed_lists(replayed),
+            skipped_calls: (replayed.counts.skipped if replayed.counts.skipped.any?),
             note: "Reconstructed from the migrations in #{dirs.map { |dir| relative_dump_path(dir) }.join(', ')} (#{connection_state}, #{said})" \
-                  "#{assumed_order(replayed.counts)}"
-          }.merge(database_files(dump, dirs))
+                  "#{replay_gaps(tables, replayed.counts)}"
+          }.compact.merge(database_files(dump, dirs))
         end
         dumps
       end
@@ -923,17 +914,22 @@ module RailsAiContext
         @connection_state || "no DB connection"
       end
 
+      def replay_note(tables, counts)
+        _, dump = SchemaDumpPath.present(app.root.to_s)
+        "Reconstructed from #{CountPhrase.call(migration_files.size, "migration file")} " \
+          "(#{connection_state}, #{dump ? "#{relative_dump_path(dump)} declares no tables" : "no #{relative_dump_path(schema_dump_name)}"})" + replay_gaps(tables, counts)
+      end
+
+      # What a replay could not read, so a note on the primary or a secondary database never passes a partial schema as whole.
       # A table whose create_table names it through the class has no literal to read, so the
       # count says how many names came from the file instead.
-      def replay_note(tables, counts)
+      def replay_gaps(tables, counts)
         inferred = tables.count { |_, data| data[:inferred_name] }
-        _, dump = SchemaDumpPath.present(app.root.to_s)
-        note = "Reconstructed from #{CountPhrase.call(migration_files.size, "migration file")} " \
-               "(#{connection_state}, #{dump ? "#{relative_dump_path(dump)} declares no tables" : "no schema.rb"})"
+        note = +""
         note += ", #{CountPhrase.call(inferred, "table name")} read from the file rather than the create_table call" if inferred.positive?
         note += ", #{CountPhrase.call(counts.unnamed, "create_table call")} left unnamed" if counts.unnamed.positive?
         note += ", #{CountPhrase.call(counts.unnamed_columns, "added column")} left unnamed" if counts.unnamed_columns.positive?
-        note += ", #{CountPhrase.call(counts.helper_calls, "migration helper call")} not replayed" if counts.helper_calls.positive?
+        note += ", #{CountPhrase.call(counts.helper_calls, "migration statement")} not replayed" if counts.helper_calls.positive?
         note += ", #{CountPhrase.call(counts.failed_files, "migration file")} it could not read" if counts.failed_files.positive?
         note + assumed_order(counts)
       end
@@ -945,10 +941,9 @@ module RailsAiContext
         ", #{SchemaConventions.mysql_order_assumed_phrase(counts.mysql_order_assumed)}"
       end
 
-      # Reconstruct schema by replaying migrations in order.
-      # Handles: create_table, add_column, remove_column, rename_column,
-      # rename_table, drop_table, change_column, add_index, add_reference,
-      # add_foreign_key, add_timestamps.
+      # Reconstruct schema by replaying migrations in order. MigrationReplay
+      # and its listener hold the statements it replays; the rest are counted
+      # in skipped_calls.
       def parse_migrations
         pk_type = SchemaConventions.implicit_pk_type(app.root.to_s)
         replayed = MigrationReplay.replayed(migrations_dirs, pk_type: pk_type, root: app.root.to_s,

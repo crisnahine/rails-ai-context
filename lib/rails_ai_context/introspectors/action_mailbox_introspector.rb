@@ -12,7 +12,7 @@ module RailsAiContext
       def call
         mailboxes, routes = extract
         {
-          installed: defined?(ActionMailbox) ? true : false,
+          installed: framework_loaded?("actionmailbox", :ActionMailbox),
           mailboxes: mailboxes,
           routes: routes
         }

@@ -222,9 +222,9 @@ module RailsAiContext
     PASSTHROUGH_OUTPUT = /\A\(?\s*(?:#{PLAN_IDENT}\.)?#{PLAN_IDENT}\s*\)?\z/
 
     # SHOW reads a setting and PostgreSQL has no DESCRIBE, so these have no plan.
-    # Every other statement is planned, as is whatever a leading EXPLAIN would run.
+    # Every other statement is planned, as is whatever a leading EXPLAIN would run. PostgreSQL reads ANALYSE as ANALYZE.
     NO_PLAN = /\A\s*(?:SHOW|DESCRIBE|DESC)\b/i
-    EXPLAIN_PREFIX = /\A\s*EXPLAIN\s+(?:\([^)]*\)\s*)?(?:ANALYZE\s+)?(?:VERBOSE\s+)?/i
+    EXPLAIN_PREFIX = /\A\s*EXPLAIN\s+(?:\([^)]*\)\s*)?(?:ANALY[SZ]E\s+)?(?:VERBOSE\s+)?/i
     # A generic plan leaves $1 unbound, so the statement under it is planned only with the option. The server reads
     # the option's last value, quoted or not, and anything but a false spelling of it is true.
     EXPLAIN_OPTIONS = /\A\s*EXPLAIN\s*\(([^)]*)\)/i
@@ -622,9 +622,17 @@ module RailsAiContext
     # An alias or an expression renames a column past the redaction that
     # reads output names, so a statement naming a secret column is refused whole.
     def secret_column_refusal(offending)
+      "Blocked: query references secret column `#{offending}`. " \
+        "Name the columns you need; `#{offending}` is secret and never " \
+        "returned, and an alias or expression over it cannot be redacted after " \
+        "the query runs, so the whole query is refused. #{way_out(offending)}"
+    end
+
+    # How a secret column is released, or why it cannot be. Every refusal that names one ends with it.
+    def way_out(offending)
       source = @secrets.generated_from(offending)
       reads = "`#{offending}` is a generated column that reads `#{source}`" if source
-      way_out = if @secrets.encrypted?(offending)
+      if @secrets.encrypted?(offending)
         if source
           "#{reads}, an `encrypts` value, so config.query_allowed_columns does not release it."
         else
@@ -634,10 +642,6 @@ module RailsAiContext
         "#{"#{reads}. " if source}If `#{offending}` is not secret in your app, add \"#{offending}\" to query_allowed_columns in " \
           ".rails-ai-context.yml (or in config/initializers/rails_ai_context.rb where the app bundles the gem)."
       end
-      "Blocked: query references secret column `#{offending}`. " \
-        "Name the columns you need; `#{offending}` is secret and never " \
-        "returned, and an alias or expression over it cannot be redacted after " \
-        "the query runs, so the whole query is refused. #{way_out}"
     end
 
     def comment_free(sql)
@@ -838,6 +842,9 @@ module RailsAiContext
       plan = DatabaseFamily::PostgresqlPlan.new(top)
       refusal = unread_relation_refusal(plan)
       return refusal if refusal
+      # The schemas the plan reached can hold secret columns the text check did not know of.
+      offending = @secrets.named_in(mask_sql_literals(text))
+      return secret_column_refusal(offending) if offending
 
       raw = plan.nodes.flat_map { |node| plan.expressions(node) }
       outputs = []
@@ -871,12 +878,12 @@ module RailsAiContext
       if (col = secret_column_in_plan(outputs, conds))
         return "Blocked: the query's plan uses the secret column `#{col}` (expanded from a " \
           "wildcard or a row reference). Name the other columns you need; `#{col}` is " \
-          "never returned."
+          "never returned. #{way_out(col)}"
       end
       if (col = laundered_secret_column(plan))
         return "Blocked: the query passes the secret column `#{col}` through a CTE, subquery " \
           "or set operation whose output the tool cannot map to a column, so it could leave " \
-          "unredacted. Name the other columns you need; `#{col}` is never returned."
+          "unredacted. Name the other columns you need; `#{col}` is never returned. #{way_out(col)}"
       end
       if (fn = volatile_function(called)) && PG_VOLATILE_ALLOWLIST.include?(fn)
         "Blocked: the database holds a VOLATILE function named #{fn} that rails_query cannot vouch for, so rails_query runs no " \
@@ -919,14 +926,13 @@ module RailsAiContext
     # A secret name the text check passed as a literal runs only when a plan cleared the checks,
     # so the plan backs a masker that a quote trick fooled.
     def unvouched_literal_refusal(text, plan)
-      return nil unless @family.plan_checks?
+      return nil if plan || !@family.plan_checks?
 
       offending = @secrets.named_in(text) or return nil
-      return nil if plan && @secrets.named_in(mask_sql_literals(text)).nil?
 
       "Blocked: query references secret column `#{offending}`. It is read as data " \
         "only when the query plan confirms it, and the plan could not be obtained, so the " \
-        "query is refused. Name the columns you need; `#{offending}` is never returned."
+        "query is refused. Name the columns you need; `#{offending}` is never returned. #{way_out(offending)}"
     end
 
     # A whole-row `alias.*` where any relation the alias stands for holds a secret column. An alias the
@@ -990,8 +996,15 @@ module RailsAiContext
       output.flat_map { |expr| plan.base_columns(expr) }.select { |rel, col| @secrets.of_relation(rel).include?(col) }.to_set
     end
 
+    # The plan prints a name with a capital, a $ or a keyword in double quotes ("BumpCounter"(...)), so a quoted name is read too.
+    # lower(p.proname) folds ASCII alone or every letter, as the name's collation says, so both folds are asked for.
     def function_names(exprs)
-      exprs.each_with_object(Set.new) { |expr, names| expr.scan(/([A-Za-z_]\w*)\s*\(/) { |(fn)| names << fn.downcase } }
+      exprs.each_with_object(Set.new) do |expr, names|
+        expr.scan(/(?:([[:alpha:]_][[:alnum:]_$]*)|"((?:""|[^"])+)")\s*\(/) do |bare, quoted|
+          name = bare || quoted.gsub('""', '"')
+          names << name.downcase(:ascii) << name.downcase
+        end
+      end
     end
 
     # A name on the read-only list vouches for the server's own function or a C function alone: while the database holds a

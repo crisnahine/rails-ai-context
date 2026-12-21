@@ -108,7 +108,7 @@ Install the rails-ai-context gem in this Rails app so you can read its schema, m
 
 1. Run `ruby -v` and `bundle exec rails -v`. rails-ai-context needs Ruby 3.1+ and Rails 7.0+. If either is older, stop and tell me.
 2. Pick TOOL, the key for the AI tool you are: claude (Claude Code), cursor (Cursor), copilot (GitHub Copilot in VS Code), opencode (OpenCode), codex (Codex CLI). If you are another AI tool, stop and tell me to use the "Another MCP client" prompt instead.
-3. Run `bundle add rails-ai-context --group development --version '>= 5.35.0'`. If the Gemfile already lists it, run `bundle update rails-ai-context --conservative` instead. Then run `bundle exec rails-ai-context version`: it must print 5.35.0 or newer, the first version with the flags used below. If it is older, the Gemfile pins it: change its rails-ai-context line to `gem "rails-ai-context", ">= 5.35.0", group: :development` and run `bundle update rails-ai-context --conservative`. If Bundler refuses (a frozen or deployment bundle), run `gem install rails-ai-context -v '>= 5.35.0'` instead and use `rails-ai-context init --tools TOOL --defaults` in step 4.
+3. Run `bundle add rails-ai-context --group development --version '>= 5.35.1'`. If the Gemfile already lists it, run `bundle update rails-ai-context --conservative` instead. Then run `bundle exec rails-ai-context version`: it must print 5.35.1 or newer, the first version with every flag and tool these prompts use. If it is older, the Gemfile pins it: change its rails-ai-context line to `gem "rails-ai-context", ">= 5.35.1", group: :development` and run `bundle update rails-ai-context --conservative`. If Bundler refuses (a frozen or deployment bundle), run `gem install rails-ai-context -v '>= 5.35.1'` instead and use `rails-ai-context init --tools TOOL --defaults` in step 4.
 4. Run `bundle exec rails generate rails_ai_context:install --tools TOOL --defaults`. If it fails because the app can't boot, run `bundle exec rails-ai-context init --tools TOOL --defaults` instead; that one reads the source files when the app won't start.
 5. Run `bundle exec rails-ai-context tool onboard` (or `rails-ai-context tool onboard` if you used gem install) and check it describes this app.
 6. Tell me which files changed, then the "Next step" lines the install printed for TOOL, word for word. I have to do that step before your rails-ai-context MCP tools appear.
@@ -629,7 +629,7 @@ says, and never in a public issue. Only the latest 5.x release gets security fix
 | [Copy-paste prompts](docs/PROMPTS.md) | Let your AI tool install, change, remove or use the gem |
 | [Quickstart](docs/QUICKSTART.md) | Up and running in 5 minutes |
 | [AI tool setup](docs/SETUP.md) | Claude Code, Cursor, Copilot, OpenCode, Codex CLI, HTTP transport |
-| [Guide](docs/GUIDE.md) | Every command, parameter and option |
+| [Guide](docs/GUIDE.md) | Every command and option |
 | [Tools reference](docs/TOOLS.md) | All 35 tools with every parameter |
 | [Recipes](docs/RECIPES.md) | Real workflows, end to end |
 | [CLI reference](docs/CLI.md) | Commands, flags and argument syntax |

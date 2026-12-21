@@ -159,11 +159,6 @@ module RailsAiContext
 
       private
 
-      # One file cannot see its ancestor, so the inherited answer is filled in
-      # over the finished listing, walked by the parent name each entry
-      # carries. Every walk reads the listing as it was, before any entry took
-      # on its ancestors' actions, and the child's own filters come off the
-      # union: an inherited method the child names in a callback is a filter.
       # A controller is an API controller when its chain reaches
       # ActionController::API. A file names only its own parent, so the chain
       # is followed through the listing and the base files it leaves out.
@@ -176,6 +171,11 @@ module RailsAiContext
         result
       end
 
+      # One file cannot see its ancestor, so the inherited answer is filled in
+      # over the finished listing, walked by the parent name each entry
+      # carries. Every walk reads the listing as it was, before any entry took
+      # on its ancestors' actions, and the child's own filters come off the
+      # union: an inherited method the child names in a callback is a filter.
       def fill_inherited_actions(result)
         unions = result.each_with_object({}) do |(name, info), acc|
           next unless info.is_a?(Hash)
@@ -403,8 +403,9 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, false, label: "gem_controller?")
       end
 
-      # Controller files not yet loaded as classes, keyed by the name the path
-      # camelizes to. Stats only: reflection has already named most of these,
+      # Every controller file, loaded as a class or not, keyed by the name the
+      # path camelizes to; the booted call skips the names reflection already
+      # listed. Stats only: reflection has already named most of these,
       # and reading their source here would be a read per file the caller
       # throws away. Callers resolve the declared constant where they need it.
       def discover_from_filesystem
@@ -419,7 +420,8 @@ module RailsAiContext
         end
       end
 
-      # Extract details purely from source file (for controllers not loaded as classes)
+      # Extract details purely from source file: every controller in the static
+      # tier, and in a booted app the ones reflection did not list.
       def extract_details_from_source(record, class_name, source)
         # Carry the file that was read: the declared name does not round-trip
         # back to a path. See GLOSSARY.md, "Declared constant".
@@ -446,7 +448,7 @@ module RailsAiContext
           respond_to_formats: declared[:respond_to_formats],
           rescue_from: extract_rescue_from(source, walked),
           rate_limits: declared[:rate_limits].presence,
-          turbo_stream_actions: extract_turbo_stream_actions(source),
+          turbo_stream_actions: extract_turbo_stream_actions(source, own + mixed_in),
           **ControllerSettings.from_source(source, root: app.root.to_s, within: class_name),
           file: relative_file
         }.compact
@@ -457,7 +459,7 @@ module RailsAiContext
 
       # The context is committed, so a load error names the file as the app does.
       def portable_message(error)
-        PortablePath.relativize_text(error.message, app.root)
+        PortablePath.portable_text(error.message, app.root)
       end
 
       def extract_controller_details(ctrl)
@@ -489,7 +491,7 @@ module RailsAiContext
           rescue_from: runtime_rescue_handlers(ctrl, extract_rescue_from(source, walked)),
           runtime_helper_methods: runtime_helper_methods(ctrl, walked).presence,
           rate_limits: declared[:rate_limits].presence,
-          turbo_stream_actions: extract_turbo_stream_actions(source),
+          turbo_stream_actions: extract_turbo_stream_actions(source, actions),
           **ControllerSettings.from_source(source, root: app.root.to_s, within: ctrl.name),
           file: relative_source_path(ctrl)
         }.compact
@@ -771,9 +773,12 @@ module RailsAiContext
         false
       end
 
+      # Devise's own devise_controller? is `is_a?(::DeviseController)`. Devise includes its
+      # Devise::Controllers modules into every ActionController::Base, so a Devise:: name in
+      # the ancestors says nothing about the controller.
       def devise_controller?(ctrl)
         return false unless defined?(::DeviseController)
-        ctrl < ::DeviseController || ctrl.ancestors.any? { |a| a.name&.start_with?("Devise::") }
+        ctrl <= ::DeviseController ? true : false
       rescue => e
         RailsAiContext.debug_fail(e, false, label: "devise_controller?")
       end
@@ -1088,9 +1093,9 @@ module RailsAiContext
         args = permit_call.arguments&.arguments || []
         args.each do |arg|
           case arg
-          when Prism::SymbolNode
+          when Prism::SymbolNode, Prism::StringNode
             permits << arg.unescaped
-          when Prism::KeywordHashNode
+          when Prism::KeywordHashNode, Prism::HashNode
             arg.elements.each do |assoc|
               next unless assoc.is_a?(Prism::AssocNode)
               key = extract_ast_value(assoc.key).to_s
@@ -1135,7 +1140,7 @@ module RailsAiContext
         args = expect_call.arguments&.arguments || []
         args.each do |arg|
           case arg
-          when Prism::SymbolNode
+          when Prism::SymbolNode, Prism::StringNode
             permits << arg.unescaped
           when Prism::KeywordHashNode, Prism::HashNode
             arg.elements.each do |assoc|
@@ -1163,7 +1168,7 @@ module RailsAiContext
       def collect_expect_array(array_node, key, permits, nested, arrays, hashes, computed)
         array_node.elements.each do |el|
           case el
-          when Prism::SymbolNode
+          when Prism::SymbolNode, Prism::StringNode
             permits << el.unescaped
           when Prism::ArrayNode
             # Doubly-wrapped array marks an array-of-hashes attribute
@@ -1219,13 +1224,16 @@ module RailsAiContext
         end
       end
 
+      # A key computed at run time is kept as written, the way filter_source keeps a computed value.
       def extract_ast_value(node)
         case node
         when Prism::SymbolNode       then node.unescaped
         when Prism::StringNode       then node.unescaped
         when Prism::IntegerNode      then node.value
         when Prism::ConstantReadNode then node.name.to_s
-        else "inferred"
+        # `"#{kind}_ids": []` - the label's slice carries the colon, so its parts are read.
+        when Prism::InterpolatedSymbolNode, Prism::InterpolatedStringNode then RailsAiContext::Redaction.source_slice(node.parts.map(&:slice).join)
+        else filter_source(node)
         end
       end
 
@@ -1238,7 +1246,7 @@ module RailsAiContext
         find_respond_to_blocks(parse_result.value, respond_to_blocks)
         nested = nested_ranges(walked)
         respond_to_blocks.reject! { |block| nested.any? { |range| range.cover?(block.location.start_offset) } }
-        respond_to_blocks.each { |block| find_format_calls(block, formats) }
+        respond_to_blocks.each { |block| find_format_calls(block, formats, RespondToBlock.collector(block)) }
         formats.uniq
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "block_formats AST")
@@ -1246,22 +1254,14 @@ module RailsAiContext
 
       def find_respond_to_blocks(node, blocks)
         return unless node.respond_to?(:child_nodes)
-        blocks << node.block if node.is_a?(Prism::CallNode) && node.name == :respond_to && node.block
+        blocks << node.block if node.is_a?(Prism::CallNode) && node.name == :respond_to && node.block.is_a?(Prism::BlockNode)
         node.child_nodes.compact.each { |child| find_respond_to_blocks(child, blocks) }
       end
 
-      def find_format_calls(node, formats)
+      def find_format_calls(node, formats, name = :format)
         return unless node.respond_to?(:child_nodes)
-        if node.is_a?(Prism::CallNode) && node.receiver
-          receiver = node.receiver
-          is_format = case receiver
-          when Prism::LocalVariableReadNode then receiver.name == :format
-          when Prism::CallNode then receiver.name == :format && receiver.receiver.nil?
-          else false
-          end
-          formats << node.name.to_s if is_format
-        end
-        node.child_nodes.compact.each { |child| find_format_calls(child, formats) }
+        formats << node.name.to_s if node.is_a?(Prism::CallNode) && RespondToBlock.collector?(node.receiver, name)
+        node.child_nodes.compact.each { |child| find_format_calls(child, formats, name) }
       end
 
       def extract_rescue_from(source, walked = class_body_walk(source))
@@ -1326,40 +1326,35 @@ module RailsAiContext
         !value.nil? && !inferred?(value)
       end
 
-      def extract_turbo_stream_actions(source)
+      # Only the controller's actions: a private helper or a def in a nested
+      # class that calls format.turbo_stream is no route of its own.
+      def extract_turbo_stream_actions(source, controller_actions)
         return [] if source.nil?
 
         parse_result = AstCache.parse_string(source)
         actions = []
         find_turbo_stream_in_defs(parse_result.value, nil, actions)
-        actions.uniq.sort
+        (actions.uniq & Array(controller_actions).map(&:to_s)).sort
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "extract_turbo_stream_actions AST")
       end
 
       # Walk AST tracking which DefNode we're inside,
       # look for format.turbo_stream calls
-      def find_turbo_stream_in_defs(node, current_def_name, actions)
+      def find_turbo_stream_in_defs(node, current_def_name, actions, name = :format)
         return unless node.respond_to?(:child_nodes)
 
         if node.is_a?(Prism::DefNode)
           current_def_name = node.name.to_s
         end
 
-        if node.is_a?(Prism::CallNode) && node.name == :turbo_stream && node.receiver
-          receiver = node.receiver
-          is_format = case receiver
-          when Prism::LocalVariableReadNode then receiver.name == :format
-          when Prism::CallNode then receiver.name == :format && receiver.receiver.nil?
-          else false
-          end
-          if is_format && current_def_name
-            actions << current_def_name
-          end
+        if node.is_a?(Prism::CallNode)
+          name = RespondToBlock.collector(node.block) if node.name == :respond_to && node.block.is_a?(Prism::BlockNode)
+          actions << current_def_name if node.name == :turbo_stream && current_def_name && RespondToBlock.collector?(node.receiver, name)
         end
 
         node.child_nodes.compact.each do |child|
-          find_turbo_stream_in_defs(child, current_def_name, actions)
+          find_turbo_stream_in_defs(child, current_def_name, actions, name)
         end
       end
 

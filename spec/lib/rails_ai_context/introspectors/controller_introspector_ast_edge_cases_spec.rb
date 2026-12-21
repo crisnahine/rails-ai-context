@@ -12,8 +12,8 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
 
   # ────────────────────────────────────────────────────────────
   # Edge case 1: Inline before_action block (no symbol arg)
-  # The old regex matched `before_action :symbol_name`.
-  # An inline block has no symbol - both versions should skip it.
+  # A block the app wrote has no method name, so it is named by its
+  # line, beside the symbol filter that follows it.
   # ────────────────────────────────────────────────────────────
   describe "inline before_action block" do
     let(:fixture) { File.join(Rails.root, "app/controllers/inline_block_controller.rb") }
@@ -47,17 +47,14 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
       GC.start
     end
 
-    it "skips the inline block filter and captures the symbol filter" do
+    it "names the inline block filter by its line and captures the symbol filter" do
       load fixture
       result = introspector.call
       ctrl = result[:controllers]["InlineBlockController"]
       filters = ctrl[:filters]
 
-      # The inline block filter should not appear (no symbol arg)
       names = filters.map { |f| f[:name] }
-      expect(names).to include("set_locale")
-      # Block-based filters either don't appear or appear differently,
-      # but should not crash
+      expect(names).to eq([ "block (line 2)", "set_locale" ])
     end
   end
 
@@ -305,9 +302,8 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
 
   # ────────────────────────────────────────────────────────────
   # Edge case 7: skip_before_action in source fallback
-  # The old regex did NOT match skip_before_action.
-  # The AST version includes it in filter_macros.
-  # This is a behavioral difference.
+  # skip_before_action is in ControllerFilters::MACROS, so the
+  # source reading reports the filter it skips.
   # ────────────────────────────────────────────────────────────
   describe "skip_before_action in source-only parsing" do
     it "includes skip_before_action in source-based filter extraction" do
@@ -339,9 +335,9 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
   end
 
   # ────────────────────────────────────────────────────────────
-  # Edge case 8: protect_from_forgery (not in filter_macros list)
-  # protect_from_forgery is a common controller macro but is NOT
-  # in the AST filter_macros list. Verify it doesn't appear.
+  # Edge case 8: protect_from_forgery (not in ControllerFilters::MACROS)
+  # protect_from_forgery is not in ControllerFilters::MACROS, so its own
+  # name is never listed as a filter.
   # ────────────────────────────────────────────────────────────
   describe "protect_from_forgery" do
     it "does not extract protect_from_forgery as a filter" do
@@ -368,7 +364,6 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
     end
   end
 
-  # ────────────────────────────────────────────────────────────
   describe "a permitted key written as a quoted symbol" do
     it "names it by the symbol it builds, not by its source text" do
       source = <<~'RUBY'
@@ -387,6 +382,7 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
     end
   end
 
+  # ────────────────────────────────────────────────────────────
   # Edge case 9: Strong params - params.permit without require
   # ────────────────────────────────────────────────────────────
   describe "params.permit without require" do
@@ -467,7 +463,6 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
   # ────────────────────────────────────────────────────────────
   # Edge case 12: respond_to outside of a respond_to block
   # format.X calls outside respond_to should NOT be captured.
-  # (The old regex captured ALL format.X in the file.)
   # ────────────────────────────────────────────────────────────
   describe "format calls outside respond_to blocks" do
     it "does not capture format calls outside respond_to" do
@@ -486,8 +481,7 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
         end
       RUBY
       formats = own_formats(source)
-      # The AST version only captures formats inside respond_to blocks.
-      # csv should NOT appear.
+      # Only formats inside respond_to blocks count, so csv should NOT appear.
       expect(formats).to contain_exactly("html", "json")
     end
   end
@@ -610,8 +604,89 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
           end
         end
       RUBY
-      turbo_actions = introspector.send(:extract_turbo_stream_actions, source)
+      turbo_actions = introspector.send(:extract_turbo_stream_actions, source, %w[create update destroy])
       expect(turbo_actions).to contain_exactly("create", "update")
+    end
+
+    it "reads the formats of a respond_to block whose parameter is not named format" do
+      source = <<~RUBY
+        class FeedController < ApplicationController
+          def show
+            respond_to do |f|
+              f.json { render json: [] }
+              f.turbo_stream
+            end
+          end
+
+          def index
+            f = Feed.new
+            respond_to do |format|
+              format.html
+              f.turbo_stream
+            end
+          end
+        end
+      RUBY
+      expect(own_formats(source)).to contain_exactly("json", "turbo_stream", "html")
+      expect(introspector.send(:extract_turbo_stream_actions, source, %w[show index])).to eq([ "show" ])
+    end
+
+    it "reads the formats of a respond_to block that names its parameter _1 or it" do
+      source = <<~RUBY
+        class FeedController < ApplicationController
+          def show
+            respond_to { _1.json { render json: [] } }
+          end
+
+          def create
+            respond_to do
+              it.html { redirect_to root_path }
+              it.turbo_stream
+            end
+          end
+        end
+      RUBY
+      expect(own_formats(source)).to contain_exactly("json", "html", "turbo_stream")
+      expect(introspector.send(:extract_turbo_stream_actions, source, %w[show create])).to eq([ "create" ])
+    end
+
+    it "keeps the other actions' formats beside a respond_to given a block argument" do
+      source = <<~RUBY
+        class FeedController < ApplicationController
+          HANDLER = proc { |format| format.html }
+
+          def index
+            respond_to(&HANDLER)
+          end
+
+          def create
+            respond_to do |format|
+              format.html { redirect_to root_path }
+              format.json { render json: {} }
+            end
+          end
+        end
+      RUBY
+      expect(own_formats(source)).to contain_exactly("html", "json")
+    end
+
+    it "leaves out a private helper that calls format.turbo_stream" do
+      source = <<~RUBY
+        class TurboHelperController < ApplicationController
+          def create
+            stream_reply
+          end
+
+          private
+
+          def stream_reply
+            respond_to { |format| format.turbo_stream }
+          end
+        end
+      RUBY
+      actions = RailsAiContext::Introspectors::ActionResolver.actions_from_source(source, class_name: "TurboHelperController")
+      expect(actions).to eq([ "create" ])
+      expect(introspector.send(:extract_turbo_stream_actions, source, actions)).to be_empty
     end
   end
 
@@ -698,9 +773,8 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
   end
 
   # ────────────────────────────────────────────────────────────
-  # Edge case 19: rate_limit AST returns different format than
-  # the old regex (the old regex returned raw source text;
-  # the AST version reconstructs from options hash)
+  # Edge case 19: rate_limit options read from the macro's argument
+  # nodes, beside the source text of its arguments
   # ────────────────────────────────────────────────────────────
   describe "rate_limit output format" do
     it "reads the options from the macro's argument nodes" do
@@ -752,6 +826,17 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector, "AST edge 
 
       filter = introspector.send(:extract_filters_from_source, source).first
       expect(filter).not_to have_key(:only)
+    end
+
+    it "names no action for a comparison with a symbol, which never matches the String action_name" do
+      source = <<~RUBY
+        class GuardedController < ApplicationController
+          before_action :verify_captcha, if: -> { action_name == :create }
+        end
+      RUBY
+
+      filter = introspector.send(:extract_filters_from_source, source).first
+      expect(filter[:if]).to eq("-> { action_name == :create }")
     end
 
     it "keeps a condition it cannot name as the line the file wrote" do

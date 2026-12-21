@@ -142,7 +142,7 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::AssociationsListener do
   it "names an interpolated association with the line the file wrote" do
     results = parse_and_dispatch('has_one :"#{name.underscore}_search_data", dependent: :destroy')
 
-    expect(results.first[:name]).to eq('="#{name.underscore}_search_data"'.sub("=", ":"))
+    expect(results.first[:name]).to eq(':"#{name.underscore}_search_data"')
     expect(results.first[:options]).to include(dependent: :destroy)
   end
 
@@ -239,5 +239,16 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::AssociationsListener, "
       { type: "belongs_to", name: :organization, options: { optional: true } },
       { type: "belongs_to", name: :account, options: {} }
     ])
+  end
+
+  # belongs_to marks a key named by a constant as computed; the tenant's belongs_to takes the same key.
+  it "marks a foreign key named by a constant as computed, as belongs_to does" do
+    results = parse_and_dispatch(<<~RUBY)
+      class Ticket < ApplicationRecord
+        acts_as_tenant :account, foreign_key: TENANT_KEY
+        acts_as_tenant :organization, foreign_key: :org_id
+      end
+    RUBY
+    expect(results.map { |r| r[:computed_foreign_key] }).to eq([ true, nil ])
   end
 end

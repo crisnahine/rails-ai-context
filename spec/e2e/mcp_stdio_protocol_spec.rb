@@ -14,6 +14,9 @@ RSpec.describe "E2E: MCP stdio protocol", type: :e2e do
     # Read-only spec - reuse the shared in-Gemfile fixture.
     @builder = E2E.shared_app(install_path: :in_gemfile)
     @mcp = E2E::McpStdioClient.new(@builder).start!
+    # The handshake goes first, as a client sends it: the examples run in
+    # random order, and each one below expects an initialized session.
+    @initialize_response = @mcp.initialize!
   end
 
   after(:all) do
@@ -21,11 +24,7 @@ RSpec.describe "E2E: MCP stdio protocol", type: :e2e do
   end
 
   it "initialize returns server capabilities" do
-    response = @mcp.request("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "e2e-harness", version: "0.0.0" }
-    })
+    response = @initialize_response
     expect(response["result"]).to be_a(Hash)
     expect(response["result"]["protocolVersion"]).to be_a(String)
     expect(response["result"]["capabilities"]).to be_a(Hash)
@@ -35,7 +34,6 @@ RSpec.describe "E2E: MCP stdio protocol", type: :e2e do
   end
 
   it "tools/list returns all registered tools" do
-    @mcp.notify("notifications/initialized")
     response = @mcp.request("tools/list")
     tools = response.dig("result", "tools")
     expect(tools).to be_a(Array)

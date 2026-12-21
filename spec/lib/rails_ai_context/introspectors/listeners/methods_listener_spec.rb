@@ -159,6 +159,25 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MethodsListener do
     expect(types).to include(:required, :keyword, :keyword_rest, :block)
   end
 
+  it "lists in params every parameter the signature shows, after a splat or a default too" do
+    source = <<~RUBY
+      class User
+        def call(a = 1, *rest, b, (c, d))
+        end
+
+        def relay(...)
+        end
+      end
+    RUBY
+    call, relay = parse_and_dispatch(source)
+    expect(call[:signature]).to eq("call(a = 1, *rest, b, (c, d))")
+    expect(call[:params]).to eq([
+      { name: "a", type: :optional }, { name: "rest", type: :rest },
+      { name: "b", type: :required }, { name: "(c, d)", type: :required }
+    ])
+    expect(relay[:params]).to eq([ { name: "...", type: :keyword_rest } ])
+  end
+
   it "handles inline private :method_name form" do
     source = <<~RUBY
       class User
@@ -560,7 +579,7 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MethodsListener, "visib
         has_one :profile do
           def ignored; end
         end
-        with_options presence: true do
+        with_options presence: true do |options|
           def kept; end
         end
       end
@@ -568,7 +587,26 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MethodsListener, "visib
     expect(rows(source)).to eq([ [ "kept", :instance, :public ] ])
   end
 
-  # Discourse's `params do ... end` runs the block with class_eval on a new contract class.
+  # Active Support instance_evals a zero-arity with_options block on an OptionMerger.
+  it "leaves a def in a with_options block without a parameter out of the class" do
+    source = <<~RUBY
+      class User
+        with_options presence: true do
+          def on_the_merger; end
+        end
+        with_options presence: true do ||
+          def also_on_the_merger; end
+        end
+        with_options presence: true do
+          _1.validates :name
+          def called_with_the_merger; end
+        end
+      end
+    RUBY
+    expect(rows(source)).to eq([ [ "called_with_the_merger", :instance, :public ] ])
+  end
+
+  # One app's `params do ... end` runs the block with class_eval on a new contract class.
   it "leaves methods in the block of a macro out of the class, whichever class the macro runs it on" do
     source = <<~RUBY
       class Configure

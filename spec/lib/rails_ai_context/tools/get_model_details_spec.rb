@@ -95,13 +95,16 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
       expect(listed).to eq([ "- Alpha", "- Beta", "- Mango", "- Zebra" ])
     end
 
-    it "sorts models by association count descending" do
-      result = described_class.call
-      text = result.content.first[:text]
-      # User has 2 associations, Post has 2, Comment has 2 - all tied but User should appear
-      expect(text).to include("**User**")
-      expect(text).to include("**Post**")
-      expect(text).to include("**Comment**")
+    it "lists the most connected model first" do
+      ranked = { "Alpha" => 1, "Mango" => 3, "Zebra" => 2 }.each_with_object({}) do |(name, count), h|
+        h[name] = { table_name: name.downcase, associations: Array.new(count) { |i| { type: "belongs_to", name: "a#{i}" } }, validations: [] }
+      end
+      allow(described_class).to receive(:cached_context).and_return({ models: ranked })
+
+      text = described_class.call(detail: "summary").content.first[:text]
+      listed = text.lines.grep(/\A- \w+$/).map(&:strip)
+
+      expect(listed).to eq([ "- Mango", "- Zebra", "- Alpha" ])
     end
   end
 
@@ -374,6 +377,13 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
       text = result.content.first[:text]
       expect(text).to include("Error inspecting")
       expect(text).to include("could not load")
+    end
+
+    it "answers a model it could not inspect as an error, so the CLI exits 1" do
+      allow(described_class).to receive(:cached_context).and_return({ models: models.merge("Broken" => { error: "file is unreadable" }) })
+
+      expect(described_class.call(model: "Broken").error?).to be(true)
+      expect(described_class.call(model: "User").error?).to be(false)
     end
 
     # The count includes it either way, so a listing that skips it reads as
@@ -725,7 +735,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     it "reads the source from the file the model carries" do
-      described_class.reset_cache!
       allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Invoice" => { table_name: "invoices", file: "packs/billing/app/models/invoice.rb" } }
@@ -767,7 +776,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     it "lists aliases, accessors and define_method names with the def ones" do
-      described_class.reset_cache!
       allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Gadget" => { table_name: "gadgets", file: "app/models/gadget.rb" } }
@@ -800,7 +808,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           model.class_eval("def ignite; end\nbefore_save { true }\nscope :kept, -> { all }", File.join(gem_dir, "lib/x.rb"), 7)
           model.class_eval("accepts_nested_attributes_for :comments", File.join(dir, "config/initializers/patch.rb"), 1)
           details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
-          described_class.reset_cache!
           allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
           allow(described_class).to receive(:cached_context).and_return(models: { "PtRec" => details })
 
@@ -831,7 +838,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           model.class_eval("def self.made_by_eval; end")
           stub_const("Rocket", model)
           details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
-          described_class.reset_cache!
           allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
           allow(described_class).to receive(:cached_context).and_return(models: { "Rocket" => details })
 
@@ -861,7 +867,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           model.class_eval((1..30).map { |i| "def gem_made_#{i.to_s.rjust(2, "0")}; end" }.join("\n"), File.join(gem_dir, "lib/x.rb"), 1)
           stub_const("Rocket", model)
           details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
-          described_class.reset_cache!
           allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
           allow(described_class).to receive(:cached_context).and_return(models: { "Rocket" => details })
 
@@ -885,7 +890,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         File.write(path, "class Twice < ApplicationRecord\n  def self.x; end\n  def self.x; end\n  def y; end\n  def y; end\nend\n")
         app = RailsAiContext::StaticApp.new(dir)
         payload = RailsAiContext::Introspectors::ModelIntrospector.new(app).static_call["Twice"]
-        described_class.reset_cache!
         allow(RailsAiContext).to receive(:static_tier?).and_return(true)
         allow(RailsAiContext).to receive(:default_app).and_return(app)
         allow(described_class).to receive(:cached_context).and_return(models: { "Twice" => payload })
@@ -926,7 +930,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     it "lists the methods the class writes with def first" do
-      described_class.reset_cache!
       allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Member" => { table_name: "members", file: "app/models/member.rb" } }
@@ -955,7 +958,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     before do
-      described_class.reset_cache!
       allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Comment" => { table_name: "comments", file: "app/models/comment.rb" },
@@ -978,7 +980,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "model gem macros" do
     it "prints a line per gem macro and the aasm states, events and transitions" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Order" => {
           table_name: "orders",
@@ -999,7 +1000,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "class settings and STI" do
     it "names the STI parent and type column and prints each setting as written" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Car" => { table_name: "vehicles", sti: { sti_base: false, sti_parent: "Vehicle", type_column: "kind" } },
@@ -1025,7 +1025,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "macro options" do
     it "prints each password attribute and the options of serialize, normalizes and generates_token_for" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "User" => {
           table_name: "users", has_secure_password: true,
@@ -1049,7 +1048,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "a model whose base connects to another database" do
     it "names the connects_to call and the class that declares it" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "PageView" => { table_name: "page_views",
                                   database: { connects_to: "connects_to database: { writing: :analytics, reading: :analytics }",
@@ -1062,7 +1060,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     it "says a connects_to under a condition runs only when it holds" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Status" => { table_name: "statuses",
                                 database: { connects_to: "connects_to database: { writing: :primary, reading: :replica }",
@@ -1078,7 +1075,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "callbacks" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Status" => {
@@ -1090,7 +1086,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     it "names the condition a callback runs under" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Reaction" => {
@@ -1114,7 +1109,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     # Rails keeps the two declarations apart, and a lookup keyed by name alone
     # gave both rows the condition of whichever was read last.
     it "keeps one condition per declaration when the same method is declared twice" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Order" => {
@@ -1131,7 +1125,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     it "says when the config leaves transaction callbacks in declaration order" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Order" => { table_name: "orders", callbacks: { "after_commit" => %w[a b] }, commit_order_unread: true } }
       )
@@ -1153,7 +1146,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "repeated validations" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Account" => {
@@ -1181,7 +1173,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "a validation carrying a condition" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Edition" => {
@@ -1215,7 +1206,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   # literal `belongs_to :owner_name`.
   describe "an association whose name is computed" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Group" => {
@@ -1240,7 +1230,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   # "`document` on " with nothing after it.
   describe "a validates_with and a plugin validation macro" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Document" => {
@@ -1265,7 +1254,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "two bare validates_with lines" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Status" => {
@@ -1289,7 +1277,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "an inclusion list of mixed types" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Edition" => {
@@ -1318,7 +1305,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
   describe "a model whose only validation is a custom validate method" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Widget" => {
@@ -1343,7 +1329,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   # `attribute:` and `with:`, so both blocks printed "- **** ...".
   describe "detailed macro blocks" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Keypair" => {
@@ -1416,7 +1401,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           end
         end
       RUBY
-      described_class.reset_cache!
       allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(dir))
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Post" => { table_name: "posts", concerns: %w[Federated::Fetchable] } }
@@ -1429,7 +1413,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   end
 
   it "names a declaration a called method makes on another receiver, apart from the model's" do
-    described_class.reset_cache!
     allow(described_class).to receive(:cached_context).and_return(
       models: { "Proposal" => { table_name: "proposals",
                                 foreign_declarations: [ { declaration: "validates :title, length: { maximum: 80 }",
@@ -1457,7 +1440,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         end
       RUBY
       models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(models: models)
 
       foreign = described_class.call(model: "Post", detail: "full").content.first[:text].split("## Declared on another class").last
@@ -1484,7 +1466,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         end
       RUBY
       models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(models: models)
 
       text = described_class.call(model: "Budget::Investment", detail: "full").content.first[:text]
@@ -1520,7 +1501,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         end
       RUBY
       models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(models: models)
 
       tag = described_class.call(model: "Tag").content.first[:text]
@@ -1550,7 +1530,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
           end
         RUBY
         models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-        described_class.reset_cache!
         allow(described_class).to receive(:cached_context).and_return(models: models)
         described_class.call(model: "EmailMessage").content.first[:text]
       end
@@ -1588,7 +1567,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
         end
       RUBY
       models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(models: models)
 
       expect(described_class.call(model: "EmailMessage").content.first[:text]).to include("**Table:** `ahoy_messages`")
@@ -1618,7 +1596,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   end
 
   it "names a declaration a condition holds back, apart from the counted ones" do
-    described_class.reset_cache!
     allow(described_class).to receive(:cached_context).and_return(
       models: { "WorkPackage" => { table_name: "work_packages", associations: [ { type: "has_many", name: "journals" } ],
                                    conditional_declarations: [ { declaration: "has_many :custom_comments",
@@ -1634,7 +1611,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   end
 
   it "names a callback whose method name the source does not decide, without claiming a condition" do
-    described_class.reset_cache!
     allow(described_class).to receive(:cached_context).and_return(
       models: { "Post" => { table_name: "posts",
                             conditional_declarations: [ { declaration: "before_save name", from_concern: "Stamped" } ] } }
@@ -1650,7 +1626,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   # cannot be found is not runtime-only, it is unread.
   describe "concerns the static tier could not read" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Widget" => {
@@ -1723,7 +1698,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
     end
 
     before do
-      described_class.reset_cache!
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       allow(described_class).to receive(:cached_context).and_return(models: @models)
     end
@@ -1872,7 +1846,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   # no concern at all.
   describe "a base class the tier could not read" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "Article" => { table_name: "posts", concerns: [], bases_unread: %w[Post] } }
       )
@@ -1931,7 +1904,6 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
   # as the model's whole interface gets it wrong, and diagnose did.
   describe "a model with more methods than the page lists" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Widget" => {
@@ -1969,6 +1941,24 @@ RSpec.describe RailsAiContext::Tools::GetModelDetails do
 
       expect(text).to include("## Class methods")
       expect(text).to include("41 class methods")
+    end
+
+    it "hides Devise's finders from the class-method list, not an app's own find_or_ method" do
+      allow(described_class).to receive(:cached_context).and_return(
+        models: {
+          "Widget" => {
+            table_name: "widgets", associations: [],
+            class_methods: %w[search_by find_or_fetch_by find_for_authentication find_or_initialize_with_errors
+                               find_or_initialize_with_error_by find_by_unconfirmed_email_with_errors devise_modules]
+          }
+        },
+        schema: { tables: { "widgets" => { columns: [ { name: "title", type: "string" } ] } } }
+      )
+
+      text = described_class.call(model: "Widget").content.first[:text]
+
+      expect(text).to include("- `search_by`", "- `find_or_fetch_by`")
+      expect(text).not_to include("find_for_authentication", "find_or_initialize_with_error", "find_by_unconfirmed_email", "devise_modules")
     end
 
     it "names the model's whole method count apart from the list" do

@@ -3,19 +3,40 @@
 require "spec_helper"
 
 RSpec.describe RailsAiContext::Introspectors::EagerLoad do
+  # `const_defined?` is true for a registered autoload, and the suite loads
+  # the Combustion app's models in any order, so a fresh constant under a
+  # loader of its own is the one that shows the load.
   it "loads the constants under a kind the main autoloader manages" do
-    described_class.dir(Rails.root, kind: "app/models")
-    expect(Object.const_defined?(:Post)).to be true
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "zz_managed.rb"), "class ZzManaged; end\n")
+      loader = Zeitwerk::Loader.new.tap { |l| l.push_dir(dir); l.setup }
+      allow(RailsAiContext::PathResolver).to receive(:dirs_for).and_return([ dir ])
+      allow(Rails.autoloaders).to receive(:main).and_return(loader)
+
+      described_class.dir(dir, kind: "app/models")
+
+      expect(Object.autoload?(:ZzManaged)).to be_nil
+      expect(Object.const_defined?(:ZzManaged, false)).to be true
+    ensure
+      loader&.unload
+      loader&.unregister if loader.respond_to?(:unregister)
+      Object.send(:remove_const, :ZzManaged) if Object.const_defined?(:ZzManaged, false)
+    end
   end
 
-  it "does not raise for a directory no loader manages, and does not stop at the first bad file" do
+  # dir rescues whatever loading raises, so only its answer shows the walk
+  # reached the bad file; "per-constant recovery" shows the files after it load.
+  it "leaves out a file that does not compile in a directory no loader manages, and says why" do
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "app/models"))
       File.write(File.join(dir, "app/models/broken.rb"), "class Broken <\n")
       File.write(File.join(dir, "app/models/fine.rb"), "class Fine; end\n")
       allow(RailsAiContext::PathResolver).to receive(:dirs_for).and_return([ File.join(dir, "app/models") ])
+      allow(RailsAiContext).to receive(:log_warn)
 
-      expect { described_class.dir(dir, kind: "app/models") }.not_to raise_error
+      left_out = described_class.dir(dir, kind: "app/models")
+
+      expect(left_out.transform_keys { |file| File.basename(file) }).to match("broken.rb" => a_string_matching(/broken\.rb:\d+: syntax error, /))
     end
   end
 

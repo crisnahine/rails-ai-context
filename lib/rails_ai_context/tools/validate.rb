@@ -3,7 +3,6 @@
 require "pathname"
 require "open3"
 require "json"
-require "set"
 require "prism"
 
 module RailsAiContext
@@ -183,10 +182,6 @@ module RailsAiContext
       end
 
       private_class_method def self.validate_ruby(full_path)
-        validate_ruby_prism(full_path)
-      end
-
-      private_class_method def self.validate_ruby_prism(full_path)
         result = AstCache.parse(full_path.to_s, ruby: app_ruby_version)
         return too_deep(result.cut_line) if result.respond_to?(:cut_line)
 
@@ -254,8 +249,6 @@ module RailsAiContext
       ERB_BLOCK = [ "# encoding: utf-8\ndef __erb_syntax_check\nproc {\n", "\n}\nend" ].freeze
 
       private_class_method def self.validate_erb(full_path)
-        return [ false, "file too large", [] ] if File.size(full_path) > RailsAiContext.configuration.max_file_size
-
         content = File.binread(full_path).force_encoding("UTF-8")
         erb_src = RailsAiContext::ErbSource.compiled(content)
 
@@ -343,6 +336,12 @@ module RailsAiContext
       LEADING_COMMENTS = %r{\A(?:#![^\n]*)?(?:\s|//[^\n]*|/\*.*?\*/)*}m
       FLOW_PRAGMA = /@flow\b/
 
+      # A slash opens a regular expression where a value is expected: after
+      # one of these characters or keywords. After a name, a number, `)` or
+      # `]` it divides.
+      REGEX_AFTER = "(,=:[!&|?{};+-*%<>~^".chars.freeze
+      REGEX_KEYWORDS = %w[return typeof instanceof in of new delete void throw case do else yield await].freeze
+
       # Where Babel reads its configuration, besides a "babel" key in package.json.
       BABEL_CONFIGS = %w[babel.config.js babel.config.cjs babel.config.mjs babel.config.cts babel.config.json
                          .babelrc .babelrc.js .babelrc.cjs .babelrc.mjs .babelrc.cts .babelrc.json].freeze
@@ -353,8 +352,8 @@ module RailsAiContext
       # broken or not. The source goes to node on stdin with its type spelled
       # out, which parses it for real and writes nothing next to the app.
       private_class_method def self.validate_javascript(full_path)
-        @node_available = system("which", "node", out: File::NULL, err: File::NULL) if @node_available.nil?
-        return javascript_without_node(full_path) unless @node_available
+        @node_state ||= node_state
+        return javascript_without_node(full_path, @node_state) unless @node_state == :ok
 
         source = RailsAiContext::SafeFile.read(full_path)
         return [ false, "could not read file", [] ] unless source
@@ -422,6 +421,16 @@ module RailsAiContext
         false
       end
 
+      # :ok, :missing, or :broken for a node on PATH that cannot start (a
+      # missing shared library), whose loader error would read as every
+      # file's syntax error.
+      private_class_method def self.node_state
+        _, status = Open3.capture2e("node", "--version")
+        status.success? ? :ok : :broken
+      rescue SystemCallError
+        :missing
+      end
+
       private_class_method def self.node_check(source, type)
         output, status = Open3.capture2e("node", "--check", "--input-type=#{type}", stdin_data: source)
         [ status.success?, output ]
@@ -475,38 +484,95 @@ module RailsAiContext
 
       # Without node, balanced brackets are all that is known, which is no
       # verdict on the syntax; an unmatched one still is.
-      private_class_method def self.javascript_without_node(full_path)
+      private_class_method def self.javascript_without_node(full_path, state)
+        why = state == :broken ? "node is on PATH but `node --version` fails" : "node is not installed"
         ok, message, = validate_javascript_fallback(full_path)
-        return [ :skipped, "node is not installed, so only bracket balance was checked" ] if ok
+        return [ :skipped, "#{why}, so only bracket balance was checked" ] if ok
 
-        [ false, "#{message} (node is not installed; this is a bracket check only)", [] ]
+        [ false, "#{message} (#{why}; this is a bracket check only)", [] ]
       end
 
       private_class_method def self.validate_javascript_fallback(full_path)
-        return [ false, "file too large for basic validation", [] ] if File.size(full_path) > RailsAiContext.configuration.max_file_size
         content = RailsAiContext::SafeFile.read(full_path)
         return [ false, "could not read file", [] ] unless content
         stack = []
         openers = { "{" => "}", "[" => "]", "(" => ")" }
         closers = { "}" => "{", "]" => "[", ")" => "(" }
         in_string = nil; in_line_comment = false; in_block_comment = false; escaped = false; prev_char = nil
+        # A slash where a regex may start waits for the next character, which
+        # can still make it a comment; inside the regex a class `[...]` may hold `/`.
+        regex_ok = true; word = nil; slash = false; in_regex = false; in_class = false
+        # last: the last character that was not a space, a name or a number.
+        # postfix: the `+` or `-` just read follows a value, so a second one ends it.
+        last = nil; postfix = false; regex_start = nil; no_regex_line = false
+        chars = content.chars
+        i = 0
 
-        content.each_char.with_index do |char, i|
-          if in_line_comment then (in_line_comment = false if char == "\n"); prev_char = char; next end
-          if in_block_comment then (in_block_comment = false if prev_char == "*" && char == "/"); prev_char = char; next end
+        # The end of the file ends an open regex the way a line break does.
+        while i < chars.length || in_regex
+          char = chars[i] || "\n"
+          if in_line_comment then (in_line_comment = false if char == "\n"); prev_char = char; i += 1; next end
+          if in_block_comment then (in_block_comment = false if prev_char == "*" && char == "/"); prev_char = char; i += 1; next end
           if in_string
             if escaped then escaped = false
             elsif char == "\\" then escaped = true
             elsif char == in_string then in_string = nil
             end
-            prev_char = char; next
+            prev_char = char; i += 1; next
+          end
+          if slash
+            slash = false
+            # `/>` after `}` closes a JSX tag such as <Item key={i} />.
+            in_regex = true unless char == "/" || char == "*" || (char == ">" && last == "}")
+          end
+          if in_regex
+            # JavaScript allows no line break in a regex, escaped or not.
+            if escaped && char != "\n" then escaped = false
+            elsif char == "\\" then escaped = true
+            # A regex never spans lines, so a slash that opens none closing on
+            # its line divides: read the line again from after it, and open no
+            # other regex on it, which keeps the rereading linear.
+            elsif char == "\n"
+              in_regex = in_class = escaped = false; no_regex_line = true
+              i = regex_start + 1; prev_char = "/"; regex_ok = true; word = nil; last = "/"
+              next
+            elsif in_class then in_class = false if char == "]"
+            elsif char == "[" then in_class = true
+            elsif char == "/" then in_regex = false; regex_ok = false; word = nil; last = nil; prev_char = nil; i += 1; next
+            end
+            prev_char = char; i += 1; next
           end
 
+          if char.match?(/[\w$]/)
+            word = prev_char&.match?(/[\w$]/) && word ? word + char : char
+            prev_char = char; i += 1; next
+          end
+          no_regex_line = false if char == "\n"
+
           case char
-          when '"', "'", "`" then in_string = char
-          when "/" then (in_line_comment = true; stack.pop if stack.last == "/") if prev_char == "/"
-          when "*" then in_block_comment = true if prev_char == "/"
+          when '"', "'", "`" then in_string = char; regex_ok = false; word = nil; last = nil
+          when "/"
+            if prev_char == "/" then in_line_comment = true
+            # `</` opens a JSX closing tag.
+            elsif !no_regex_line && prev_char != "<" && (word ? REGEX_KEYWORDS.include?(word) : regex_ok)
+              slash = true; regex_start = i
+            else regex_ok = true; word = nil; last = char
+            end
+          when "*"
+            if prev_char == "/" then in_block_comment = true
+            else regex_ok = true; word = nil; last = char
+            end
           else
+            unless char.match?(/\s/)
+              after_value = word ? !REGEX_KEYWORDS.include?(word) : !regex_ok
+              if (char == "+" || char == "-") && prev_char == char && postfix
+                regex_ok = false; postfix = false
+              else
+                regex_ok = REGEX_AFTER.include?(char)
+                postfix = (char == "+" || char == "-") && after_value
+              end
+              word = nil; last = char
+            end
             if openers.key?(char) then stack << char
             elsif closers.key?(char)
               return [ false, "line #{content[0..i].count("\n") + 1}: unmatched '#{char}'", [] ] if stack.empty? || stack.last != closers[char]
@@ -514,6 +580,7 @@ module RailsAiContext
             end
           end
           prev_char = char
+          i += 1
         end
 
         stack.empty? ? [ true, nil, [] ] : [ false, "unmatched '#{stack.last}'", [] ]

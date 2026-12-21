@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::FilterMacroListener do
   it "names each positional argument at its node, keyword options left out" do

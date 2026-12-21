@@ -180,6 +180,40 @@ RSpec.describe RailsAiContext::Introspectors::SourceIntrospector do
         expect(result[:macros].first[:macro]).to eq(:encrypts)
       end
     end
+
+    context "with legacy enum syntax" do
+      let(:source) do
+        <<~RUBY
+          class Post < ApplicationRecord
+            enum status: { draft: 0, published: 1, archived: 2 }
+          end
+        RUBY
+      end
+
+      it "extracts legacy enum definitions" do
+        enums = result[:enums]
+        expect(enums.size).to eq(1)
+        expect(enums.first[:name]).to eq("status")
+        expect(enums.first[:values]).to include(draft: 0, published: 1, archived: 2)
+      end
+    end
+
+    context "with a class object as a callback target" do
+      let(:source) do
+        <<~RUBY
+          class Status < ApplicationRecord
+            around_create Social::Snowflake::Callbacks
+            before_save :normalize
+          end
+        RUBY
+      end
+
+      it "reports an around callback whose target is a class object" do
+        expect(result[:callbacks]).to include(
+          a_hash_including(type: "around_create", method: "Social::Snowflake::Callbacks")
+        )
+      end
+    end
   end
 
   describe ".walk" do
@@ -253,10 +287,14 @@ RSpec.describe RailsAiContext::Introspectors::SourceIntrospector do
     end
 
     it "fires an instance-variable handler, not only the events the walk happens to know" do
-      listener = RailsAiContext::Introspectors::Listeners::ModelReferenceListener.new
-      described_class.walk_source("@post = Post.find(1)", { models: -> { listener } })
+      listener = Class.new(RailsAiContext::Introspectors::Listeners::BaseListener) do
+        def on_instance_variable_write_node_enter(node)
+          @results << node.name.to_s
+        end
+      end.new
+      described_class.walk_source("@post = Post.find(1)", { ivars: -> { listener } })
 
-      expect(listener.ivar_models).to eq({ "@post" => "Post" })
+      expect(listener.results).to eq([ "@post" ])
     end
 
     it "lets a bad handler name out rather than degrading to empty results" do
@@ -268,47 +306,25 @@ RSpec.describe RailsAiContext::Introspectors::SourceIntrospector do
         .to raise_error(RailsAiContext::Introspectors::ListenerRegistration::UnknownEventError)
     end
 
+    # The tree is parsed before the walk, so a raise here is a listener's bug;
+    # read as empty results, a model would seem to declare nothing at all.
+    it "lets a listener's error out rather than emptying every key" do
+      broken = Class.new(RailsAiContext::Introspectors::Listeners::BaseListener) do
+        def on_call_node_enter(node) = raise(ArgumentError, "listener bug")
+      end
+
+      expect {
+        described_class.walk_source("class A < ApplicationRecord\n  has_many :bs\nend\n", {
+          associations: RailsAiContext::Introspectors::Listeners::AssociationsListener, broken: broken
+        })
+      }.to raise_error(ArgumentError, "listener bug")
+    end
+
     it "fires a handler a listener only inherits" do
       listener = RailsAiContext::Introspectors::Listeners::VariantCallListener.new
       described_class.walk_source("image.variant(:thumb)", { variants: -> { listener } })
 
       expect(listener.results.map { |r| r[:method] }).to eq([ "variant" ])
     end
-  end
-
-  describe ".from_source" do
-    subject(:result) { described_class.from_source(source) }
-
-    context "with legacy enum syntax" do
-      let(:source) do
-        <<~RUBY
-          class Post < ApplicationRecord
-            enum status: { draft: 0, published: 1, archived: 2 }
-          end
-        RUBY
-      end
-
-      it "extracts legacy enum definitions" do
-        enums = result[:enums]
-        expect(enums.size).to eq(1)
-        expect(enums.first[:name]).to eq("status")
-        expect(enums.first[:values]).to include(draft: 0, published: 1, archived: 2)
-      end
-    end
-  end
-
-  # The listener kept only symbol and string arguments, so a callback whose
-  # target is a class object produced no entry at all in either tier.
-  it "reports an around callback whose target is a class object" do
-    result = described_class.from_source(<<~RUBY)
-      class Status < ApplicationRecord
-        around_create Social::Snowflake::Callbacks
-        before_save :normalize
-      end
-    RUBY
-
-    expect(result[:callbacks]).to include(
-      a_hash_including(type: "around_create", method: "Social::Snowflake::Callbacks")
-    )
   end
 end

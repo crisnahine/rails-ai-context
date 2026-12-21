@@ -4,9 +4,10 @@ require_relative "e2e_helper"
 
 # Install path B: Standalone - `gem install rails-ai-context` into an
 # isolated GEM_HOME (no Gemfile entry), then run `rails-ai-context init`
-# from inside the Rails app directory. CLAUDE.md #33 documents that this
-# path pre-loads the gem before Rails boot and restores $LOAD_PATH entries
-# stripped by `Bundler.setup`.
+# from inside the Rails app directory. docs/STANDALONE.md ("How standalone
+# mode works") documents how this path boots an app whose bundle lacks the
+# gem and restores $LOAD_PATH entries stripped by `Bundler.setup`; the code
+# is RailsAiContext::CLI::EntryBoot (lib/rails_ai_context/cli/entry_boot.rb).
 #
 # This is the path most users take when they don't want to modify their
 # Gemfile (shared apps, short-lived exploration, gem-install-then-try).

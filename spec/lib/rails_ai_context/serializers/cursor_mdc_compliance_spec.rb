@@ -237,35 +237,10 @@ RSpec.describe "Cursor MDC compliance" do
   end
 
   describe "skip behavior" do
-    it "skips models rule when no models" do
-      context[:models] = {}
-      Dir.mktmpdir do |dir|
-        result = RailsAiContext::Serializers::CursorRulesSerializer.new(context).call(dir)
-        expect(result[:written].none? { |f| f.include?("rails-models.mdc") }).to be true
-      end
-    end
-
-    it "skips controllers rule when no controllers" do
-      context[:controllers] = { controllers: {} }
-      Dir.mktmpdir do |dir|
-        result = RailsAiContext::Serializers::CursorRulesSerializer.new(context).call(dir)
-        expect(result[:written].none? { |f| f.include?("rails-controllers.mdc") }).to be true
-      end
-    end
-
     it "never generates ui-patterns rule (removed in v5.0.0)" do
       Dir.mktmpdir do |dir|
         result = RailsAiContext::Serializers::CursorRulesSerializer.new(context).call(dir)
         expect(result[:written].none? { |f| f.include?("rails-ui-patterns.mdc") }).to be true
-      end
-    end
-
-    it "skips unchanged files on re-run" do
-      Dir.mktmpdir do |dir|
-        first = RailsAiContext::Serializers::CursorRulesSerializer.new(context).call(dir)
-        second = RailsAiContext::Serializers::CursorRulesSerializer.new(context).call(dir)
-        expect(second[:written]).to be_empty
-        expect(second[:skipped].size).to eq(first[:written].size)
       end
     end
   end

@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 # Code and prose that names a gem server setting without holding its credential, one per line: k(file kind, text).
-# The redaction must leave each as it is.
+# The redaction must leave each as it is, apart from prose that names a setting and has words after the name in
+# code (`abort "set NAME first"`): those words cannot be told from a value and are filtered, so the spec lists such
+# lines in `prose` and leaves them out.
 k "config/boot.rb", %q(ENV["BUNDLE_PATH"] = "vendor/bundle")
 k "config/boot.rb", %q(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../Gemfile", __dir__))
 k "config/boot.rb", %q(ENV["BUNDLE_GEMS__EXAMPLE__COM"] = ENV["GEM_CREDS"] if ENV["GEM_CREDS"])

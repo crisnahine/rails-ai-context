@@ -72,34 +72,32 @@ Most lookup tools accept a **`detail`** parameter: `summary` (compact), `standar
 
 ### `rails_search_code`
 
-Search your codebase with regex, ripgrep acceleration, and sensitive file blocking. Every line returned passes through redaction, so in a file no pattern names a string literal under a secret-named key (8+ characters, unless it is clearly not a credential: a message, URL, path, placeholder, version, date, header, env or parameter name, or a translation) or in a known credential format (vendor tokens, JWTs, a PEM or PGP private key) reads as `[FILTERED]`; code, ENV lookups, ERB and placeholders are never rewritten, so the text stays usable as the text to replace. A match that falls only inside a filtered value is not returned, so a pattern cannot confirm what a secret starts with.
+Search your codebase with regex, ripgrep acceleration, and sensitive file blocking. Every line returned passes through redaction, so in a file no pattern names a string literal under a secret-named key or in a known credential format (vendor tokens, JWTs, a PEM or PGP private key) reads as `[FILTERED]`, by the rules in [What reads as a secret](SECURITY.md#what-reads-as-a-secret); code, ENV lookups, ERB and placeholders are never rewritten, so the text stays usable as the text to replace. A match that falls only inside a filtered value is not returned, so a pattern cannot confirm what a secret starts with.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `pattern` | string | *required* | Regex pattern to search for. With `definition` or `class`, a plain method or constant name matches literally (`valid?`), anything else as a regex (`generate_.*`) |
 | `path` | string | - | Subdirectory or file to search (relative to Rails root); a file is searched whatever its type or ignore files say, as ripgrep does, unless it is sensitive or over `max_file_size` (`File too large`). A path through a link inside the app is searched as the folder it leads to |
-| `match_type` | enum | `any` | `any`, `definition` (def lines whose method name contains the pattern), `class` (class/module lines whose name contains it), `call`, `trace` |
-| `file_type` | string | - | Filter by extension (`rb`, `erb`, `js`, etc.) |
-| `exact_match` | boolean | `false` | Literal, whole-word match. `def reblog?` does not match `def reblog` |
-| `exclude_tests` | boolean | `false` | Skip test/spec directories |
+| `match_type` | enum | `any` | `any`, `definition` (def lines whose method name contains the pattern), `class` (class/module lines whose name contains it), `call` (call sites, not the definition), `trace` (see below) |
+| `file_type` | string | - | Filter by extension (`rb`, `erb`, `js`, etc.); letters and digits only |
+| `exact_match` | boolean | `false` | Literal match, whole-word where the pattern's edges are word characters. `def reblog?` does not match `def reblog` |
+| `exclude_tests` | boolean | `false` | Skip the `test/`, `spec/` and `features/` directories |
 | `group_by_file` | boolean | `false` | Group results by file with counts |
 | `context_lines` | integer | `2` | Lines of context around each match, max 5 |
 | `offset` | integer | `0` | Skip this many emitted lines |
 | `limit` | integer | auto | Max lines to return; the default is sized in matches, and a limit too small for one match and its context still returns that match |
 
-The header counts matches, not emitted lines, so below the cap it does not move with `context_lines`. The cap always holds the first match and the context before it, so a `max_search_results` below `context_lines + 1` is raised to that rather than answering "No results found". When the search hits the cap (a cap on emitted lines) the header says `first N lines scanned` and marks the count `N+`: it is then the matches among the lines that were scanned, a floor rather than the total, so it falls as `context_lines` grows. `offset` and `limit` count lines, so a search with context returns more lines than matches. A limit smaller than one match's context block would hold only context, so the page starts at the next match instead and says so.
+By default a page shows every match up to 10, half of 11 to 100 (rounded up), and 100 when there are more. The header counts matches, not emitted lines, and says how many the page shows, so below the cap it does not move with `context_lines`. The cap always holds the first match and the context before it, so a `max_search_results` below `context_lines + 1` is raised to that rather than answering "No results found". When the search hits the cap (a cap on emitted lines) the header says `first N lines scanned` and marks the count `N+`: it is then the matches among the lines that were scanned, a floor rather than the total, so it falls as `context_lines` grows. `offset` and `limit` count lines, so a search with context returns more lines than matches. A limit smaller than one match's context block would hold only context, so the page starts at the next match instead and says so.
 
-> **Trace mode** returns definition + source code + every caller grouped by file and labelled by type + tests - replaces 4-5 sequential file reads. A model's `scope :name` is the definition of a method of that name when no `def` defines one.
+> **Trace mode** returns definition with its class + source code + the methods it calls + the other public methods in its file + every caller grouped by file and labelled by type, with the routes that reach it + tests, in one call. A model's `scope :name` is the definition of a method of that name when no `def` defines one.
 
 ripgrep follows no symlink while it walks, so a directory linked in from the app's git repository (a monorepo package linked into `packs/`) is handed to it as a path of its own, and its rows are named the way the app spells them (`packs/billing/app/models/invoice.rb`). `path` may name such a directory or a file in it. A link out of the repository, or out of the app when it is in none, is neither searched nor accepted as `path`.
 
-Without ripgrep on the PATH, the Ruby fallback returns the rows ripgrep would, context lines and the line cap included, from the files ripgrep would search: no hidden files, no other symlinks followed, no binary files (a NUL byte in the first 64 KiB), and ignore files read with ripgrep's precedence, where the file type decides before depth: any `.rgignore`, then any `.ignore`, then any `.gitignore`, then `.git/info/exclude`, then the global excludes file, the deepest file first within a type. `.ignore` and `.rgignore` apply everywhere, including the directories above the app; the git files apply only inside a repository and only as far up as the nearest `.git` (a file for a worktree or submodule), whose `info/exclude` is the only one read. Patterns match case-sensitively.
-
-Redaction treats a value under a secret-named key as a secret unless it is clearly something else: shorter than eight characters (four under a password-type key: `password`, `passwd`, `pass`, `pin`, `passphrase`, Redis's `requirepass` and `masterauth`, the `MYSQL_PWD` and `REDISCLI_AUTH` the mysql and redis-cli clients read, and a long password word that ends a name with another joined on before it, as Postgres's `PGPASSWORD` and a camel-cased `userPassword` have), containing whitespace (a message; not under `passphrase`, nor an app password written as four groups of four letters, `abcd efgh ijkl mnop`), a URL, an email address or a hostname (not under a password-type key), a URL query (`?mode=safe`) or a path (two slashes, no `+` or `=`), a placeholder (`<token>`, `${VAR}`, `%{var}`, a `{name}` slot, `xxxx`, `your-...`, `put-your-key-here`), a version (`2.4.1`, `v2`) or a date, an HTTP header name (`X-Api-Key`; not under a password-type key), an env name (capitals joined by `_`, led by `_` or `HTTP_` or naming a secret word, like `_FORUM_API`), a name spelled from a secret word (`user_api_key`; not under a password-type key, where `admin_password` is the password), the key's own name in any case (an enum's `password: 'password'`, `currentPassword: "current_password"`), a switch's value (`true`, `false`, `null`), or not ASCII. Keys ending `_url`, `_error`, `_use`, `_file`, `_dir`, `_id` and the like (in camel case too: `tokenType`) describe a secret rather than hold one, and so does a Stimulus target, action, controller, outlet or class (`password_visibility_target`). A quoted name joined by dashes, a header or an attribute, reads with its dashes as underscores, so `"X-Api-Key" => "..."` and `req["x-auth-token"] = "..."` hold an API key and a token, while `"Content-Type"` names no secret. A camel-cased name with `Secret` or `Token` among its words (`accessToken`, `clientSecret`, `jwtSecretKey`) is a secret's name, as JSON and JavaScript spell `access_token`, in source and in a log line. A call or block whose first argument names a secret holds its value too (`ENV.fetch("SECRET_KEY_BASE", "...")`, `let(:api_key) { "..." }`, `option :client_secret, default: "..."`, a `credentials.fetch` default); a ternary's `? "a" : "b"` is two values, not a key and its value. Under a name that ends in `_KEY`, `Key` or `key` without a secret word (`ALGOLIA_ADMIN_KEY`, `apiKey`), a value is filtered only when it looks like a credential: a run of 16+ characters mixing letters and digits, or a known token format; a cache or i18n key (`views/posts/1`, `users.index.title`), a storage key (`wp-content/uploads/...`), a word, a path or a header name is kept. Log lines use the same rule. An unquoted `NAME=value` with a secret-named name, in any file (shell, Dockerfile `ENV`, compose, env, code), a flag (`--password=...`, `--requirepass=...`) included, has its value filtered unless it is `$VAR`, `${...}`, `#{...}` or ERB; the value ends at the first quote, bracket, `&`, `,`, `;` or space, so in a URL query (`?token=...&page=2`) only the value goes. A secret-named flag's value given as the next word (`redis-server --requirepass ...`, `--token ...`) is filtered, bare or quoted, when it has a digit and would be filtered under that name, so a word (`the --password option`), a metavariable (`--token TOKEN`), a variable, ERB, another flag, a `--no-...` switch, a path (`~/.ssh/id_ed25519`, `./keys/deploy.pem`, `keys/deploy.pem`) or a `name=value` list (BuildKit's `--secret id=...,env=...`) stays. A `:name=` setter symbol, a `(?<=name=` lookbehind and a regex's wildcard (`/--password=.+/`) are not assignments. The credential after an auth scheme (`Bearer`, `Basic`, `Token`), under an `Authorization` key, in a curl line or a cassette, is filtered in any file when it is shaped like one: 16 or more letters and digits, both, read past a UUID's dashes and base64's `+`, `/` and `=`; the scheme stays, and `Bearer #{token}`, `Bearer YOUR_TOKEN` and `Basic realm=...` hold no credential. A log line's `Authorization` header goes whole in every spelling: `Authorization: Basic ...`, a quoted value, a hash or JSON key, `HTTP_AUTHORIZATION`, an unquoted name with `=` or `=>` (`HTTP_AUTHORIZATION=Basic ...`, `Authorization => Bearer ...`), and a `Token` or `Digest` header with all its parameters; a switch's value (`skip_authorization = true`) stays. A log file shown as a file (a tracked log in a `rails_review_changes` diff, rotated or kept ones like `.log.1`, `.log-20261001`, `.log.old` and `.log.bak` included) gets the same filtering a log line does. In an example file (`*.example`, `*.sample`, `*.template`) a value under a secret-named key is kept only when it is plainly a placeholder: a placeholder shape above, or up to 20 characters of words with no digits (`changeme`, `your_password_here`). Locale files are filtered only for credential formats. In a YAML or JSON file read whole, a mapping a secret's name names holds that secret in its `value`: Heroku's `app.json` (`"STRIPE_SECRET_KEY": { "value": "..." }`, on one line or several), a YAML `api_token:` over `value: ...`, and a `render.yaml` or Kubernetes entry named by a sibling (`- key: CLIENT_SECRET`, `- name: API_TOKEN`) over its `value:`; a boolean, and the next entry's value, stay. A YAML key written as a Ruby symbol (`:password:` in `config/sidekiq.yml`) reads as its name.
+Without ripgrep on the PATH, the Ruby fallback returns the rows ripgrep would, context lines and the line cap included, from the files ripgrep would search: no hidden files, no other symlinks followed, no binary files (a NUL byte in the first 64 KiB), and ignore files read with ripgrep's precedence, where the file type decides before depth: any `.rgignore`, then any `.ignore`, then any `.gitignore`, then `.git/info/exclude`, then the global excludes file, the deepest file first within a type. `.ignore` and `.rgignore` apply everywhere, including the directories above the app; the git files apply only inside a repository and only as far up as the nearest `.git` (a file for a worktree or submodule), whose `info/exclude` is the only one read, so a repository nested in the app stops the app's `.gitignore`. A directory the rules ignore is never entered. Patterns match case-sensitively.
 
 ### `rails_get_edit_context`
 
-Method-aware code extraction with surrounding class context. Every line returned passes through redaction, so in a file no pattern names a string literal under a secret-named key (8+ characters, unless it is clearly not a credential: a message, URL, path, placeholder, version, date, header, env or parameter name, or a translation) or in a known credential format (vendor tokens, JWTs, a PEM or PGP private key) reads as `[FILTERED]`; code, ENV lookups, ERB and placeholders are never rewritten, so the text stays usable as the text to replace. `near` is looked for in the lines as they are returned, so text only a filtered value holds is not found, and the context line names the enclosing method from those lines too, beside the class or module the match sits in (a `class << self` body counts as its class's).
+Method-aware code extraction with surrounding class context. Every line returned passes through redaction, so in a file no pattern names a string literal under a secret-named key or in a known credential format (vendor tokens, JWTs, a PEM or PGP private key) reads as `[FILTERED]`, by the rules in [What reads as a secret](SECURITY.md#what-reads-as-a-secret); code, ENV lookups, ERB and placeholders are never rewritten, so the text stays usable as the text to replace. `near` is looked for in the lines as they are returned, so text only a filtered value holds is not found, and the context line names the enclosing method from those lines too, beside the class or module the match sits in (a `class << self` body counts as its class's).
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
@@ -120,21 +118,21 @@ Full-stack feature analysis: models + controllers + routes + services (with the 
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `feature` | string | *required* | Feature name (e.g., `billing`, `auth`, `subscription`) |
+| `feature` | string | *required* | Feature name (e.g., `billing`, `auth`, `subscription`). Case-insensitive whole-word match, singular or plural (`payment` finds `PaymentsController`, `pay` does not), across all layers |
 
 A model that calls class macros no reader expands (`devise`, `acts_as_paranoid`, `aasm`) gets a `**Macros:**` line naming them as written, so the answer does not read as the model's whole behaviour.
 
 ### `rails_get_context`
 
-Composite context: schema + model + controller + routes + views for a resource. Views come from the directory Rails resolves for the controller; a flat-directory fallback is labelled.
+Composite context in one call. With a controller (and action): its source, model, routes and views. With a model: its details, schema and tests. With a feature: the feature analysis and the schema tables of its models. Stimulus, controller tests and the rest come only with `include`. Views come from the directory Rails resolves for the controller; a flat-directory fallback is labelled.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `controller` | string | - | Controller name (e.g., `PostsController`) |
+| `controller` | string | - | Controller name (e.g., `PostsController`): action source, filters, strong params, routes, views |
 | `action` | string | - | Specific controller action; requires `controller` |
-| `model` | string | - | Model name (e.g., `Post`) |
-| `feature` | string | - | Feature keyword (e.g., `post`) |
-| `include` | array | - | Extra context to add: `stimulus`, `turbo`, `services`, `jobs`, `conventions`, `helpers`, `env`, `callbacks`, `tests`, `config`, `gems`, `security`. A key is read in any capitalisation, and a key given twice runs once |
+| `model` | string | - | Model name (e.g., `Post`): schema, associations, validations, scopes, callbacks, tests |
+| `feature` | string | - | Feature keyword (e.g., `post`): `rails_analyze_feature` plus the schema columns of matching models |
+| `include` | array | - | Extra context to add in any mode: `stimulus`, `turbo`, `services`, `jobs`, `conventions`, `helpers`, `env`, `callbacks`, `tests`, `config`, `gems`, `security`. A key is read in any capitalisation, and a key given twice runs once |
 
 A model, controller or feature keyword the app does not have is answered as not found, with the closest name where there is one. An `action` the controller does not have is answered "Action 'nope' not found in PostsController. Available: create, destroy, ...", also when `skip_tools` lists `rails_get_controllers`. With `rails_analyze_feature` turned off, a `feature` keyword that only model names hold is answered with them: "The model names that hold 'comment': Comment." An include whose tool `skip_tools` turns off is answered by saying so, and that tool does not run.
 
@@ -205,11 +203,11 @@ composite unique index; `[in index after x]` marks a column that only trails
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `table` | string | - | Specific table (omit for overview) |
+| `table` | string | - | Specific table, in full detail (omit for overview) |
 | `detail` | enum | `standard` | `summary`, `standard`, `full` |
 | `limit` | integer | auto | Max tables when listing: 50 for `summary`, 25 for `standard`, 10 for `full` |
 | `offset` | integer | `0` | Skip this many tables |
-| `format` | enum | `markdown` | `markdown`, `json` |
+| `format` | enum | `markdown` | `markdown`, `json`. JSON returns the same page of tables keyed by table name, or the one table's own data when `table` is given |
 
 ### `rails_get_model_details`
 
@@ -217,8 +215,8 @@ AST-parsed model internals. The model heading and each scope carry a confidence 
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `model` | string | - | Model name (e.g., `User`, `Post`). Omit to list all models |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `model` | string | - | Model name (e.g., `User`, `Post`), case-insensitive. Omit to list all models |
+| `detail` | enum | `standard` | `summary` (names), `standard` (+ association and validation counts), `full` (+ association lists). Ignored when `model` is given |
 | `limit` | integer | `50` | Max models when listing |
 | `offset` | integer | `0` | Skip this many models |
 
@@ -304,7 +302,7 @@ missing.
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `model` | string | - | Model name. Omit to list every model with its callbacks |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `detail` | enum | `standard` | `summary` (model names + callback counts), `standard` (callbacks by type), `full` (+ method source) |
 
 ### `rails_get_concern`
 
@@ -329,7 +327,7 @@ defined, so was never mixed in.
 |:----------|:-----|:--------|:------------|
 | `name` | string | - | Concern name (e.g., `Trackable`, `Admin::ExportControllerConcern`). Omit to list all concerns |
 | `type` | string | `all` | A type the listing's headings print: `model`, `controller`, `mailer` and the rest for `app/*/concerns`; the root a concern outside every concerns directory lives in (`service`, `lib`, ...); `other` for `app/concerns` or a configured directory. A type the app does not have is answered with the types it has |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `detail` | enum | `standard` | Read only with `name`: `summary` and `standard` give method signatures, `full` adds each method's source. The listing is the same at every level |
 
 <p align="right"><a href="#table-of-contents">↑ back to top</a></p>
 
@@ -361,9 +359,9 @@ Rails counts every public method that a concern or a parent controller gives amo
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `controller` | string | - | Controller name (e.g., `UsersController`) |
-| `action` | string | - | Specific action; requires `controller`. Also finds one a concern or a parent controller gives that no route names (see above) |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `controller` | string | - | Controller name (e.g., `UsersController`, `posts`, `admin/posts`), case-insensitive |
+| `action` | string | - | Specific action; requires `controller`. Returns its source with the filters that apply. Also finds one a concern or a parent controller gives that no route names (see above) |
+| `detail` | enum | `standard` | `summary`, `standard`, `full`. Ignored when `controller` is given |
 | `limit` | integer | `50` | Max controllers when listing |
 | `offset` | integer | `0` | Skip this many controllers |
 
@@ -389,9 +387,9 @@ searches every route, so `controller:"devise/sessions"` or
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `controller` | string | - | Filter by controller; searches every route, framework ones included |
+| `controller` | string | - | Filter by controller (e.g., `users`, `api/v1/posts`), case-insensitive; searches every route, framework ones included |
 | `detail` | enum | `standard` | `summary`, `standard`, `full` |
-| `limit` | integer | auto | Max routes to return; the default depends on `detail` |
+| `limit` | integer | auto | Max routes to return: 150 for `standard`, 200 for `full` |
 | `offset` | integer | `0` | Skip this many routes |
 | `app_only` | boolean | `true` | Leave out the routes Rails' engines and gems draw on their own (see above) |
 
@@ -407,7 +405,7 @@ View templates with instance variables, Turbo frames, Stimulus controllers, part
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `controller` | string | - | Controller name |
+| `controller` | string | - | Controller name; `layouts` lists the layout files |
 | `path` | string | - | Specific view path relative to `app/views` (e.g., `posts/index.html.erb`); returns its content |
 | `detail` | enum | `standard` | `summary`, `standard`, `full` |
 
@@ -440,7 +438,7 @@ outlet the controller reads.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `controller` | string | - | Stimulus controller name |
+| `controller` | string | - | Stimulus controller name (e.g., `hello`, `filter-form`), case-insensitive |
 | `detail` | enum | `standard` | `summary`, `standard`, `full` |
 | `limit` | integer | `50` | Max controllers when listing |
 | `offset` | integer | `0` | Skip this many controllers |
@@ -451,8 +449,8 @@ What locals to pass to a partial and what methods are called on them. Render sit
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `partial` | string | *required* | Partial path (e.g., `users/form`); a bare name that matches several partials lists them instead of answering |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `partial` | string | *required* | Partial path relative to `app/views` (e.g., `users/form`), the leading underscore optional; a bare name that matches several partials lists them instead of answering |
+| `detail` | enum | `standard` | `summary` (locals + render count), `standard` (+ render sites), `full` (+ the partial's source) |
 
 ### `rails_get_turbo_map`
 
@@ -460,9 +458,9 @@ Turbo Stream broadcast-to-subscription wiring with mismatch warnings. Streams ar
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `detail` | enum | `standard` | `summary` (counts of streams, frames and model broadcasts), `standard` (each stream from source to target), `full` (+ inline template refs and DOM IDs) |
 | `stream` | string | - | Filter by stream or channel name (e.g., `notifications`); a name no broadcast or subscription carries says so and lists the app's streams |
-| `controller` | string | - | Filter by controller name (e.g., `messages`) |
+| `controller` | string | - | Filter by controller name (e.g., `messages`): Turbo use in its views and actions |
 
 <p align="right"><a href="#table-of-contents">↑ back to top</a></p>
 
@@ -476,7 +474,7 @@ Test fixtures, relationships, and template matching your project's patterns.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `model` | string | - | Model to find tests for |
+| `model` | string | - | Model to find tests for; concern test paths (`spec/models/concerns/`, `test/models/concerns/`) are searched too |
 | `controller` | string | - | Controller to find tests for: its controller or request spec, then the system, feature, request and integration tests named for it or reaching its routes, each labelled by type |
 | `detail` | enum | `standard` | `summary`, `standard`, `full` |
 
@@ -527,8 +525,8 @@ JavaScript (`.js`, `.mjs`, `.cjs`) is parsed by `node --check` as the module sys
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `files` | array | required | File paths to validate |
-| `level` | enum | `syntax` | `syntax`, `rails` (rails includes a Brakeman security pass over the given files only: a view's warning that comes from its controller's params shows when both are passed, and `rails_security_scan` scans the whole app) |
+| `files` | array | required | File paths to validate, relative to Rails root |
+| `level` | enum | `syntax` | `syntax` (fast), `rails` (syntax + partial existence, route helpers, column references, strong params vs schema, callback methods, route-action consistency, has_many `dependent`, FK indexes, Stimulus controllers; rails includes a Brakeman security pass over the given files only: a view's warning that comes from its controller's params shows when both are passed, and `rails_security_scan` scans the whole app) |
 
 ### `rails_security_scan`
 
@@ -536,10 +534,10 @@ Brakeman static analysis: SQL injection, XSS, mass assignment, command injection
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `files` | array | - | File paths to filter results to (omit to scan the whole app) |
+| `files` | array | - | File paths relative to Rails root to filter results to (omit to scan the whole app) |
 | `confidence` | enum | `weak` | Minimum confidence: `high`, `medium`, `weak` (`weak` shows every warning) |
 | `checks` | array | - | Run only these Brakeman checks, by class name (e.g., `CheckSQL`) |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `detail` | enum | `standard` | `summary` (counts), `standard` (file/line + message), `full` (+ code snippets, CWE and remediation links) |
 
 > Requires the `brakeman` gem. When the app's bundle does not carry it but the
 > machine has it, the scan runs brakeman as its own process from outside the
@@ -603,7 +601,7 @@ The app's configuration, one section per call. `section` picks it; the default, 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `section` | enum | `app` | `app`, `gems`, `frontend`, `api`, `engines`, `conventions`, `autoload`, `active_support`, `env`, `env_config`, `i18n` |
-| `detail` | enum | `standard` | `summary`, `standard`, `full`. Read by `frontend`, `api`, `env` |
+| `detail` | enum | `standard` | `summary`, `standard`, `full`. Read by `frontend`, `api`, `env`. For `env`, `summary` is the names, `standard` adds sources and external services, `full` adds per-file locations and Dockerfile variables |
 | `category` | enum | `all` | Read by `gems`. See below |
 | `environment` | string | - | Read by `env_config`. One environment, by exact name (e.g. `production`) |
 | `locale` | string | - | Read by `i18n`. One locale's files and coverage, by exact name |
@@ -682,7 +680,7 @@ The app's helper modules and the helpers controllers declare with `helper_method
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `helper` | string | - | Helper module name (e.g., `ApplicationHelper`). Omit to list all helpers |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `detail` | enum | `standard` | `summary` (names + method counts), `standard` (names + method signatures), `full` (+ view cross-references) |
 | `offset` | integer | `0` | Skip this many helpers |
 | `limit` | integer | `50` | Max helpers to return |
 
@@ -705,8 +703,8 @@ mailers, and files too large to read.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `service` | string | - | Service class name or filename. Omit to list all services |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `service` | string | - | Service class name or filename (e.g., `CreateOrder`, `create_order`); dependencies and callers come with it. Omit to list all services |
+| `detail` | enum | `standard` | `summary` (names), `standard` (+ method signatures and line counts), `full` (+ file, initialize, side effects and rescues per service) |
 
 ### `rails_get_job_pattern`
 
@@ -725,8 +723,11 @@ retries, mixins, throttle and callbacks, and which jobs inherit it. `job:`
 answers a worker name as well as a job name. A job's own page shows its
 `queue_with_priority`, `enqueue_after_transaction_commit` and Solid Queue
 `limits_concurrency` (its own or the nearest base's), every `retry_on` option,
+the block a `retry_on` or `discard_on` runs in place of re-raising,
 Sidekiq's `sidekiq_retry_in` and `sidekiq_retries_exhausted` blocks, and its
-enqueue, perform and discard callbacks as written. A job that includes
+enqueue, perform and discard callbacks as written. The listing and
+`rails_analyze_feature` name each of those retry blocks `(block)` and leave its
+body to the job's page. A job that includes
 `ActiveJob::Continuable` (itself or through a base) is marked continuable, with
 the steps its `perform` runs in order, each a block or a method. A model method
 delayed_job's `handle_asynchronously` wraps is listed as a background method with
@@ -737,8 +738,8 @@ worker polls; that job's page says so beside its queue.
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `job` | string | - | Specific job name |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `job` | string | - | Job class name or filename (e.g., `SendWelcomeEmailJob`, `send_welcome_email`); enqueuers come with it. Omit to list all jobs |
+| `detail` | enum | `standard` | `summary` (names + queues), `standard` (+ retries and what they call), `full` (+ guards, broadcasts, side effects and schedules) |
 
 ### `rails_get_component_catalog`
 
@@ -747,7 +748,7 @@ ViewComponent/Phlex components: props, slots, previews, sidecar assets, usage ex
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `component` | string | - | Specific component name |
-| `detail` | enum | `standard` | `summary`, `standard`, `full` |
+| `detail` | enum | `standard` | `summary`, `standard`, `full`; ignored with `component` (always full) |
 | `offset` | integer | `0` | Skip this many components |
 | `limit` | integer | `50` | Max components to return |
 
@@ -813,7 +814,9 @@ a `column` or `new_name` that is not a plain lowercase identifier (each name in
 a `create_table` list too). `add_column` with type `references` or
 `belongs_to` writes `add_reference`. A `create_table` definition takes
 `index` or `uniq` after its type (`title:string:index`), as Rails' generator
-does, and `options` go on the `create_table` line. The `down` of
+does. Braces after a type give a limit (`string{40}`), a size (`text{medium}`)
+or a precision and scale (`decimal{10,2}`), as the generator reads them, and
+other braces are refused. `options` go on the `create_table` line. The `down` of
 `change_type` restores the whole column: its limit, precision, scale, null
 and default. For
 `remove_column`, `rename_column` and `change_type` it lists the lines in
@@ -825,8 +828,8 @@ need the column too.
 Index and lock advice follows the database family of the database that holds
 the table.
 
-It refuses a `table`, `type` or `new_name` longer than 256 characters, a
-`column` that long outside `create_table`, and `options` longer than 1,024
+It refuses a `table`, `type`, `new_name` or `column` longer than 256
+characters (each name in a `create_table` list), and `options` longer than 1,024
 characters: no migration takes one, and the code it writes would carry it
 whole.
 
@@ -890,7 +893,7 @@ Each database other than the primary is reached through a connection handler of 
 
 > Name the columns you need. A query is refused, with a message that says why, when it does one of these: it references a secret column (directly, or through an alias or expression; an `encrypts` column also when `query_allowed_columns` lists it); it serialises a whole row; it carries a column-alias list that renames a wildcard (a `VALUES`-body list such as `(VALUES (1,'a')) AS v(id, name)` is allowed, since it renames no table column); it uses UNION; it calls a session-effecting function, a function that returns a whole table as one value (`table_to_xml`), or any function by a quoted name; it reads a statistics, session or credential relation (`pg_stats`, `pg_stat_activity`, `pg_settings`, `performance_schema`, the `mysql` schema) or a PostgreSQL setting that can hold a password (`primary_conninfo`); it is a `SHOW` with a `WHERE` clause, `SHOW ALL` on PostgreSQL, or `EXPLAIN FOR CONNECTION` or a `PROCEDURE` clause on MySQL and MariaDB; or it is over 1,000,000 bytes long. `SELECT *` is allowed and its secret columns come back `[FILTERED]`. `SHOW CREATE TABLE` / `SHOW CREATE VIEW` are allowed and their definition text is secret-redacted; other `SHOW CREATE` forms are refused. In the default format a definition is shown whole, as the DDL in a fenced code block with its line breaks kept (a view's character set and collation follow as `name: value` lines); `csv` returns it as one quoted field. When the row limit holds rows back - only when the query really returned more than the cap - the answer says so in every format. With `csv`, a query that returns no rows answers the header row alone.
 
-> **Cell rendering by format.** A `markdown` table cell shows `NULL` as `_NULL_`, escapes a pipe (`a\|b`) so it cannot end the cell, renders a line break as the two characters `\n` so it cannot end the row, and shortens a value over 100 characters to `…` (a `SHOW CREATE` definition is not a table cell, so it is never shortened). A `csv` cell is the value itself: `NULL` is an empty field, nothing is escaped beyond RFC 4180 quoting (a field holding a comma, a quote or a line break is wrapped in quotes with its quotes doubled), and nothing is truncated - so a line break stays a real line break inside the quoted field. Binary (non-text) data shows as `[BLOB]` in both.
+> **Cell rendering by format.** A `table` cell (the default, a markdown table) shows `NULL` as `_NULL_`, escapes a pipe (`a\|b`) so it cannot end the cell, renders a line break as the two characters `\n` so it cannot end the row, and shortens a value over 100 characters to its first 100 followed by `...` (a `SHOW CREATE` definition is not a table cell, so it is never shortened). A `csv` cell is the value itself: `NULL` is an empty field, nothing is escaped beyond RFC 4180 quoting (a field holding a comma, a quote or a line break is wrapped in quotes with its quotes doubled), and nothing is truncated - so a line break stays a real line break inside the quoted field. Binary (non-text) data shows as `[BLOB]` in both.
 
 ### `rails_read_logs`
 
@@ -964,7 +967,7 @@ Session-aware context tracking across tool calls within a conversation. Pass `ac
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `action` | enum | - | `status` (queried tools with timestamps), `summary` (short recap), `reset` (clear this conversation's record) |
-| `mark` | string | - | Record a tool and its params as already queried (e.g., `get_schema:users`). The tool must be one the server has; a short name such as `schema` is taken, and a tool skip_tools turned off answers that it is turned off. A retired name such as `get_gems` is recorded as `rails_get_config` with its section |
+| `mark` | string | - | Record a tool and its params as already queried (e.g., `get_schema:table:users`). Written as the tool's own `name:value` params, comma-separated, a mark joins the call it stands for; other text is kept as written. The tool must be one the server has; a short name such as `schema` is taken, and a tool skip_tools turned off answers that it is turned off. A retired name such as `get_gems` is recorded as `rails_get_config` with its section |
 
 Each conversation has its own record: over HTTP, one server process serves every client, and each client's `Mcp-Session-Id` keeps its calls, and its `reset`, to itself. A tool that answers by calling others (`rails_get_context`, `rails_diagnose`, `rails_review_changes`) is recorded as the one call the client made.
 
@@ -992,7 +995,7 @@ In a Claude Code session started in a folder of several apps, the plugin's serve
 
 A read for a name the app does not have - a model, a controller, an action, a view - fails with a JSON-RPC `-32602` error whose message gives the reason and whose `data.available` lists the names there are: for a view, the ones in its directory, else the app's first twenty. So does a view over the size cap, and a URI the server does not serve, whose `data.available` lists the resources and templates it does. A path refused on policy fails as `Resource not found`, without saying why.
 
-Plus 9 static resources (schema, routes, conventions, gems, controllers, config, tests, migrations, engines).
+Plus 9 static resources, served on the `rails://` scheme only: `rails://schema`, `rails://routes`, `rails://conventions`, `rails://gems`, `rails://controllers`, `rails://config`, `rails://tests`, `rails://migrations` and `rails://engines`. A read of `rails-ai-context://schema` fails as `Resource not found`.
 
 <p align="right"><a href="#table-of-contents">↑ back to top</a></p>
 

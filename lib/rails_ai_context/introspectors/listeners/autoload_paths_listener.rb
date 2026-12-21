@@ -64,7 +64,7 @@ module RailsAiContext
 
         # The list nodes a value is made of when it is a sum, a union or a splatting array of literals and the list itself; nil otherwise.
         def operands_of(value, setting)
-          value = value.receiver while value.is_a?(Prism::CallNode) && %i[uniq compact flatten].include?(value.name) && value.arguments.nil? && value.receiver
+          value = value.receiver while value.is_a?(Prism::CallNode) && same_list?(value)
           value = value.body.body.first if value.is_a?(Prism::ParenthesesNode) && value.body.is_a?(Prism::StatementsNode) && value.body.body.size == 1
           return [ value ] if self_reference?(value, setting) || dir_glob?(value)
 
@@ -85,12 +85,12 @@ module RailsAiContext
         end
 
         def dir_glob?(node)
-          node.is_a?(Prism::CallNode) && %i[[] glob].include?(node.name) && node.receiver&.slice&.delete_prefix("::") == "Dir"
+          node.is_a?(Prism::CallNode) && %i[[] glob].include?(node.name) && dir_constant?(node.receiver)
         end
 
         # The first argument of a Dir glob, as a path pattern under the app; a base: or a path outside the app stays unread.
         def collect_call_path(node)
-          return if dir_glob?(node.receiver)
+          return if dir_glob?(node.receiver) && !same_list?(node)
           return super unless dir_glob?(node)
 
           arguments = Array(node.arguments&.arguments)

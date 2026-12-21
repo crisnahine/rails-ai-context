@@ -69,7 +69,7 @@ RSpec.describe RailsAiContext::Serializers::CursorRulesSerializer do
 
       tools_rule = File.read(File.join(dir, ".cursor", "rules", "rails-mcp-tools.mdc"))
       expect(tools_rule).to include("alwaysApply: true")
-      expect(tools_rule).to include("Tools (#{RailsAiContext::Server::TOOLS.size})")
+      expect(tools_rule).to include("Tools (#{RailsAiContext::Server.exposed_tools.size})")
       expect(tools_rule).to include("rails_get_schema")
       expect(tools_rule).to include("Step-by-step workflows")
     end
@@ -143,6 +143,20 @@ RSpec.describe RailsAiContext::Serializers::CursorRulesSerializer do
         File.join(rules, "rails-controllers.mdc") => "no controllers",
         File.join(rules, "rails-mcp-tools.mdc") => "in the root file"
       )
+    end
+  end
+
+  # The scoped models and controllers rules say what Copilot's say: two
+  # copies of the renderers had the models heading drift apart.
+  it "writes the models and controllers rules Copilot's instructions write" do
+    Dir.mktmpdir do |dir|
+      described_class.new(context).call(dir)
+      RailsAiContext::Serializers::CopilotInstructionsSerializer.new(context).call(dir)
+      body = ->(path) { File.read(File.join(dir, path)).split(/^---\n/).last }
+
+      expect(body.(".cursor/rules/rails-models.mdc")).to eq(body.(".github/instructions/rails-models.instructions.md"))
+      expect(body.(".cursor/rules/rails-models.mdc")).to include("# ActiveRecord Models (1)")
+      expect(body.(".cursor/rules/rails-controllers.mdc")).to eq(body.(".github/instructions/rails-controllers.instructions.md"))
     end
   end
 end

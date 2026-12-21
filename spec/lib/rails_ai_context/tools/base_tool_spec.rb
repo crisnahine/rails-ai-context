@@ -90,10 +90,42 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
       expect([ reads.size, cache[:kept] ]).to eq([ 4, nil ])
     end
 
+    it "keeps what the context's own build read, under the fingerprint the build took" do
+      cache.delete(:fingerprint)
+      allow(RailsAiContext::Fingerprinter).to receive(:mark).and_return("mark-2")
+      allow(RailsAiContext).to receive(:introspect) { RailsAiContext::RunCache.kept(:index) { reads << :read; [] }; {} }
+
+      RailsAiContext::RunCache.around { described_class.cached_context }
+      RailsAiContext::RunCache.around { RailsAiContext::RunCache.kept(:index) { reads << :read; [] } }
+
+      expect(reads.size).to eq(1)
+      expect(cache[:kept][:index][:mark]).to eq("mark-2")
+    end
+
+    it "keeps nothing from a build that failed" do
+      allow(RailsAiContext).to receive(:introspect) { kept; raise "boom" }
+
+      expect { RailsAiContext::RunCache.around { described_class.cached_context } }.to raise_error("boom")
+      expect([ cache[:kept], cache.key?(:building) ]).to eq([ nil, false ])
+    end
+
     it "is what RunCache.kept keeps across runs on a server" do
       2.times { RailsAiContext::RunCache.around { RailsAiContext::RunCache.kept(:index) { reads << :read; [] } } }
 
       expect(reads.size).to eq(1)
+    end
+
+    it "hands a later run the collector failures the kept read recorded" do
+      runs = Array.new(2) do
+        RailsAiContext::RunCache.around do
+          RailsAiContext.collecting_failures do
+            RailsAiContext::RunCache.kept(:index) { reads << :read; RailsAiContext.debug_fail(RuntimeError.new("boom"), [], label: "index read") }
+          end
+        end
+      end
+
+      expect(reads.size).to eq(1)
+      expect(runs.map(&:last)).to eq([ [ { collector: "index read", error: "boom" } ] ] * 2)
     end
   end
 
@@ -109,7 +141,7 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
   # looks like.
   describe ".find_closest_matches" do
     def suggest(input, available)
-      described_class.send(:find_closest_matches, input, available)
+      described_class.find_closest_matches(input, available)
     end
 
     it "suggests the nearest name, not one sharing three characters" do
@@ -154,9 +186,19 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
   end
 
   describe ".registered_tools" do
-    it "returns all 35 built-in tool classes" do
-      tools = described_class.registered_tools
-      expect(tools.size).to eq(35)
+    # The registry is the one list of tools: tool_inventory_drift_spec.rb pins
+    # docs/TOOLS.md and every stated total to it, so no count is written here.
+    # A fresh Ruby, so no earlier example has loaded a tool the registry must load itself.
+    it "returns every concrete tool class under Tools" do
+      lib = File.expand_path("../../../../lib", __dir__)
+      script = 'require "rails_ai_context"; puts RailsAiContext::Tools::BaseTool.registered_tools.map(&:name)'
+      out, status = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", script)
+      concrete = RailsAiContext::Tools.constants
+        .map { |name| RailsAiContext::Tools.const_get(name) }
+        .select { |const| const.is_a?(Class) && const < described_class && !const.abstract? }
+
+      expect(status).to be_success, out
+      expect(out.lines.map(&:chomp)).to match_array(concrete.map(&:name))
     end
 
     # Registration order is reversed here so the sort has something to undo.
@@ -167,7 +209,6 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
       names = described_class.registered_tools.map(&:tool_name)
 
       expect(names).to eq(registered.map(&:tool_name).sort)
-      expect(names.size).to eq(35)
     end
 
     it "sorts past a tool that has no name yet" do
@@ -207,7 +248,7 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
 
     it "tracks all subclasses" do
       expect(described_class.descendants).to be_an(Array)
-      expect(described_class.descendants.size).to eq(35)
+      expect(described_class.descendants).to match_array(described_class.registered_tools)
     end
   end
 
@@ -218,9 +259,21 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
   end
 
   describe "const_missing backwards compatibility" do
+    before { RailsAiContext::Server.instance_variable_set(:@tools_deprecation_warned, nil) }
+
     it "Server::TOOLS still works" do
-      expect(RailsAiContext::Server::TOOLS).to be_an(Array)
-      expect(RailsAiContext::Server::TOOLS.size).to eq(35)
+      tools = nil
+      expect { tools = RailsAiContext::Server::TOOLS }.to output(/DEPRECATION/).to_stderr
+      expect(tools).to be_an(Array)
+      expect(tools).to eq(described_class.registered_tools)
+    end
+
+    it "prints the Server::TOOLS deprecation notice without DEBUG, once" do
+      previous = ENV.delete("DEBUG")
+      expect { RailsAiContext::Server::TOOLS }.to output(/Server::TOOLS is deprecated, use Server.builtin_tools/).to_stderr
+      expect { RailsAiContext::Server::TOOLS }.not_to output.to_stderr
+    ensure
+      ENV["DEBUG"] = previous if previous
     end
   end
 
@@ -472,13 +525,44 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
     it "keeps the plain hint when the caller names no unit" do
       hint = described_class.paginate((1..10).to_a, offset: 0, limit: 3)[:hint]
 
-      expect(hint).to eq("_Showing 1-3 of 10. Use offset:3 for next page._")
+      expect(hint).to eq("_Showing 1-3 of 10. Use offset:3 for next page._\n_cache_key: #{described_class.cache_key}_")
     end
 
     it "names the unit and marks a total that was cut short" do
       hint = described_class.paginate((1..10).to_a, offset: 0, limit: 3, noun: "line", truncated: true)[:hint]
 
-      expect(hint).to eq("_Showing 1-3 of 10+ lines. Use offset:3 for next page._")
+      expect(hint).to eq("_Showing 1-3 of 10+ lines. Use offset:3 for next page._\n_cache_key: #{described_class.cache_key}_")
+    end
+
+    it "gives the cache_key on every page of a list longer than one page, the last included" do
+      key = "_cache_key: #{described_class.cache_key}_"
+
+      expect(described_class.paginate((1..10).to_a, offset: 0, limit: 3)[:hint]).to include(key)
+      expect(described_class.paginate((1..10).to_a, offset: 9, limit: 3)[:hint]).to eq(key)
+      expect(described_class.paginate((1..10).to_a, offset: 20, limit: 3)[:hint]).to include(key)
+      expect(described_class.paginate((1..3).to_a, offset: 0, limit: 5)[:hint]).to eq("")
+    end
+
+    context "with no context built" do
+      around do |example|
+        held = described_class::SHARED_CACHE.delete(:fingerprint)
+        example.run
+      ensure
+        described_class::SHARED_CACHE[:fingerprint] = held if held
+      end
+
+      it "keys a page by the app's files as the context would be" do
+        digest = RailsAiContext::Fingerprinter.compute(described_class.rails_app)
+
+        expect(described_class.cache_key).to eq(digest)
+        expect(described_class.paginate((1..10).to_a, offset: 0, limit: 3)[:hint]).to include("_cache_key: #{digest}_")
+      end
+
+      it "leaves the key out when the app's files cannot be fingerprinted" do
+        allow(RailsAiContext::Fingerprinter).to receive(:compute).and_raise(Errno::EACCES)
+
+        expect(described_class.paginate((1..10).to_a, offset: 0, limit: 3)[:hint]).to eq("_Showing 1-3 of 10. Use offset:3 for next page._")
+      end
     end
   end
 

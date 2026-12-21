@@ -83,8 +83,6 @@ RSpec.describe RailsAiContext::DatabaseFamily do
   end
 
   shared_examples "a MySQL-family database server" do |env|
-    let(:env) { env }
-
     it_behaves_like "a guarded database server"
 
     it "bounds a WITH statement" do

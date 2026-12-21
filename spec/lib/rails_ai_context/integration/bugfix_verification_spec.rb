@@ -3,12 +3,13 @@
 require "spec_helper"
 require "open3"
 
-# Tests that verify the three bugfixes exercise real code paths.
-# Bug 1 and Bug 3 tests run everywhere. Bug 2 ripgrep tests run against
+# Tests that verify the bugfixes exercise real code paths.
+# Bug 1 tests run everywhere. Bug 2 ripgrep tests run against
 # the local codebase to prove --max-count is per-file, not total.
+# Bug 3 (a Proc queue_name) is covered in job_introspector_spec.rb.
 RSpec.describe "Bugfix verification" do
-  # Bug 1: BaseTool.cached_context was thread-unsafe and each of the 9 tool
-  # subclasses cached independently (class instance vars go on the subclass).
+  # Bug 1: BaseTool.cached_context was thread-unsafe and each tool subclass
+  # cached independently (class instance vars go on the subclass).
   # Fix: SHARED_CACHE constant with Mutex, shared across all subclasses.
   describe "Bug 1: Thread-safe shared cache across all tool subclasses" do
     before { RailsAiContext::Tools::BaseTool.reset_cache! }
@@ -17,8 +18,8 @@ RSpec.describe "Bugfix verification" do
     it "shares a single SHARED_CACHE across all tool subclasses" do
       cache = RailsAiContext::Tools::BaseTool::SHARED_CACHE
 
-      # All 11 tools should resolve the same SHARED_CACHE constant
-      RailsAiContext::Server::TOOLS.each do |tool_class|
+      # Every built-in tool should resolve the same SHARED_CACHE constant
+      RailsAiContext::Server.builtin_tools.each do |tool_class|
         expect(tool_class::SHARED_CACHE).to be(cache),
           "#{tool_class.name} has a different SHARED_CACHE object - cache is not shared!"
       end
@@ -77,65 +78,12 @@ RSpec.describe "Bugfix verification" do
         "got #{raw_line_count}. This proves --max-count is per-file, not total."
     end
 
-    it "caps ripgrep results to max_results after parsing" do
-      max = 3
-      output, _status = Open3.capture2(
-        "rg", "--no-heading", "--line-number", "--max-count", max.to_s,
-        "def ", File.join(search_root, "lib/"),
-        err: File::NULL
+    it "caps SearchCode's ripgrep rows to max_results across files" do
+      rows, = RailsAiContext::Tools::SearchCode.send(
+        :search_with_ripgrep, "def ", File.join(search_root, "lib"), nil, 3, search_root
       )
 
-      parsed = output.lines.filter_map do |line|
-        match = line.match(/^(.+?):(\d+):(.*)$/)
-        next unless match
-        { file: match[1].sub("#{search_root}/", ""), line_number: match[2].to_i, content: match[3] }
-      end
-
-      expect(parsed.size).to be > max, "Need enough raw results to prove the cap works"
-      expect(parsed.first(max).size).to eq(max)
-    end
-  end
-
-  # Bug 3: JobIntrospector had `queue = queue.call rescue queue.to_s` for Proc queues.
-  # If queue.call raised, queue.to_s evaluated while queue was still the Proc,
-  # yielding garbage like "#<Proc:0x00007f...>" as the queue name.
-  # Fix: Changed rescue fallback to "default" instead of queue.to_s.
-  describe "Bug 3: Proc queue_name rescue produces garbage - should fallback to 'default'" do
-    it "demonstrates the old bug: Proc#to_s produces garbage" do
-      failing_proc = proc { raise "Redis not available" }
-      garbage = failing_proc.to_s
-      expect(garbage).to match(/^#<Proc:/),
-        "Proc#to_s should produce garbage like '#<Proc:0x...>' - this is what the old code returned"
-    end
-
-    it "the fixed code returns 'default' when a Proc queue raises" do
-      queue = proc { raise "Redis not available" }
-      queue = begin queue.call rescue "default" end if queue.is_a?(Proc)
-
-      expect(queue).to eq("default")
-    end
-
-    it "the fixed code preserves successful Proc queue results" do
-      queue = proc { "critical" }
-      queue = begin queue.call rescue "default" end if queue.is_a?(Proc)
-
-      expect(queue).to eq("critical")
-    end
-
-    it "the fixed code handles nil-returning Procs gracefully" do
-      queue = proc { nil }
-      queue = begin queue.call rescue "default" end if queue.is_a?(Proc)
-
-      # nil.to_s returns "" which is handled downstream
-      expect(queue.to_s).to eq("")
-    end
-
-    it "handles standard symbol queue names (non-Proc path)" do
-      %i[critical default mailers scheduled_jobs low medium].each do |queue_sym|
-        queue = queue_sym
-        queue = begin queue.call rescue "default" end if queue.is_a?(Proc)
-        expect(queue.to_s).to eq(queue_sym.to_s)
-      end
+      expect(rows.size).to eq(3)
     end
   end
 end

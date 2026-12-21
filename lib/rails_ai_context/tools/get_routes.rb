@@ -6,7 +6,7 @@ module RailsAiContext
       tool_name "rails_get_routes"
       description "Get routing table: HTTP verbs, paths, controller#action, route names. " \
         "Use when: building links/redirects, checking available endpoints, verifying route helpers exist. " \
-        "Filter with controller:\"users\", use detail:\"summary\" for counts or detail:\"full\" for route names."
+        "Filter with controller:\"users\". The default detail names each route's helper; use detail:\"summary\" for counts or detail:\"full\" for a table with constraints."
 
       input_schema(
         properties: {
@@ -14,7 +14,7 @@ module RailsAiContext
             type: "string",
             description: "Filter routes by controller name (e.g. 'users', 'api/v1/posts')."
           },
-          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: route counts per controller. standard: paths and actions (default). full: everything including names and constraints."),
+          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: route counts per controller. standard: paths, actions and route helpers (default). full: a table of everything, names and constraints included."),
           limit: {
             type: "integer",
             description: "Max routes to return. Default: depends on detail level."
@@ -116,6 +116,14 @@ module RailsAiContext
         lines
       end
 
+      # App controllers first: sorted plainly, `action_mailbox/` and
+      # `active_storage/` lead the alphabet, so on an app with more
+      # framework routes than the page limit the app's own would
+      # paginate out of sight. Every listing that pages reads this order.
+      private_class_method def self.app_first(by_controller)
+        by_controller.sort_by { |ctrl, _| [ framework_controller?(ctrl) ? 1 : 0, ctrl ] }
+      end
+
       private_class_method def self.mounted_at(group)
         at = if group[:mount] then " at `#{group[:mount]}`"
         elsif group[:mount_computed] then " at a path the routes compute"
@@ -184,8 +192,14 @@ module RailsAiContext
               # The whole controller list would bury the sentence saying the name matched none.
               known = by_controller.keys.reject { |k| framework_controller?(k) }.sort
               # Booted, a dynamic route has no controller, so it cannot be the one asked for.
-              unexpanded = routes[:confidence] == RailsAiContext::Confidence::STATIC ? routes[:dynamic_routes].to_i : 0
-              unread = ". #{count_phrase(unexpanded, "dynamic construct")} not expanded, so a route for this controller may be missing from this table." if unexpanded.positive?
+              # Read from source, the table never holds what engines and gems draw at boot,
+              # so `active_storage/blobs` matching nothing says nothing about the app.
+              static = routes[:confidence] == RailsAiContext::Confidence::STATIC
+              unexpanded = static ? routes[:dynamic_routes].to_i : 0
+              missed = []
+              missed << "#{count_phrase(unexpanded, "dynamic construct")} not expanded" if unexpanded.positive?
+              missed << "#{RailsAiContext::RouteCoverage::GEM_DRAWN} not read without booting" if static
+              unread = ". #{missed.join(" and ").upcase_first}, so a route for this controller may be missing from this table." if missed.any?
               return empty_response("No routes for '#{echo_input(controller)}'. Controllers: " \
                                     "#{known.first(20).join(', ')}#{" ... and #{known.size - 20} more" if known.size > 20}#{unread}")
             end
@@ -272,13 +286,7 @@ module RailsAiContext
             # dropped the framework routes from the body while the header kept
             # counting them, so `app_only:false` announced 50 routes and showed
             # 24 of them.
-            #
-            # App controllers first: sorted plainly, `action_mailbox/` and
-            # `active_storage/` lead the alphabet, so on an app with more
-            # framework routes than the page limit the app's own would
-            # paginate out of sight.
-            ordered = by_controller.sort_by { |ctrl, _| [ framework_controller?(ctrl) ? 1 : 0, ctrl ] }
-            flat_routes = ordered.flat_map { |ctrl, actions| actions.map { |r| r.merge(_ctrl: ctrl) } }
+            flat_routes = app_first(by_controller).flat_map { |ctrl, actions| actions.map { |r| r.merge(_ctrl: ctrl) } }
             page = paginate(flat_routes, offset: offset, limit: limit, default_limit: 150)
 
             lines = [ "# Routes (#{count_label})", "" ]
@@ -330,7 +338,7 @@ module RailsAiContext
             text_response(lines.join("\n"))
 
           when "full"
-            flat_routes = by_controller.sort.flat_map { |ctrl, actions| actions.map { |r| r.merge(_ctrl: ctrl) } }
+            flat_routes = app_first(by_controller).flat_map { |ctrl, actions| actions.map { |r| r.merge(_ctrl: ctrl) } }
             page = paginate(flat_routes, offset: offset, limit: limit, default_limit: 200)
 
             lines = [ "# Routes Full Detail (#{count_label})", "" ]

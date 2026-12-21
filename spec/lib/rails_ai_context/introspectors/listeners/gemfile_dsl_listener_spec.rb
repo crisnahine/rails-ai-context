@@ -47,10 +47,6 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::GemfileDslListener do
     gems.each do |g|
       expect(g[:groups]).to contain_exactly(:development, :test)
     end
-
-    groups = results.select { |r| r[:type] == :group }
-    expect(groups.size).to eq(1)
-    expect(groups.first[:groups]).to contain_exactly(:development, :test)
   end
 
   it "does not leak group context after block ends" do
@@ -92,21 +88,66 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::GemfileDslListener do
     expect(gems.values.map { |g| g[:options].keys }.flatten).not_to include(:group, :groups)
   end
 
-  it "detects source declarations" do
-    results = parse_and_dispatch('source "https://rubygems.org"')
-    sources = results.select { |r| r[:type] == :source }
-    expect(sources.size).to eq(1)
-    expect(sources.first[:url]).to eq("https://rubygems.org")
+  it "gives each gem in a path or git block that block's source, unless the gem names its own" do
+    results = parse_and_dispatch(<<~RUBY)
+      path "engines" do
+        gem "admin"
+        gem "billing", git: "https://example.test/billing.git"
+      end
+      git "https://example.test/kit.git" do
+        gem "kit_a"
+      end
+      gem "rails"
+    RUBY
+
+    options = results.select { |r| r[:type] == :gem }.to_h { |r| [ r[:name], r[:options] ] }
+    expect(options).to eq(
+      "admin" => { path: "engines" },
+      "billing" => { git: "https://example.test/billing.git" },
+      "kit_a" => { git: "https://example.test/kit.git" },
+      "rails" => {}
+    )
+  end
+
+  # Bundler::Dsl#github opens a git source block, and every git source names one on a gem.
+  it "gives each gem in a github block that source, and lets a gem's own git source name win over it" do
+    results = parse_and_dispatch(<<~RUBY)
+      git_source(:forge) { |repo| "https://forge.example.test/\#{repo}.git" }
+      github "acme/kit" do
+        gem "kit_a"
+        gem "kit_b", gitlab: "acme/kit_b"
+        gem "kit_c", forge: "acme/kit_c"
+      end
+    RUBY
+
+    options = results.select { |r| r[:type] == :gem }.to_h { |r| [ r[:name], r[:options] ] }
+    expect(options).to eq(
+      "kit_a" => { github: "acme/kit" },
+      "kit_b" => { gitlab: "acme/kit_b" },
+      "kit_c" => { forge: "acme/kit_c" }
+    )
+    expect(results.find { |r| r[:type] == :git_source }).to include(name: "forge")
+  end
+
+  it "records only the entries the Gemfile readers use: no source or group records" do
+    results = parse_and_dispatch(<<~RUBY)
+      source "https://rubygems.org"
+      group :test do
+        gem "rspec"
+      end
+    RUBY
+
+    expect(results.map { |r| r[:type] }).to eq([ :gem ])
   end
 
   it "includes line locations" do
     results = parse_and_dispatch(<<~RUBY)
       source "https://rubygems.org"
       gem "rails"
+      ruby "3.3.6"
     RUBY
 
-    expect(results[0][:location]).to eq(1)
-    expect(results[1][:location]).to eq(2)
+    expect(results.map { |r| r[:location] }).to eq([ 2, 3 ])
   end
 
   it "records the ruby call with its engine, and the calls that add gems the file does not name" do
@@ -129,5 +170,17 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::GemfileDslListener do
     RUBY
 
     expect(results.map { |r| r[:path] || r[:type] }).to eq([ "a.rb", "b.rb", :unknown_gems ])
+  end
+
+  it "extracts version, require: false, and array group from a complex gem line" do
+    results = parse_and_dispatch('gem "rails", "~> 7.1", require: false, group: [:dev, :test]')
+    gems = results.select { |r| r[:type] == :gem }
+
+    expect(gems.size).to eq(1)
+    gem = gems.first
+    expect(gem[:name]).to eq("rails")
+    expect(gem[:version]).to eq("~> 7.1")
+    expect(gem[:options]).to include(require: false)
+    expect(gem[:groups]).to contain_exactly(:dev, :test)
   end
 end

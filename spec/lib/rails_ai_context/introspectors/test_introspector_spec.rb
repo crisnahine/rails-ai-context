@@ -47,10 +47,6 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
       expect(result).not_to have_key(:error)
     end
 
-    it "returns framework as a known string" do
-      expect(%w[rspec minitest unknown]).to include(result[:framework])
-    end
-
     it "returns CI config as array" do
       expect(result[:ci_config]).to be_an(Array)
     end
@@ -88,35 +84,20 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
       end
     end
 
-    context "with a test directory" do
-      let(:test_dir) { File.join(Rails.root, "test") }
+    # Rails.root always has spec/factories, so minitest needs an app of its own.
+    context "with a test directory and no spec directory" do
+      it "detects minitest from test/test_helper.rb" do
+        Dir.mktmpdir do |root|
+          FileUtils.mkdir_p(File.join(root, "test"))
+          File.write(File.join(root, "test", "test_helper.rb"), "")
 
-      before { FileUtils.mkdir_p(test_dir) }
-      after { FileUtils.rm_rf(test_dir) }
-
-      it "detects minitest framework" do
-        # Ensure spec/ doesn't exist (rspec takes priority)
-        spec_dir = File.join(Rails.root, "spec")
-        had_spec = Dir.exist?(spec_dir)
-        expect(result[:framework]).to eq(had_spec ? "rspec" : "minitest")
-      end
-    end
-
-    context "with factories" do
-      it "detects factories with location and count" do
-        # Permanent factory fixtures exist in spec/factories/
-        expect(result[:factories]).to be_a(Hash)
-        expect(result[:factories][:location]).to eq("spec/factories")
-        expect(result[:factories][:count]).to be >= 2
+          expect(described_class.new(double("app", root: root)).call[:framework]).to eq("minitest")
+        end
       end
     end
 
     it "returns fixture_names as nil when no fixtures exist" do
       expect(result[:fixture_names]).to be_nil
-    end
-
-    it "extracts factory names from existing factories" do
-      expect(result[:factory_names]).to be_a(Hash)
     end
 
     it "returns test_helper_setup as array" do
@@ -237,10 +218,6 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
       # Permanent factory fixtures have traits defined
       expect(result[:factory_traits]).to be_a(Hash)
       expect(result[:factory_traits]["spec/factories/users.rb"]).to include("admin", "active", "inactive")
-    end
-
-    it "returns test_count_by_category as hash" do
-      expect(result[:test_count_by_category]).to be_a(Hash)
     end
 
     context "with test files in categorized directories" do
@@ -434,6 +411,19 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
       LOCK
       expect(cleaner_for(lock)).to be_nil
     end
+
+    it "reads the strategy from a support file" do
+      FileUtils.mkdir_p(File.join(@root, "spec", "support"))
+      File.write(File.join(@root, "spec", "support", "database_cleaner.rb"),
+        "RSpec.configure { |c| c.before(:suite) { DatabaseCleaner.strategy = :transaction } }\n")
+      lock = <<~LOCK
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            database_cleaner-core (2.0.1)
+      LOCK
+      expect(cleaner_for(lock)).to eq({ detected: true, strategy: "transaction" })
+    end
   end
 
   describe "#detect_coverage" do
@@ -577,11 +567,8 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
     around { |example| Dir.mktmpdir { |dir| @root = dir; example.run } }
 
     it "keeps each file's traits under its own path" do
-      { "spec/factories/users.rb" => "FactoryBot.define do\n  factory :user do\n    trait :admin do\n    end\n  end\nend\n",
-        "spec/factories/admin/users.rb" => "FactoryBot.define do\n  factory :admin_user do\n    trait :suspended do\n    end\n  end\nend\n" }.each do |rel, body|
-        FileUtils.mkdir_p(File.dirname(File.join(@root, rel)))
-        File.write(File.join(@root, rel), body)
-      end
+      write_files(@root, { "spec/factories/users.rb" => "FactoryBot.define do\n  factory :user do\n    trait :admin do\n    end\n  end\nend\n",
+        "spec/factories/admin/users.rb" => "FactoryBot.define do\n  factory :admin_user do\n    trait :suspended do\n    end\n  end\nend\n" })
 
       expect(described_class.new(double("app", root: @root)).call[:factory_traits])
         .to eq("spec/factories/users.rb" => %w[admin], "spec/factories/admin/users.rb" => %w[suspended])
@@ -620,18 +607,12 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
   describe "CI configuration" do
     around { |example| Dir.mktmpdir { |dir| @root = dir; example.run } }
 
-    def write(rel, body = "")
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     def payload
       described_class.new(double("app", root: @root)).call
     end
 
     it "names Rails 8.1's config/ci.rb and lists the steps bin/ci runs" do
-      write("config/ci.rb", <<~RUBY)
+      write_file(@root, "config/ci.rb", <<~RUBY)
         CI.run do
           step "Setup", "bin/setup --skip-server"
           step "Tests: Rails", "bin/rails test"
@@ -647,11 +628,11 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
     end
 
     it "names Buildkite, Jenkins and Bitbucket Pipelines beside the others" do
-      write(".gitlab-ci.yml")
-      write(".circleci/config.yml")
-      write(".buildkite/pipeline.yml")
-      write("Jenkinsfile")
-      write("bitbucket-pipelines.yml")
+      write_file(@root, ".gitlab-ci.yml")
+      write_file(@root, ".circleci/config.yml")
+      write_file(@root, ".buildkite/pipeline.yml")
+      write_file(@root, "Jenkinsfile")
+      write_file(@root, "bitbucket-pipelines.yml")
 
       expect(payload[:ci_config]).to eq(%w[circleci gitlab_ci buildkite jenkins bitbucket_pipelines])
       expect(payload[:ci_steps]).to be_nil
@@ -660,13 +641,13 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
     it "reads a CI service's file only as a file and its folder only as a folder" do
       FileUtils.mkdir_p(File.join(@root, "Jenkinsfile"))
       FileUtils.mkdir_p(File.join(@root, ".gitlab-ci.yml"))
-      write(".github/workflows")
+      write_file(@root, ".github/workflows")
 
       expect(payload[:ci_config]).to eq([])
     end
 
     it "keeps a config/ci.rb that does not parse to its name" do
-      write("config/ci.rb", "CI.run do\n  step \"Setup\", \n")
+      write_file(@root, "config/ci.rb", "CI.run do\n  step \"Setup\", \n")
 
       expect(payload[:ci_config]).to eq(%w[rails_ci])
     end
@@ -676,16 +657,10 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
   describe "test helpers and the setup the helper files run" do
     around { |example| Dir.mktmpdir { |dir| @root = dir; example.run } }
 
-    def write(rel, body = "")
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     before do
-      write("test/helpers/users_helper_test.rb", "class UsersHelperTest < ActionView::TestCase\nend\n")
-      write("test/test_helpers/session_test_helper.rb", "module SessionTestHelper\n  def sign_in_as(user)\n  end\nend\n")
-      write("test/test_helper.rb", <<~RUBY)
+      write_file(@root, "test/helpers/users_helper_test.rb", "class UsersHelperTest < ActionView::TestCase\nend\n")
+      write_file(@root, "test/test_helpers/session_test_helper.rb", "module SessionTestHelper\n  def sign_in_as(user)\n  end\nend\n")
+      write_file(@root, "test/test_helper.rb", <<~RUBY)
         require "rails/test_help"
         require_relative "test_helpers/session_test_helper"
 
@@ -696,7 +671,7 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
           end
         end
       RUBY
-      write("test/application_system_test_case.rb", <<~RUBY)
+      write_file(@root, "test/application_system_test_case.rb", <<~RUBY)
         class ApplicationSystemTestCase < ActionDispatch::SystemTestCase
           driven_by :selenium, using: :headless_chrome, screen_size: [ 1400, 1400 ]
         end
@@ -722,28 +697,22 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
   describe "fixture sets read the way ActiveRecord reads them" do
     around { |example| Dir.mktmpdir { |dir| @root = dir; example.run } }
 
-    def write(rel, body = "")
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     def payload
       described_class.new(double("app", root: @root)).call
     end
 
     it "keeps subfolder sets apart and drops the labels _fixture ignores" do
-      write("test/fixtures/users.yml", "DEFAULTS: &DEFAULTS\n  name: Default\nalice:\n  <<: *DEFAULTS\n  email: alice@example.com\n")
-      write("test/fixtures/admin/posts.yml", "pinned:\n  title: Admin pinned\n")
-      write("test/fixtures/posts.yml", "_fixture:\n  model_class: Post\n  ignore: base\nbase:\n  title: Base\nfirst:\n  title: Hello\n")
+      write_file(@root, "test/fixtures/users.yml", "DEFAULTS: &DEFAULTS\n  name: Default\nalice:\n  <<: *DEFAULTS\n  email: alice@example.com\n")
+      write_file(@root, "test/fixtures/admin/posts.yml", "pinned:\n  title: Admin pinned\n")
+      write_file(@root, "test/fixtures/posts.yml", "_fixture:\n  model_class: Post\n  ignore: base\nbase:\n  title: Base\nfirst:\n  title: Hello\n")
 
       expect(payload[:fixture_names]).to eq("admin/posts" => %w[pinned], "posts" => %w[first], "users" => %w[alice])
     end
 
     it "reads the sets under a directory the test helper adds to fixture_paths" do
-      write("test/test_helper.rb", "class ActiveSupport::TestCase\n  self.fixture_paths << Rails.root.join(\"test/shared_fixtures\")\nend\n")
-      write("test/fixtures/users.yml", "bob:\n  name: B\n")
-      write("test/shared_fixtures/plans.yml", "free:\n  price: 0\n")
+      write_file(@root, "test/test_helper.rb", "class ActiveSupport::TestCase\n  self.fixture_paths << Rails.root.join(\"test/shared_fixtures\")\nend\n")
+      write_file(@root, "test/fixtures/users.yml", "bob:\n  name: B\n")
+      write_file(@root, "test/shared_fixtures/plans.yml", "free:\n  price: 0\n")
 
       result = payload
       expect(result[:fixture_names]).to eq("users" => %w[bob], "plans" => %w[free])
@@ -751,9 +720,9 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
     end
 
     it "reads a directory the test helper adds relative to its own file" do
-      write("test/test_helper.rb", "ActiveSupport::TestCase.fixture_paths << File.expand_path(\"../extra_fx\", __dir__)\n")
-      write("test/fixtures/users.yml", "bob:\n  name: B\n")
-      write("extra_fx/widgets.yml", "one:\n  name: W\n")
+      write_file(@root, "test/test_helper.rb", "ActiveSupport::TestCase.fixture_paths << File.expand_path(\"../extra_fx\", __dir__)\n")
+      write_file(@root, "test/fixtures/users.yml", "bob:\n  name: B\n")
+      write_file(@root, "extra_fx/widgets.yml", "one:\n  name: W\n")
 
       expect(payload[:fixture_names]).to eq("users" => %w[bob], "widgets" => %w[one])
     end
@@ -763,8 +732,8 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
         File.write(File.join(outside, "secrets.yml"), "leak:\n  key: x\n")
         FileUtils.mkdir_p(File.join(@root, "test"))
         File.symlink(outside, File.join(@root, "test", "linked"))
-        write("test/test_helper.rb", "self.fixture_paths += [\"test/linked\", \"test/nowhere\", \"../up\"]\n")
-        write("test/fixtures/users.yml", "bob:\n  name: B\n")
+        write_file(@root, "test/test_helper.rb", "self.fixture_paths += [\"test/linked\", \"test/nowhere\", \"../up\"]\n")
+        write_file(@root, "test/fixtures/users.yml", "bob:\n  name: B\n")
 
         expect(payload[:fixture_names]).to eq("users" => %w[bob])
       end
@@ -773,8 +742,8 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
     it "reads no fixture file that links out of the app or to a sensitive file" do
       Dir.mktmpdir do |outside|
         File.write(File.join(outside, "leak.yml"), "secret_label:\n  key: x\n")
-        write("config/database.yml", "production:\n  password: x\n")
-        write("test/fixtures/users.yml", "bob:\n  name: B\n")
+        write_file(@root, "config/database.yml", "production:\n  password: x\n")
+        write_file(@root, "test/fixtures/users.yml", "bob:\n  name: B\n")
         File.symlink(File.join(outside, "leak.yml"), File.join(@root, "test", "fixtures", "leak.yml"))
         File.symlink(File.join(@root, "config", "database.yml"), File.join(@root, "test", "fixtures", "db.yml"))
 
@@ -790,23 +759,17 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
   describe "factories, fabricators and a Cucumber tree" do
     around { |example| Dir.mktmpdir { |dir| @root = dir; example.run } }
 
-    def write(rel, body = "")
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     def payload
       described_class.new(double("app", root: @root)).call
     end
 
     before do
-      write("spec/factories.rb", "FactoryBot.define do\n  factory :account do\n    name { \"x\" }\n  end\nend\n")
-      write("packs/billing/package.yml", "enforce_dependencies: true\n")
-      write("packs/billing/spec/factories/invoices.rb", "FactoryBot.define do\n  factory :invoice do\n    number { \"1\" }\n  end\nend\n")
-      write("spec/fabricators/product_fabricator.rb", "Fabricator(:product) do\n  title \"W\"\nend\n")
-      write("features/x.feature", "Feature: X\n")
-      write("features/step_definitions/s.rb", "Given(/^x$/) { }\n")
+      write_file(@root, "spec/factories.rb", "FactoryBot.define do\n  factory :account do\n    name { \"x\" }\n  end\nend\n")
+      write_file(@root, "packs/billing/package.yml", "enforce_dependencies: true\n")
+      write_file(@root, "packs/billing/spec/factories/invoices.rb", "FactoryBot.define do\n  factory :invoice do\n    number { \"1\" }\n  end\nend\n")
+      write_file(@root, "spec/fabricators/product_fabricator.rb", "Fabricator(:product) do\n  title \"W\"\nend\n")
+      write_file(@root, "features/x.feature", "Feature: X\n")
+      write_file(@root, "features/step_definitions/s.rb", "Given(/^x$/) { }\n")
     end
 
     it "reads every place factory_bot loads definitions from, packs included" do
@@ -817,8 +780,8 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
     end
 
     it "reads the root factories directory and test/factories.rb" do
-      write("factories/users.rb", "FactoryBot.define do\n  factory :user\nend\n")
-      write("test/factories.rb", "FactoryBot.define do\n  factory :order\nend\n")
+      write_file(@root, "factories/users.rb", "FactoryBot.define do\n  factory :user\nend\n")
+      write_file(@root, "test/factories.rb", "FactoryBot.define do\n  factory :order\nend\n")
 
       expect(payload[:factory_names].values.flatten).to contain_exactly("account", "invoice", "user", "order")
     end
@@ -829,57 +792,57 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
       let(:defaults) { %w[spec/factories.rb packs/billing/spec/factories/invoices.rb] }
 
       before do
-        write("custom/factories/c.rb", "FactoryBot.define do\n  factory :custom_one\nend\n")
-        write("lib/factories/l.rb", "FactoryBot.define do\n  factory :lib_one\nend\n")
+        write_file(@root, "custom/factories/c.rb", "FactoryBot.define do\n  factory :custom_one\nend\n")
+        write_file(@root, "lib/factories/l.rb", "FactoryBot.define do\n  factory :lib_one\nend\n")
       end
 
       def with_factory_bot_rails
-        write("Gemfile.lock", "GEM\n  specs:\n    factory_bot_rails (6.5.1)\n\nDEPENDENCIES\n  factory_bot_rails\n")
+        write_file(@root, "Gemfile.lock", "GEM\n  specs:\n    factory_bot_rails (6.5.1)\n\nDEPENDENCIES\n  factory_bot_rails\n")
       end
 
       it "loads only the paths it sets and then finds, and adds the ones it appends" do
-        write("spec/support/fb.rb", "::FactoryBot.definition_file_paths = %w[custom/factories]\n::FactoryBot.find_definitions\n")
+        write_file(@root, "spec/support/fb.rb", "::FactoryBot.definition_file_paths = %w[custom/factories]\n::FactoryBot.find_definitions\n")
         expect(payload[:factory_names]).to eq("custom/factories/c.rb" => %w[custom_one])
 
-        write("spec/support/fb.rb", "FactoryBot.definition_file_paths << \"lib/factories\"\nFactoryBot.find_definitions\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.definition_file_paths << \"lib/factories\"\nFactoryBot.find_definitions\n")
         expect(payload[:factory_names].keys).to contain_exactly(*defaults, "lib/factories/l.rb")
       end
 
       it "keeps the defaults when nothing loads the paths it sets" do
-        write("spec/support/fb.rb", "FactoryBot.find_definitions\nFactoryBot.definition_file_paths = %w[custom/factories]\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.find_definitions\nFactoryBot.definition_file_paths = %w[custom/factories]\n")
         expect(payload[:factory_names].keys).to contain_exactly(*defaults)
 
         with_factory_bot_rails
-        write("spec/support/fb.rb", "FactoryBot.definition_file_paths = %w[custom/factories]\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.definition_file_paths = %w[custom/factories]\n")
         expect(payload[:factory_names].keys).to contain_exactly(*defaults)
       end
 
       it "under factory_bot_rails, adds the paths find_definitions loads and replaces them on reload" do
         with_factory_bot_rails
-        write("spec/support/fb.rb", "FactoryBot.definition_file_paths = %w[custom/factories]\nFactoryBot.find_definitions\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.definition_file_paths = %w[custom/factories]\nFactoryBot.find_definitions\n")
         expect(payload[:factory_names].keys).to contain_exactly(*defaults, "custom/factories/c.rb")
 
-        write("spec/support/fb.rb", "FactoryBot.definition_file_paths = %w[custom/factories]\nFactoryBot.reload\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.definition_file_paths = %w[custom/factories]\nFactoryBot.reload\n")
         expect(payload[:factory_names].keys).to eq(%w[custom/factories/c.rb])
       end
 
       it "reads a path built from __dir__, and says so when a replacement cannot be read" do
-        write("spec/support/fb.rb", "FactoryBot.definition_file_paths = [File.expand_path(\"../../custom/factories\", __dir__)]\nFactoryBot.reload\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.definition_file_paths = [File.expand_path(\"../../custom/factories\", __dir__)]\nFactoryBot.reload\n")
         expect(payload[:factory_names].keys).to eq(%w[custom/factories/c.rb])
 
-        write("spec/support/fb.rb", "FactoryBot.definition_file_paths = [ENV.fetch(\"DIR\")]\nFactoryBot.reload\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.definition_file_paths = [ENV.fetch(\"DIR\")]\nFactoryBot.reload\n")
         result = payload
         expect(result[:factory_names]).to be_nil
         expect(result[:factories][:location]).to include("not read")
         expect(result[:factories]).to include(count: nil, unread: true)
 
-        write("spec/support/fb.rb", "FactoryBot.definition_file_paths = [File.expand_path(\"../../custom/factories\", __dir__), ENV[\"X\"]]\nFactoryBot.reload\n")
+        write_file(@root, "spec/support/fb.rb", "FactoryBot.definition_file_paths = [File.expand_path(\"../../custom/factories\", __dir__), ENV[\"X\"]]\nFactoryBot.reload\n")
         expect(payload[:factories]).to include(count: 1, unread: true)
       end
     end
 
     it "reads no pack factories from a pack that is a gem" do
-      write("packs/billing/billing.gemspec", "")
+      write_file(@root, "packs/billing/billing.gemspec", "")
 
       expect(payload[:factory_names].keys).to eq(%w[spec/factories.rb])
     end
@@ -909,17 +872,11 @@ RSpec.describe RailsAiContext::Introspectors::TestIntrospector do
   describe "#detect_framework" do
     around { |example| Dir.mktmpdir { |dir| @root = dir; example.run } }
 
-    def write(rel, body = "")
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     it "does not call a Jasmine spec directory RSpec when test/ holds the suite" do
-      write("spec/javascripts/admin_spec.js")
-      write("spec/support/jasmine-browser.json", "{}")
-      write("test/unit/user_test.rb")
-      write("Gemfile.lock", "GEM\n  specs:\n    minitest (5.25.4)\n\nDEPENDENCIES\n  minitest\n")
+      write_file(@root, "spec/javascripts/admin_spec.js")
+      write_file(@root, "spec/support/jasmine-browser.json", "{}")
+      write_file(@root, "test/unit/user_test.rb")
+      write_file(@root, "Gemfile.lock", "GEM\n  specs:\n    minitest (5.25.4)\n\nDEPENDENCIES\n  minitest\n")
 
       expect(described_class.new(double("app", root: @root)).call[:framework]).to eq("minitest")
     end

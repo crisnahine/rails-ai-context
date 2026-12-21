@@ -32,7 +32,6 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
           end
         RUBY
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        described_class.reset_cache!
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -56,7 +55,6 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         File.write(File.join(tmpdir, "app", "services", "notify.rb"),
                    "class NotifyError < StandardError; end\n\nNotify = Class.new(ApplicationService) do\n  def call; end\nend\n")
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        described_class.reset_cache!
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -89,7 +87,6 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
           end
         RUBY
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        described_class.reset_cache!
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -585,7 +582,7 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(10)
 
         text = described_class.call(service: "CreateOrder").content.first[:text]
-        expect(text).to include("Service file too large to analyze.")
+        expect(text).to include("Service file too large: app/services/create_order.rb (", "bytes, max: 10)")
       end
 
       it "lists all services with default params" do
@@ -600,22 +597,22 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
       it "lists services with names only for detail:summary" do
         result = described_class.call(detail: "summary")
         text = result.content.first[:text]
-        expect(text).to include("CreateOrder")
-        expect(text).to include("SendNotification")
-        expect(text).to include("ProcessPayment")
+        expect(text).to match(/^- CreateOrder$/)
+        expect(text).to match(/^- SendNotification$/)
+        expect(text).to match(/^- ProcessPayment$/)
       end
 
       it "lists services with method signatures for detail:standard" do
         result = described_class.call(detail: "standard")
         text = result.content.first[:text]
-        expect(text).to include("CreateOrder")
-        expect(text).to include("call")
+        expect(text).to match(/^- \*\*CreateOrder\*\* \([^)]*\) - call$/)
+        expect(text).to match(/^- \*\*SendNotification\*\* \([^)]*\) - self\.call\(user:, message:\)$/)
       end
 
       it "detects common pattern across services" do
         result = described_class.call(detail: "summary")
         text = result.content.first[:text]
-        expect(text).to include("Common pattern")
+        expect(text).to include("**Common pattern:** initialize + #call instance method (2/3)")
       end
 
       it "shows specific service by class name" do
@@ -637,7 +634,7 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         result = described_class.call(service: "CreateOrder")
         text = result.content.first[:text]
         expect(text).to include("Dependencies")
-        expect(text).to include("Order")
+        expect(text).to include("- `Order`")
       end
 
       it "extracts error handling from service" do
@@ -842,7 +839,7 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         expect(text).to match(/\*\*Admin::SuspendService\*\*[^\n]*call\(account\)/)
       end
 
-      it "reports nested-class methods for a single service too" do
+      it "leaves a nested class's methods out of a single service too" do
         result = described_class.call(service: "AccountSearchService")
         text = result.content.first[:text]
         expect(text).to include("call(query")
@@ -1238,6 +1235,59 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         expect(text).to include("app/tools/invoice_tool.rb")
       end
 
+      # Ruby resolves a short name through Module.nesting, so code inside the
+      # namespace calls the service without spelling it in full.
+      it "names a caller that spells the service relative to its own namespace" do
+        FileUtils.mkdir_p(File.join(tmpdir, "app", "controllers", "billing"))
+        File.write(File.join(tmpdir, "app", "controllers", "billing", "invoices_controller.rb"), <<~RUBY)
+          module Billing
+            class InvoicesController
+              def create
+                Invoices::Create.run(account: nil)
+              end
+            end
+          end
+        RUBY
+        File.write(File.join(tmpdir, "app", "controllers", "orders_controller.rb"), <<~RUBY)
+          module Shipping
+            class OrdersController
+              def create
+                Invoices::Create.run(account: nil)
+              end
+            end
+          end
+        RUBY
+
+        text = described_class.call(service: "Billing::Invoices::Create").content.first[:text]
+
+        expect(text).to include("app/controllers/billing/invoices_controller.rb")
+        expect(text).not_to include("orders_controller.rb")
+      end
+
+      # analyze_feature asks about every matched service at once, and a short
+      # name like Create repeats across namespaces.
+      it "reads each file once however many services share a short name" do
+        FileUtils.mkdir_p(File.join(tmpdir, "app", "controllers"))
+        3.times do |i|
+          File.write(File.join(tmpdir, "app", "controllers", "c#{i}_controller.rb"), <<~RUBY)
+            module Area1
+              class C#{i}Controller
+                def go = Create.new.call
+              end
+            end
+          RUBY
+        end
+        services = (1..5).to_h { |i| [ "Area#{i}::Create", nil ] }
+        allow(RailsAiContext::Introspectors::SourceIntrospector).to receive(:walk_source).and_call_original
+
+        callers, = described_class.callers_of(services, File.realpath(tmpdir))
+
+        expect(callers["Area1::Create"]).to eq(%w[app/controllers/c0_controller.rb app/controllers/c1_controller.rb app/controllers/c2_controller.rb])
+        expect(callers.except("Area1::Create").values).to all(be_empty)
+        files = Dir.glob(File.join(tmpdir, "{app,lib}", "**", "*.rb")).size
+        expect(RailsAiContext::Introspectors::SourceIntrospector).to have_received(:walk_source).at_most(files).times
+      end
+
       # Booted, the app's own load paths are the direct answer, and an app
       # that autoloads a directory outside app/ and lib/ still has callers in
       # it.
@@ -1309,6 +1359,16 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         text = described_class.call(service: "Billing::Invoices::Create").content.first[:text]
 
         expect(text).to include("lib/reporting/nightly.rb")
+      end
+
+      # The schema is what an agent reads to pick a level: a full level that
+      # promises callers the listing leaves out costs it a second call.
+      it "promises at the full detail level only what the full listing prints" do
+        full = described_class.input_schema_value.to_h.dig(:properties, :detail, :description)[/full: [^.]*\./]
+        text = described_class.call(detail: "full").content.first[:text]
+
+        expect(text).not_to include("app/tools/invoice_tool.rb")
+        expect(full).not_to match(/caller/i)
       end
     end
 
@@ -1475,7 +1535,6 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      described_class.reset_cache!
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1497,12 +1556,32 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
       expect(described_class.call(detail: "full").content.first[:text]).to include("- **Initialize:** `initialize(amount:, currency: \"USD\", memo: nil, rate:)`")
     end
 
+    it "reads the parent a nested class names from its own namespace first" do
+      dir = File.join(tmpdir, "app", "services")
+      FileUtils.mkdir_p(File.join(dir, "shop"))
+      File.write(File.join(dir, "shop", "application_service.rb"), "module Shop\n  class ApplicationService < ::ApplicationService\n    option :region\n  end\nend\n")
+      File.write(File.join(dir, "shop", "checkout.rb"), "module Shop\n  class Checkout < ApplicationService\n    option :order_id\n    def call; end\n  end\nend\n")
+      described_class.reset_cache!
+
+      text = single("Shop::Checkout")
+      expect(text).to include("**Initialize:** `initialize(logger: nil, region:, order_id:)`")
+      expect(text).to include("- `option :region` (from `Shop::ApplicationService`)")
+    end
+
     it "reads a listed parent's class body once, for its own record and its children's constructors" do
       walks = []
       allow(RailsAiContext::Introspectors::SourceIntrospector).to receive(:walk_source).and_wrap_original { |m, source, map| walks << source if map.key?(:organize); m.call(source, map) }
       described_class.call(detail: "full")
 
       expect(walks.count { |source| source.include?("option :logger, optional: true") }).to eq(1)
+    end
+
+    it "reads each service file once for the full listing, side effects and rescues included" do
+      reads = []
+      allow(described_class).to receive(:safe_read).and_wrap_original { |m, path| reads << path.to_s; m.call(path) }
+      described_class.call(detail: "full")
+
+      expect(reads.count { |path| path.end_with?("refund_service.rb") }).to eq(1)
     end
 
     it "reads a T::Struct's const and prop declarations" do
@@ -1580,7 +1659,6 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      described_class.reset_cache!
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1612,9 +1690,6 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
     end
   end
 
-  # A scheduled enqueue and the app's own helper enqueue as surely as
-  # perform_later does, and a comment naming one does not.
-  # The job and service tools list one body's effects alike.
   it "reads the model names of each app within one run" do
     Dir.mktmpdir do |with|
       Dir.mktmpdir do |without|
@@ -1632,6 +1707,8 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
     end
   end
 
+  # The job and service tools list one body's effects alike. Which calls
+  # count as a job enqueue is pinned in introspectors/side_effects_spec.rb.
   describe "the side effects of a body" do
     let(:tmpdir) { Dir.mktmpdir }
 
@@ -1641,7 +1718,6 @@ RSpec.describe RailsAiContext::Tools::GetServicePattern do
       FileUtils.mkdir_p(File.join(tmpdir, "app", "services"))
       File.write(File.join(tmpdir, "app", "services", "sync_service.rb"), "class SyncService\n  def call(order)\n    return if order.destroyed?\n    client.get(\"/status\")\n    File.open(\"data.csv\") { |f| f.read }\n    order.update!(synced: true)\n  end\nend\n")
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      described_class.reset_cache!
     end
 
     after { FileUtils.remove_entry(tmpdir) }

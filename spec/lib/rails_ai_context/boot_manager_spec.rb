@@ -6,8 +6,14 @@ require "open3"
 require "rbconfig"
 
 RSpec.describe RailsAiContext::BootManager do
+  after { @tmp_dirs&.each { |dir| FileUtils.rm_rf(dir) } }
+
+  def tmp_dir(prefix)
+    Dir.mktmpdir(prefix).tap { |dir| (@tmp_dirs ||= []) << dir }
+  end
+
   def app_with_environment(content)
-    dir = Dir.mktmpdir("boot-manager")
+    dir = tmp_dir("boot-manager")
     FileUtils.mkdir_p(File.join(dir, "config"))
     File.write(File.join(dir, "config", "environment.rb"), content)
     dir
@@ -23,20 +29,9 @@ RSpec.describe RailsAiContext::BootManager do
 
   it "quarantines stdout writes during boot" do
     dir = app_with_environment(%(puts "chatty initializer"\n))
-    captured_out = StringIO.new
-    captured_err = StringIO.new
-    orig_out = $stdout
-    orig_err = $stderr
-    begin
-      $stdout = captured_out
-      $stderr = captured_err
-      expect(described_class.boot!(app_root: dir)).to be_booted
-    ensure
-      $stdout = orig_out
-      $stderr = orig_err
-    end
-    expect(captured_out.string).to be_empty
-    expect(captured_err.string).to include("chatty initializer")
+    errors = nil
+    expect { errors = capture_stderr { expect(described_class.boot!(app_root: dir)).to be_booted } }.not_to output.to_stdout
+    expect(errors).to include("chatty initializer")
   end
 
   it "captures StandardError raised during boot" do
@@ -119,7 +114,7 @@ RSpec.describe RailsAiContext::BootManager do
   end
 
   it "fails with a clear message when no Rails app exists" do
-    dir = Dir.mktmpdir("boot-manager-empty")
+    dir = tmp_dir("boot-manager-empty")
     result = described_class.boot!(app_root: dir)
     expect(result).not_to be_booted
     expect(result.failure_summary).to include("No Rails app found")
@@ -138,6 +133,14 @@ RSpec.describe RailsAiContext::BootManager do
       expect(result.failure_summary).to include("did not finish within 1s")
     end
 
+    it "keeps an initializer's own Timeout::Error subclass instead of calling it a slow boot" do
+      require "net/http"
+      result = described_class.guard(timeout: 60) { raise Net::OpenTimeout, "Failed to open TCP connection to api.example.test:443" }
+      expect(result).not_to be_booted
+      expect(result.error).to be_a(Net::OpenTimeout)
+      expect(result.failure_summary).to include("api.example.test")
+    end
+
     it "captures StandardError from the block" do
       result = described_class.guard { raise "missing REDIS_URL" }
       expect(result).not_to be_booted
@@ -145,41 +148,24 @@ RSpec.describe RailsAiContext::BootManager do
     end
 
     it "passes an initializer's exit through with its status" do
-      errors = StringIO.new
-      original = $stderr
-      $stderr = errors
-
       raised = nil
-      begin
-        described_class.guard { abort "This app now requires that these variables are set:" }
-      rescue SystemExit => e
-        raised = e
-      ensure
-        $stderr = original
+      errors = capture_stderr do
+        expect { described_class.guard { abort "This app now requires that these variables are set:" } }
+          .to raise_error(SystemExit) { |e| raised = e }
       end
 
-      expect(raised).to be_a(SystemExit)
       expect(raised.status).to eq(1)
-      expect(errors.string).to include("This app now requires that these variables are set:")
-      expect(errors.string).to include("[rails-ai-context] App called exit(1) during boot.")
+      expect(errors).to include("This app now requires that these variables are set:")
+      expect(errors).to include("[rails-ai-context] App called exit(1) during boot.")
     end
 
     # The notice and the boot failure are one sentence, so the caller that
     # prints both would say it twice.
     it "states what the app did, in the words the boot failure uses" do
-      errors = StringIO.new
-      original = $stderr
-      $stderr = errors
+      errors = capture_stderr { expect { described_class.guard { exit 3 } }.to raise_error(SystemExit) }
 
-      begin
-        described_class.guard { exit 3 }
-      rescue SystemExit # rubocop:disable Lint/SuppressedException
-      ensure
-        $stderr = original
-      end
-
-      expect(errors.string).to include(described_class::BootExitError.new("App called exit(3) during boot").message)
-      expect(errors.string).not_to include("exited")
+      expect(errors).to include(described_class::BootExitError.new("App called exit(3) during boot").message)
+      expect(errors).not_to include("exited")
     end
   end
 
@@ -189,14 +175,8 @@ RSpec.describe RailsAiContext::BootManager do
         FileUtils.mkdir_p(File.join(dir, "config"))
         File.write(File.join(dir, "config", "environment.rb"), %(abort "no RAILS_ENV"\n))
 
-        errors = StringIO.new
-        original = $stderr
-        $stderr = errors
-        begin
-          result = described_class.boot!(app_root: dir)
-        ensure
-          $stderr = original
-        end
+        result = nil
+        capture_stderr { result = described_class.boot!(app_root: dir) }
 
         expect(result).not_to be_booted
         expect(result.error).to be_a(described_class::BootExitError)
@@ -212,17 +192,10 @@ RSpec.describe RailsAiContext::BootManager do
         FileUtils.mkdir_p(File.join(dir, "config"))
         File.write(File.join(dir, "config", "environment.rb"), %(abort "no RAILS_ENV"\n))
 
-        errors = StringIO.new
-        original = $stderr
-        $stderr = errors
-        begin
-          described_class.boot!(app_root: dir)
-        ensure
-          $stderr = original
-        end
+        errors = capture_stderr { described_class.boot!(app_root: dir) }
 
-        expect(errors.string).to include("no RAILS_ENV")
-        expect(errors.string).not_to include("[rails-ai-context] App called exit")
+        expect(errors).to include("no RAILS_ENV")
+        expect(errors).not_to include("[rails-ai-context] App called exit")
       end
     end
   end
@@ -263,15 +236,8 @@ RSpec.describe RailsAiContext::BootManager do
 
     it "warns and falls back on a value that is not a number" do
       ENV["RAILS_AI_CONTEXT_BOOT_TIMEOUT"] = "soon"
-      captured = StringIO.new
-      orig_err = $stderr
-      begin
-        $stderr = captured
-        expect(described_class.env_timeout).to eq(described_class::DEFAULT_TIMEOUT)
-      ensure
-        $stderr = orig_err
-      end
-      expect(captured.string).to include("not a number")
+      errors = capture_stderr { expect(described_class.env_timeout).to eq(described_class::DEFAULT_TIMEOUT) }
+      expect(errors).to include("not a number")
     end
   end
 end

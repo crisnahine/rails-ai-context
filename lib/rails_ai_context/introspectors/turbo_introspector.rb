@@ -7,13 +7,13 @@ module RailsAiContext
       extend StaticTier
       static_tier :files_only
 
-      MODEL_BROADCAST_MACROS = %w[broadcasts broadcasts_to broadcasts_refreshes broadcasts_refreshes_to].freeze
       BROADCAST_CALL = /\Abroadcast_\w+_to\z/
       BROADCAST_KINDS = %w[app/controllers app/services app/jobs app/workers app/channels].freeze
 
       # A mention of these helpers anywhere in a controller is the signal,
       # whether called, referenced or guarded. Vocabulary, not structure, so
-      # regex rather than a listener.
+      # regex rather than a listener. Matched on RubySource.without_comments
+      # text, so a helper named only in a comment does not count.
       NATIVE_HELPER = /turbo_native_app\?|hotwire_native_app\?/
       NATIVE_NAVIGATION = Regexp.union(%w[
         recede_or_redirect_to resume_or_redirect_to refresh_or_redirect_to
@@ -21,6 +21,10 @@ module RailsAiContext
       ])
 
       ID_ATTRIBUTE = /\sid\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+
+      MORPH_META_NAME = /\bname["']?\s*(?:=>|=|:)\s*["']turbo-refresh-method["']/
+      MORPH_META_CONTENT = /\bcontent["']?\s*(?:=>|=|:)\s*["']morph["']/
+      MORPH_HELPERS = %w[turbo_refreshes_with turbo_refresh_method_tag].freeze
 
       def call
         broadcasts = scan_broadcasts
@@ -37,6 +41,27 @@ module RailsAiContext
           turbo_stream_responses: extract_turbo_stream_responses,
           turbo_native: detect_turbo_native
         }
+      end
+
+      # A Turbo stream's parts from a call's positional arguments, as Turbo's stream_name_from names it:
+      # a symbol or a string is a literal, anything else an expression (`@product`, `current_user`) only
+      # the running app can name. Arrays flatten, as Turbo joins their elements. Nil for an interpolated
+      # name or a splat, whose parts are unknown.
+      def self.call_stream_parts(call)
+        nodes = call&.arguments&.arguments&.reject { |arg| arg.is_a?(Prism::KeywordHashNode) }
+        return nil if nodes.nil? || nodes.empty?
+
+        parts = []
+        until nodes.empty?
+          node = nodes.shift
+          case node
+          when Prism::ArrayNode then nodes.unshift(*node.elements)
+          when Prism::SymbolNode, Prism::StringNode then parts << { literal: node.unescaped }
+          when Prism::InterpolatedStringNode, Prism::InterpolatedSymbolNode, Prism::SplatNode then return nil
+          else parts << { expr: RailsAiContext::Redaction.source_slice(node.slice) }
+          end
+        end
+        parts.empty? ? nil : parts
       end
 
       private
@@ -66,7 +91,7 @@ module RailsAiContext
       end
 
       # One read of every views root per run, in path order, for every views collector.
-      # ponytail: holds every markup view's text for the call; stream per file if memory matters.
+      # shortcut: holds every markup view's text for the call; stream per file if memory matters.
       def view_files
         return @view_files if defined?(@view_files)
 
@@ -154,7 +179,7 @@ module RailsAiContext
         first = first_argument(text)
         return "(dynamic)" if first.empty? || first.start_with?("%") || first == "do"
 
-        first.sub(/\A:/, "").gsub(/\A["']|["']\z/, "")
+        bare_stream_name(first.sub(/\A:(?=["'])/, ""))
       end
 
       # The argument text of a call written `name args` or `name(args)`, up to
@@ -199,7 +224,7 @@ module RailsAiContext
           value << piece
         end
         value = value.sub(/\s*(?:-?%>|\bdo\b).*\z/m, "").strip
-        value.empty? ? nil : value.gsub(/\A["']|["']\z/, "")
+        value.empty? ? nil : bare_stream_name(value)
       end
 
       # `turbo_stream_from :notifications`, `"notifications"`, `@room`,
@@ -214,13 +239,21 @@ module RailsAiContext
         top_level_arguments(args).map { |arg| bare_stream_name(arg) }.join(", ")
       end
 
-      # Only a whole symbol loses its colon and only a whole string its quotes;
-      # an array or a call keeps every character it was written with.
+      # Only a whole symbol loses its colon and only a whole string its quotes,
+      # an interpolated one keeping its `#{}`; an array or a call keeps every
+      # character it was written with. Frame ids and srcs are unquoted the same way.
       def bare_stream_name(arg)
-        return arg.delete_prefix(":") if arg.match?(/\A:[A-Za-z_]\w*[?!]?\z/)
-        return arg[1..-2] if arg.match?(/\A"[^"]*"\z/) || arg.match?(/\A'[^']*'\z/)
+        result = AstCache.parse_uncached(arg)
+        statements = result.value.statements.body
+        return arg unless result.errors.empty? && statements.size == 1
 
-        arg
+        node = statements.first
+        case node
+        when Prism::StringNode, Prism::SymbolNode then node.unescaped
+        when Prism::InterpolatedStringNode, Prism::InterpolatedSymbolNode
+          node.opening_loc && node.closing_loc ? arg.byteslice(node.opening_loc.end_offset...node.closing_loc.start_offset) : arg
+        else arg
+        end
       end
 
       def normalize_interpolation(text)
@@ -381,22 +414,10 @@ module RailsAiContext
         nil
       end
 
-      # A view's `turbo_stream_from` arguments as stream parts: a symbol or a
-      # string is a literal, anything else an expression (`@product`,
-      # `current_user`) the tool resolves against the app's models.
+      # A view's `turbo_stream_from` arguments as stream parts, by the rule `call_stream_parts` keeps.
       def subscription_parts(line)
         code = line[/(?<![\w.])turbo_stream_from\b.*?(?=\s*-?%>|\s*\bdo\b|\z)/m] or return nil
-        call = first_node(AstCache.parse_string(code).value) { |node| node.is_a?(Prism::CallNode) && node.name == :turbo_stream_from }
-        arguments = call&.arguments&.arguments&.reject { |arg| arg.is_a?(Prism::KeywordHashNode) }
-        return nil if arguments.nil? || arguments.empty?
-
-        arguments.map do |arg|
-          case arg
-          when Prism::SymbolNode, Prism::StringNode then { literal: arg.unescaped }
-          when Prism::InterpolatedStringNode then return nil
-          else { expr: RailsAiContext::Redaction.source_slice(arg.slice) }
-          end
-        end
+        self.class.call_stream_parts(first_node(AstCache.parse_string(code).value) { |node| node.is_a?(Prism::CallNode) && node.name == :turbo_stream_from })
       rescue StandardError => e
         RailsAiContext.debug_fail(e, nil, label: "subscription_parts")
       end
@@ -409,7 +430,7 @@ module RailsAiContext
 
       def walk_broadcasts(source)
         SourceIntrospector.walk_source(source, {
-          macros: -> { Listeners::MethodCallListener.new(names: MODEL_BROADCAST_MACROS) },
+          macros: -> { Listeners::MethodCallListener.new(names: Listeners::MacrosListener::BROADCAST_MACROS) },
           calls: -> { Listeners::MethodCallListener.new(pattern: BROADCAST_CALL) }
         })
       end
@@ -441,18 +462,42 @@ module RailsAiContext
         labels.empty? ? "(dynamic)" : labels.join(", ")
       end
 
+      # Turbo reads the refresh method from a meta tag in the head. A layout writes it as
+      # markup, in either quote; turbo-rails writes it from `turbo_refresh_method_tag(:morph)`,
+      # and `turbo_refreshes_with method: :morph` provides it to the head from any view.
       def detect_morph_meta
-        RailsAiContext::ViewFile.each(root, "#{RailsAiContext::ViewFile::LAYOUTS}**/*.{erb,haml,slim}").any? do |path, _relative|
-          content = RailsAiContext::SafeFile.read(path) or next
-          content.include?('name="turbo-refresh-method"') && content.include?('content="morph"')
+        view_files.any? do |entry|
+          code = entry[:code]
+          (MORPH_HELPERS.any? { |name| code.include?(name) } && morph_helper?(entry)) ||
+            (RailsAiContext::ViewFile.in_layouts?(entry[:relative]) && code.match?(MORPH_META_NAME) && code.match?(MORPH_META_CONTENT))
         end
       rescue => e
         RailsAiContext.debug_fail(e, false, label: "detect_morph_meta")
       end
 
-      def extract_permanent_elements
-        return [] unless Dir.exist?(views_dir)
+      # The view's Ruby holds `turbo_refreshes_with(method: :morph)` or `turbo_refresh_method_tag(:morph)`.
+      def morph_helper?(entry)
+        content = entry[:content]
+        ruby = if entry[:file].end_with?(".erb")
+          RailsAiContext::ErbSource.compiled(content)
+        else
+          Array(RailsAiContext::MarkupSource.pieces(content, entry[:file])).map(&:first).join("\n")
+        end
+        AstWalk.each(AstCache.parse_string(ruby).value).any? do |node|
+          next false unless node.is_a?(Prism::CallNode) && node.receiver.nil?
 
+          args = Array(node.arguments&.arguments)
+          value = case node.name
+          when :turbo_refreshes_with then args.last.is_a?(Prism::KeywordHashNode) ? option(args.last) { |key| key == "method" } : nil
+          when :turbo_refresh_method_tag then args.first
+          end
+          (value.is_a?(Prism::SymbolNode) || value.is_a?(Prism::StringNode)) && value.unescaped == "morph"
+        end
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, false, label: "morph_helper? #{entry[:file]}")
+      end
+
+      def extract_permanent_elements
         elements = []
         view_files.each do |entry|
           content = entry[:content]
@@ -510,23 +555,80 @@ module RailsAiContext
         nil
       end
 
-      def extract_turbo_drive_settings
-        return { "data-turbo-false": 0, "data-turbo-action": 0, "data-turbo-preload": 0 } unless Dir.exist?(views_dir)
+      # A markup attribute, never a Ruby key: a quote or colon before it, or `=>` after it, is a helper's option.
+      HTML_TURBO_FALSE = /(?<![\w"':-])data-turbo\s*=(?!>)\s*(["']?)false\1(?![\w-])/
+      HTML_TURBO_ACTION = /(?<![\w"':-])data-turbo-action\s*=(?!>)/
+      HTML_TURBO_PRELOAD = /(?<![\w"':-])data-turbo-preload(?![\w"'-])(?!\s*(?:=>|:))/
 
-        counts = { "data-turbo-false": 0, "data-turbo-action": 0, "data-turbo-preload": 0 }
+      def extract_turbo_drive_settings
+        counts = empty_drive_settings
         view_files.each do |entry|
           content = entry[:code]
-          counts[:"data-turbo-false"] += content.scan(ViewTemplateIntrospector.data_attr("data-turbo")).count { |m| m[0] == "false" }
-          counts[:"data-turbo-false"] += content.scan(/data-turbo["']?\s*(?:=>|=|:)\s*false\b/).size
-          counts[:"data-turbo-action"] += content.scan(ViewTemplateIntrospector.data_attr("data-turbo-action")).size
-          # Also count Rails data hash syntax: data: { turbo_action: ... }
-          counts[:"data-turbo-action"] += content.scan(/turbo_action:\s*["'][^"']*["']/).size
-          counts[:"data-turbo-preload"] += content.scan(/data-turbo-preload/).size
+          counts[:"data-turbo-false"] += content.scan(HTML_TURBO_FALSE).size
+          counts[:"data-turbo-action"] += content.scan(HTML_TURBO_ACTION).size
+          counts[:"data-turbo-preload"] += content.scan(HTML_TURBO_PRELOAD).size
+          helper_drive_settings(entry).each { |setting| counts[setting] += 1 } if content.include?("turbo")
         end
 
         counts
       rescue => e
-        RailsAiContext.debug_fail(e, { "data-turbo-false": 0, "data-turbo-action": 0, "data-turbo-preload": 0 }, label: "extract_turbo_drive_settings")
+        RailsAiContext.debug_fail(e, empty_drive_settings, label: "extract_turbo_drive_settings")
+      end
+
+      # The Drive settings a tag helper's options write: `data: { turbo: false }` dasherized as
+      # Rails does, or a top-level `"data-turbo": false`. A key nested under data: gains a prefix.
+      def helper_drive_settings(entry)
+        ruby = template_ruby(entry) or return []
+        under_data = Set.new.compare_by_identity
+        found = []
+        AstWalk.each(AstCache.parse_string(ruby).value) do |node|
+          next unless node.is_a?(Prism::HashNode) || node.is_a?(Prism::KeywordHashNode)
+          next if under_data.include?(node)
+
+          literal_options(node).each do |key, value|
+            if key == "data" && value.is_a?(Prism::HashNode)
+              under_data << value
+              literal_options(value).each { |name, v| found << drive_setting("data-#{name.tr('_', '-')}", v) }
+            else
+              found << drive_setting(key, value)
+            end
+          end
+        end
+        found.compact
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, [], label: "helper_drive_settings")
+      end
+
+      # The Ruby a template runs: ERB compiled, or the code HAML and Slim split from markup.
+      def template_ruby(entry)
+        if (pieces = RailsAiContext::MarkupSource.pieces(entry[:content], entry[:file]))
+          pieces.filter_map { |code, ruby| code if ruby }.join("\n")
+        elsif entry[:file].end_with?(".erb")
+          RailsAiContext::ErbSource.compiled(entry[:content])
+        end
+      end
+
+      def literal_options(hash)
+        hash.elements.filter_map do |element|
+          [ element.key.unescaped, element.value ] if element.is_a?(Prism::AssocNode) && element.key.respond_to?(:unescaped)
+        end
+      end
+
+      # A nil value writes no attribute; `data-turbo` turns Drive off only as "false".
+      def drive_setting(attribute, value)
+        return if value.is_a?(Prism::NilNode)
+
+        case attribute
+        when "data-turbo" then :"data-turbo-false" if value.is_a?(Prism::FalseNode) || (value.respond_to?(:unescaped) && value.unescaped == "false")
+        when "data-turbo-action" then :"data-turbo-action"
+        when "data-turbo-preload" then :"data-turbo-preload"
+        end
+      end
+
+      # Every Drive setting the map reports, each at zero: one list for the
+      # counted and failed paths alike.
+      def empty_drive_settings
+        { "data-turbo-false": 0, "data-turbo-action": 0, "data-turbo-preload": 0 }
       end
 
       # One walk over app/controllers feeding every collector that needs it,
@@ -550,8 +652,8 @@ module RailsAiContext
           SourceScan.each(root, kind: "app/controllers", skip_concerns: false) do |record|
             source = record.source
             guarded { include_found ||= native_navigation_included?(source) }
-            guarded { helpers << record.file if source.match?(NATIVE_HELPER) }
-            guarded { source.scan(NATIVE_NAVIGATION) { |m| navigation << { file: record.file, method: m } } }
+            guarded { helpers << record.file if RailsAiContext::RubySource.without_comments(source).match?(NATIVE_HELPER) }
+            guarded { RailsAiContext::RubySource.without_comments(source).scan(NATIVE_NAVIGATION) { |m| navigation << { file: record.file, method: m } } }
             guarded { responses.concat(stream_responses_in(record)) }
           end
         end
@@ -619,8 +721,6 @@ module RailsAiContext
       end
 
       def detect_native_conditionals
-        return 0 unless Dir.exist?(views_dir)
-
         count = 0
         view_files.each do |entry|
           count += ViewTemplateIntrospector.code_in(entry[:content], path: entry[:file]).scan(NATIVE_HELPER).size

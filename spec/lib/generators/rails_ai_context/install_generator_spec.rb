@@ -46,6 +46,23 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
       expect(content).to end_with("  end\nend\n")
     end
 
+    # max_view_file_size is still accepted so older configs load, but no
+    # check reads it, so a new initializer should not offer it to tune.
+    it "offers no file size setting that nothing reads" do
+      generator.create_initializer
+
+      expect(File.read(initializer_path)).not_to include("max_view_file_size")
+    end
+
+    it "tells a fresh initializer's reader the AI tool starts the MCP server, not a command they run" do
+      generator.create_initializer
+
+      content = File.read(initializer_path)
+
+      expect(content).to include("each AI tool starts the server from its MCP config")
+      expect(content).not_to include("ai:serve")
+    end
+
     it "rewrites no initializer that links out of the app, and names it" do
       Dir.mktmpdir do |outside|
         stale = "RailsAiContext.configure do |config|\n  config.ai_tools = %i[cursor]\nend\n"
@@ -76,6 +93,15 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
       indents = body.reject { |l| l.strip.empty? }.map { |l| l[/\A */].size }
 
       expect(indents.uniq).to eq([ 4 ])
+    end
+
+    it "writes every comment of the AI Tools section on a fresh install" do
+      generator.create_initializer
+
+      content = File.read(initializer_path)
+      comments = described_class::CONFIG_SECTIONS["AI Tools"].lines.grep(/\A\s*#(?! config\.)/)
+      expect(comments).not_to be_empty
+      comments.each { |line| expect(content).to include(line.strip) }
     end
 
     # A new Rails app runs these rules in `bin/rubocop`, `bin/ci` and its
@@ -247,6 +273,20 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
       expect(content).to include("    config.ai_tools = %i[claude copilot]")
     end
 
+    { "a note after it" => "\n", "CRLF line endings" => "\r\n" }.each do |shape, eol|
+      it "does not wrap again a current guard with #{shape} around a file with no configure call" do
+        note = eol == "\n" ? " # absent outside development" : ""
+        source = "#{RailsAiContext::Install::InitializerFile::GUARD_LINE}#{note}#{eol}  " \
+                 "RailsAiContext.configuration.tool_mode = :mcp#{eol}end#{eol}"
+        File.binwrite(initializer_path, source)
+        allow(generator).to receive(:say)
+
+        2.times { generator.create_initializer }
+
+        expect(File.binread(initializer_path)).to eq(source)
+      end
+    end
+
     it "preserves indentation when replacing config lines in guarded initializers" do
       File.write(initializer_path, <<~RUBY)
         # frozen_string_literal: true
@@ -332,7 +372,7 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
       }
       unguarded.each do |shape, source|
         it "keeps a BOM in front of an unguarded initializer written with #{shape}, and the file boots" do
-          File.write(initializer_path, "﻿#{source}")
+          File.write(initializer_path, "\uFEFF#{source}")
           allow(generator).to receive(:say)
 
           2.times do
@@ -578,6 +618,17 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
       git("-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "apps")
     end
 
+    # What git runs a hook with at commit: a stand-in bin first on PATH, and
+    # an identity, as a CI runner has none.
+    def commit_env(bin, extra = {})
+      { "PATH" => [ bin, ENV.fetch("PATH") ].join(File::PATH_SEPARATOR), "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@t",
+        "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@t" }.merge(extra)
+    end
+
+    def commit(repo, bin, extra = {})
+      Open3.capture2e(commit_env(bin, extra), "git", "-C", repo, "commit", "-q", "-m", "x")
+    end
+
     # A hook manager's link not set up yet: the write followed it out of the
     # repository, and chmod changed the link, so git ignored the hook it
     # reported as installed.
@@ -732,8 +783,7 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
         allow(RailsAiContext::InstallMode).to receive(:standalone?).and_return(false)
         install_for("apps/admin")
 
-        expect(File.read(mono_hook)).to include("# rails-ai-context apps: apps/web apps/admin\n")
-        expect(File.read(mono_hook)).to include("rails-ai-context tool validate")
+        expect(File.read(mono_hook)).to eq(RailsAiContext::Install::ValidationHook.script(%w[apps/web apps/admin], standalone: true))
       end
 
       it "says why it leaves a hook it did not write as it stands alone, for an app below the root" do
@@ -814,12 +864,6 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
           [ "$(basename "$PWD")" != "#{fail_in}" ]
         SH
         File.chmod(0o755, File.join(bin, "bundle"))
-      end
-
-      def commit(repo, bin)
-        env = { "PATH" => [ bin, ENV.fetch("PATH") ].join(File::PATH_SEPARATOR), "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@t",
-                "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@t" }
-        Open3.capture2e(env, "git", "-C", repo, "commit", "-q", "-m", "x")
       end
 
       # What git runs at commit: each app's staged files, by paths relative
@@ -915,10 +959,7 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
           File.chmod(0o755, File.join(bin, "bundle"))
           File.write(File.join(mono, "apps/web/app/models/post.rb"), "class Post; end\n")
           git("-C", mono, "add", "-A")
-          env = { "PATH" => [ bin, ENV.fetch("PATH") ].join(File::PATH_SEPARATOR), "CDPATH" => File.join(bin, "elsewhere"),
-                  "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@t", "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@t" }
-
-          out, status = Open3.capture2e(env, "git", "-C", mono, "commit", "-q", "-m", "x")
+          out, status = commit(mono, bin, "CDPATH" => File.join(bin, "elsewhere"))
 
           expect(status.success?).to be(true), out
           # The sh Git for Windows runs the hook with names /d/a/... for D:/a/...
@@ -1018,14 +1059,12 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
         # A validator that fails on a file that is not there, as the real one does.
         File.write(File.join(bin, "rails-ai-context"), %(#!/bin/sh\nfor f in $(echo "$4" | tr ',' ' '); do [ -f "$f" ] || exit 1; done\n))
         File.chmod(0o755, File.join(bin, "rails-ai-context"))
-        env = { "PATH" => [ bin, ENV.fetch("PATH") ].join(File::PATH_SEPARATOR), "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@t",
-                "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@t" }
         git("-C", tmpdir, "rm", "-q", "app/models/old.rb")
         # Through bash, as git runs it: Windows starts no script by itself.
-        blocked, = Open3.capture2e(env, "bash", hook_path, chdir: tmpdir)
+        blocked, = Open3.capture2e(commit_env(bin), "bash", hook_path, chdir: tmpdir)
 
         generator.install_validation_hook
-        out, status = Open3.capture2e(env, "git", "-C", tmpdir, "commit", "-q", "-m", "x")
+        out, status = commit(tmpdir, bin)
 
         expect(blocked).to include("rails-ai-context validation found issues.")
         expect(status.success?).to be(true), out
@@ -1096,10 +1135,8 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
         FileUtils.mkdir_p(File.join(tmpdir, "app/models"))
         File.write(File.join(tmpdir, "app/models/post.rb"), "class Post; end\n")
         git("-C", tmpdir, "add", "-A")
-        env = { "PATH" => [ bin, ENV.fetch("PATH") ].join(File::PATH_SEPARATOR), "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@t",
-                "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@t" }
 
-        out, status = Open3.capture2e(env, "git", "-C", tmpdir, "commit", "-q", "-m", "x")
+        out, status = commit(tmpdir, bin)
 
         expect(status.success?).to be(false)
         expect(out).to include("Could not find gem rails-ai-context").and include("rails-ai-context validation found issues.")
@@ -1197,6 +1234,41 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
       expect(written_when_asked).to eq([])
       expect(File.read(File.join(tmpdir, ".git/hooks/pre-commit"))).to include("rails-ai-context")
     end
+
+    it "never asks about legacy files under --defaults" do
+      generator = described_class.new([], { defaults: true, tools: "claude" }, destination_root: tmpdir)
+      %i[say create_initializer create_yaml_config install_validation_hook generate_context_files].each { |step| allow(generator).to receive(step) }
+
+      expect(RailsAiContext::LegacyCleanup).to receive(:ask)
+        .with(anything, [ :claude ], root: anything, warn_only: true, delete: false).and_return([])
+
+      generator.install
+    end
+  end
+
+  describe "#generate_context_files" do
+    # The configuration was loaded at boot, before the installer's questions,
+    # so a switch to CLI mode wrote every file in MCP form.
+    it "generates in the mode the installer was just told" do
+      generator = described_class.new
+      generator.instance_variable_set(:@selected_formats, [ :claude ])
+      generator.instance_variable_set(:@tool_mode, :cli)
+      allow(RailsAiContext::LegacyCleanup).to receive(:prompt_legacy_files)
+      allow(generator).to receive(:say)
+      config = RailsAiContext.configuration
+      was = [ config.tool_mode, config.ai_tools, config.context_files ]
+      seen = nil
+      allow(RailsAiContext).to receive(:generate_context) do
+        seen = [ config.tool_mode, config.ai_tools, config.context_files ]
+        { written: [], skipped: [], not_applicable: {} }
+      end
+
+      generator.send(:generate_context_files)
+
+      expect(seen).to eq([ :cli, [ :claude ], true ])
+    ensure
+      config.tool_mode, config.ai_tools, config.context_files = was
+    end
   end
 
   # The closing summary told an in-Gemfile user how to install standalone,
@@ -1235,7 +1307,7 @@ RSpec.describe RailsAiContext::Generators::InstallGenerator do
       generator.instance_variable_set(:@selected_formats, %i[codex])
       generator.instance_variable_set(:@tool_mode, :cli)
 
-      expect(summary).to include("Codex CLI        -> AGENTS.md\n")
+      expect(summary).to include("Codex CLI        -> AGENTS.md + app/models/AGENTS.md + app/controllers/AGENTS.md\n")
       expect(summary).not_to include(".codex/config.toml", "MCP configs")
     end
 

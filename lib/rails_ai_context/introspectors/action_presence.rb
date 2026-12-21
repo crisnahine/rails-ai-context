@@ -16,8 +16,10 @@ module RailsAiContext
       # first; `names` every public method and `define_method` name the chain
       # and its modules give; `unread_parent` the ancestor class the walk
       # stopped at short of Rails' base (a gem's Devise::SessionsController);
-      # `sources` the source of each class and included module read.
-      Chain = Data.define(:defs, :names, :prefixes, :unread, :unread_parent, :sources) do
+      # `sources` the source of each class and included module read;
+      # `ancestors` those as [source, owner] in Ruby's method lookup order, owner
+      # nil for a module, and as [nil, name] a class or module the walk could not read.
+      Chain = Data.define(:defs, :names, :prefixes, :unread, :unread_parent, :sources, :ancestors) do
         def defines?(action)
           names.include?(action.to_s)
         end
@@ -35,21 +37,27 @@ module RailsAiContext
         unread = []
         unread_parent = nil
         sources = []
+        frames = []
+        above = []
         name = class_name
         SuperclassChain::MAX_DEPTH.times do
           declaration = source && DeclaredConstant.declarations(source, path_name: name).find { |d| d.name == name }
           # A file the walk cannot match to the class leaves the class unread.
-          break unread << name unless declaration
+          unless declaration
+            above = [ [ nil, name ] ]
+            break unread << name
+          end
 
           sources << source
           read_class(source, name, defs, names)
-          read_modules(source, name, root, names, unread, 0, sources)
+          frames << [ [ source, name ], read_modules(source, name, root, names, unread, 0, sources) ]
           parent = declaration.superclass
           break if parent.nil? || BASES.include?(parent)
 
           found = SuperclassChain.resolve_in_scope(name, parent, nesting: declaration.nesting) { |c| (src = lookup.call(c)) && [ c, src ] }
           unless found
             unread_parent = parent
+            above = [ [ nil, parent ] ]
             break unread << parent
           end
 
@@ -57,7 +65,7 @@ module RailsAiContext
           prefixes << name.delete_suffix("Controller").underscore
         end
         Chain.new(defs: defs, names: names, prefixes: prefixes.uniq, unread: unread.uniq, unread_parent: unread_parent,
-                  sources: sources.uniq)
+                  sources: sources.uniq, ancestors: frames.reverse.inject(above) { |chain, (own, mixins)| linearize(own, mixins, chain) })
       end
 
       # The controller listing's file for a name it holds, else the file the
@@ -88,26 +96,65 @@ module RailsAiContext
       # the actions its class macros build with define_method, and an unread
       # one only hides class methods.
       # `offset` is the lines of the owner's file above `source`.
+      # @return [Array] each include and prepend read, in source order, as [macro, the module's own ancestors]
       def read_modules(source, owner, root, names, unread, depth, sources, offset = 0)
+        read = []
         mixins = ConcernMembership.owned_by(
           SourceIntrospector.walk_source(source, { mixins: Listeners::MixinsListener })[:mixins], owner
         )
-        mixins.select { |m| m[:ancestor] || (m[:macro] == :extend && !m[:receiver]) }.uniq { |m| m[:name] }.each do |mixin|
+        mixins.select { |m| m[:ancestor] || (m[:macro] == :extend && !m[:receiver]) }.each_with_object({}) do |mixin, chains|
           mod = mixin[:name]
           next unless ConcernMembership.candidate?(mod)
 
-          mod_source, mod_offset = module_source(root, mod, owner, mixin[:location] + offset)
-          unless mixin[:ancestor]
-            names.merge(built_names(mod_source)) if mod_source
-            next
-          end
-          next unread << mod unless mod_source
-
-          sources << mod_source
-          names.merge(public_names(mod_source, nil))
-          names.merge(built_names(mod_source))
-          read_modules(mod_source, mod, root, names, unread, depth + 1, sources, mod_offset) if depth < MODULE_DEPTH
+          # A module mixed in again is read once, and Ruby places each include and prepend of it.
+          chains[mod] = read_module(mixin, owner, root, names, unread, depth, sources, offset) unless chains.key?(mod)
+          read << [ mixin[:macro], chains[mod] ] if mixin[:ancestor] && chains[mod]
         end
+        read
+      end
+
+      # The module's own ancestors, or nil for an extended one.
+      def read_module(mixin, owner, root, names, unread, depth, sources, offset)
+        mod = mixin[:name]
+        mod_source, mod_offset = module_source(root, mod, owner, mixin[:location] + offset)
+        unless mixin[:ancestor]
+          names.merge(built_names(mod_source)) if mod_source
+          return nil
+        end
+        unless mod_source
+          unread << mod
+          return [ [ nil, mod ] ]
+        end
+
+        sources << mod_source
+        names.merge(public_names(mod_source, nil))
+        names.merge(built_names(mod_source))
+        nested = depth < MODULE_DEPTH ? read_modules(mod_source, mod, root, names, unread, depth + 1, sources, mod_offset) : []
+        linearize([ mod_source, nil ], nested, [])
+      end
+
+      # Ruby's ancestors of a class or module: `mixins` its includes and prepends in
+      # source order, each with the module's own ancestors, and `above` its superclass's.
+      # As Ruby does, an include skips a module already in the chain, and a module already
+      # among the class's own includes moves the insertion point past it; a prepend looks
+      # only among the prepends.
+      def linearize(own, mixins, above)
+        prepended = []
+        included = []
+        mixins.each do |macro, chain|
+          at = -1
+          list = macro == :prepend ? prepended : included
+          chain.each do |entry|
+            next if list.equal?(included) && prepended.include?(entry)
+
+            if (index = list.index(entry))
+              at = index if index > at
+            elsif list.equal?(prepended) || !above.include?(entry)
+              list.insert(at += 1, entry)
+            end
+          end
+        end
+        [ *prepended, own, *included, *above ]
       end
 
       # [the module's own source, the lines of its file above it], or nil.
@@ -180,7 +227,7 @@ module RailsAiContext
         end
       end
 
-      private_class_method :read_class, :read_modules, :module_source, :public_names, :built_names, :class_body, :runtime_builder?
+      private_class_method :read_class, :read_modules, :read_module, :linearize, :module_source, :public_names, :built_names, :class_body, :runtime_builder?
     end
   end
 end

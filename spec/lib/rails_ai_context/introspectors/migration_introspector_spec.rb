@@ -84,7 +84,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationIntrospector do
     end
   end
 
-  describe "a change_table migration" do
+  describe "reading one migration's actions" do
     def actions_of(body)
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "db", "migrate"))
@@ -253,13 +253,6 @@ RSpec.describe RailsAiContext::Introspectors::MigrationIntrospector do
   # A multi-database app's other migrations directories hold migrations the
   # primary's count leaves out: "3 total" on an app with 6.
   describe "other databases" do
-    def write_app(dir, files)
-      files.each do |path, body|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-        File.write(File.join(dir, path), body)
-      end
-    end
-
     let(:database_yml) do
       <<~YAML
         #{RailsAiContext.environment_name}:
@@ -280,7 +273,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationIntrospector do
       hide_const("ActiveRecord")
 
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => database_yml,
+        write_files(dir, "config/database.yml" => database_yml,
                        "db/migrate/20260101000001_create_users.rb" => "class CreateUsers; end\n",
                        "db/schema.rb" => "ActiveRecord::Schema[8.1].define(version: 2026_01_01_000001) do\nend\n",
                        "db/analytics_migrate/20260101000002_create_page_views.rb" => "class CreatePageViews; end\n",
@@ -305,7 +298,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationIntrospector do
       hide_const("ActiveRecord")
 
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => database_yml.sub("db/cache.sqlite3", "db/cache.sqlite3\n    migrations_paths: db/cache_migrate"),
+        write_files(dir, "config/database.yml" => database_yml.sub("db/cache.sqlite3", "db/cache.sqlite3\n    migrations_paths: db/cache_migrate"),
                        "db/migrate/20260101000001_create_users.rb" => "class CreateUsers; end\n",
                        "db/cache_schema.rb" => "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n",
                        "db/analytics_migrate/.keep" => "")
@@ -318,7 +311,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationIntrospector do
       hide_const("ActiveRecord")
 
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => database_yml,
+        write_files(dir, "config/database.yml" => database_yml,
                        "db/analytics_migrate/20260101000002_create_page_views.rb" => "class CreatePageViews; end\n")
 
         analytics = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:secondary_databases]["analytics"]
@@ -330,7 +323,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationIntrospector do
 
     it "adds nothing to a single-database app" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "db/migrate/20260101000001_create_users.rb" => "class CreateUsers; end\n")
+        write_files(dir, "db/migrate/20260101000001_create_users.rb" => "class CreateUsers; end\n")
 
         expect(described_class.new(RailsAiContext::StaticApp.new(dir)).call).not_to have_key(:secondary_databases)
       end

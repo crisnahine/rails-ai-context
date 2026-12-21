@@ -124,7 +124,7 @@ module RailsAiContext
 
         structure = extract_structure(content)
         type = detect_component_type(content, declaration)
-        props = extract_props(content)
+        props = extract_props(content, class_name)
         enum_values = extract_enum_values(structure)
         attach_enum_values_to_props(props, enum_values, structure)
 
@@ -183,10 +183,12 @@ module RailsAiContext
         @superclass_lookup ||= Introspectors::SuperclassChain.lookup_for(root)
       end
 
-      def extract_props(content)
-        # Use Prism AST to extract initialize parameters
+      # The initialize of the class this file is named for: a nested helper class
+      # (a Row or Item) defines its own, and its arguments are not the component's props.
+      def extract_props(content, class_name)
         parse_result = AstCache.parse_string(content)
-        init_node = find_initialize_def(parse_result.value)
+        init_node = DeclaredConstant.class_bodies(parse_result.value, class_name)
+                                    .lazy.filter_map { |body| find_initialize_def(body) }.first
         return [] unless init_node
 
         parameters = init_node.parameters
@@ -195,44 +197,35 @@ module RailsAiContext
         props = []
 
         # Positional required params
-        if parameters.respond_to?(:requireds)
-          parameters.requireds.each do |p|
-            next unless p.is_a?(Prism::RequiredParameterNode)
-            props << { name: p.name.to_s, positional: true }
-          end
+        parameters.requireds.each do |p|
+          next unless p.is_a?(Prism::RequiredParameterNode)
+          props << { name: p.name.to_s, positional: true }
         end
 
         # Positional optional params
-        if parameters.respond_to?(:optionals)
-          parameters.optionals.each do |p|
-            next unless p.is_a?(Prism::OptionalParameterNode)
-            prop = { name: p.name.to_s, positional: true }
+        parameters.optionals.each do |p|
+          next unless p.is_a?(Prism::OptionalParameterNode)
+          prop = { name: p.name.to_s, positional: true }
+          prop[:default] = prop_default(p) if p.value
+          props << prop
+        end
+
+        # Keyword params, required and optional
+        parameters.keywords.each do |p|
+          case p
+          when Prism::RequiredKeywordParameterNode
+            props << { name: p.name.to_s }
+          when Prism::OptionalKeywordParameterNode
+            prop = { name: p.name.to_s }
             prop[:default] = prop_default(p) if p.value
             props << prop
           end
         end
 
-        # Keyword required params
-        if parameters.respond_to?(:keywords)
-          parameters.keywords.each do |p|
-            case p
-            when Prism::RequiredKeywordParameterNode
-              props << { name: p.name.to_s }
-            when Prism::OptionalKeywordParameterNode
-              prop = { name: p.name.to_s }
-              prop[:default] = prop_default(p) if p.value
-              props << prop
-            end
-          end
-        end
-
         # **kwargs splat
-        if parameters.respond_to?(:keyword_rest) && parameters.keyword_rest
-          kr = parameters.keyword_rest
-          if kr.is_a?(Prism::KeywordRestParameterNode)
-            name = kr.name&.to_s || "kwargs"
-            props << { name: name, splat: true }
-          end
+        kr = parameters.keyword_rest
+        if kr.is_a?(Prism::KeywordRestParameterNode)
+          props << { name: kr.name&.to_s || "kwargs", splat: true }
         end
 
         props
@@ -244,8 +237,11 @@ module RailsAiContext
         )
       end
 
+      # Stops at a nested class, module, singleton class or block, whose initialize is not this class's.
       def find_initialize_def(node)
-        return node if node.is_a?(Prism::DefNode) && node.name == :initialize
+        return node if node.is_a?(Prism::DefNode) && node.name == :initialize && node.receiver.nil?
+        return nil if [ Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode, Prism::BlockNode, Prism::DefNode ].any? { |type| node.is_a?(type) }
+
         node.child_nodes.compact.each do |child|
           found = find_initialize_def(child)
           return found if found
@@ -307,7 +303,7 @@ module RailsAiContext
           # Direct match: prop name matches case @ivar
           values = enum_values[name] if enum_values.key?(name)
 
-          # Constant name match: prop "size" -> SIZES, prop "variant" -> VARIANTS/COLORS
+          # Constant name match: prop "size" -> SIZES, prop "variant" -> VARIANTS
           unless values
             # Try pluralized forms and common naming patterns
             candidates = [ name.upcase + "S", name.upcase + "ES", name.upcase ]

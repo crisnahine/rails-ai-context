@@ -282,6 +282,18 @@ RSpec.describe RailsAiContext::Tools::Diagnose do
       expect(text).not_to include("safe navigation")
     end
 
+    it "counts a private method as one the receiver defines" do
+      stub_const("LedgerEntry", Class.new { private def reconcile; end })
+      stub_const("LedgerBook", Class.new { class << self; private def rebuild; end; end })
+
+      own = described_class.call(error: "NoMethodError: undefined method 'reconcile' for an instance of LedgerEntry").content.first[:text]
+      klass = described_class.call(error: "NoMethodError: undefined method 'rebuild' for class LedgerBook").content.first[:text]
+
+      expect(own).to include("`LedgerEntry` defines `reconcile` in this process")
+      expect(klass).to include("`LedgerBook` defines `rebuild` in this process")
+      expect(own + klass).not_to include("has no method")
+    end
+
     it "names the method the receiver has that is closest to a typo" do
       stub_const("ReceiptSummary", Struct.new(:number, :total, keyword_init: true))
 
@@ -519,18 +531,20 @@ RSpec.describe RailsAiContext::Tools::Diagnose do
     end
 
     it "truncates oversized output to within MAX_TOTAL_OUTPUT" do
-      # Stub gather_context to return a very large section
+      # Every section fits its own cap, so only the total cap can cut the answer.
       allow(described_class).to receive(:gather_context).and_return(
-        [ "## Controller Context", "x" * 50_000, "" ]
+        [ "## Controller Context", "c" * 2_900, "", "## Code Context", "k" * 2_900, "",
+          "## Schema Context", "s" * 2_900, "", "## Model Context", "m" * 2_900, "" ]
       )
-      allow(described_class).to receive(:gather_git_context).and_return([])
-      allow(described_class).to receive(:gather_log_context).and_return([])
+      allow(described_class).to receive(:gather_git_context).and_return([ "## Recent Git Changes", "g" * 1_900, "" ])
+      allow(described_class).to receive(:gather_log_context).and_return([ "## Recent Error Logs", "l" * 1_900, "" ])
 
-      result = described_class.call(error: "NoMethodError: undefined method `foo` for nil:NilClass")
+      result = described_class.call(error: "NoMethodError: undefined method `foo` for nil:NilClass #{"x" * 6_000}")
       text = result.content.first[:text]
-      # The total output should not exceed MAX_TOTAL_OUTPUT + the truncation message
-      expect(text.length).to be <= 20_200
-      expect(text).to include("truncated")
+      body, note = text.split("\n\n_... output truncated", 2)
+      expect(text).not_to include("section truncated")
+      expect(note).to match(/\A \(\d+ chars exceeded #{described_class::MAX_TOTAL_OUTPUT} limit\)\._\z/)
+      expect(body.length).to eq(described_class::MAX_TOTAL_OUTPUT)
     end
 
     it "truncates individual sections exceeding their max" do
@@ -601,6 +615,22 @@ RSpec.describe RailsAiContext::Tools::Diagnose do
         expect(text).to include("sku")
       end
 
+      it "renders the schema section for every adapter's missing table or column wording" do
+        [
+          "ActiveRecord::StatementInvalid: SQLite3::SQLException: no such table: widgets",
+          "ActiveRecord::StatementInvalid: SQLite3::SQLException: no such column: widgets.colour",
+          "ActiveRecord::StatementInvalid: Mysql2::Error: Table 'app_development.widgets' doesn't exist",
+          "ActiveRecord::StatementInvalid: Mysql2::Error: Unknown column 'widgets.colour' in 'field list'",
+          "ActiveRecord::StatementInvalid: PG::UndefinedColumn: ERROR:  column widgets.colour does not exist",
+          "ActiveRecord::StatementInvalid: PG::UndefinedTable: ERROR:  relation \"public.widgets\" does not exist"
+        ].each do |message|
+          text = described_class.call(error: message).content.first[:text]
+
+          expect(text).to include("## Schema Context"), message
+          expect(text).to include("sku"), message
+        end
+      end
+
       it "drops the schema section when its sub-tool raises" do
         allow(RailsAiContext::Tools::GetSchema).to receive(:call).and_raise("nope")
 
@@ -609,6 +639,315 @@ RSpec.describe RailsAiContext::Tools::Diagnose do
         expect(text).not_to include("## Schema Context")
         expect(text).not_to include("Could not load: nope")
       end
+    end
+  end
+
+  # The filter blamed is a set_* one the action's chain runs whose own def
+  # calls find or find_by!, wherever that def is written.
+  describe "a RecordNotFound with an action" do
+    let(:not_found) { "ActiveRecord::RecordNotFound: Couldn't find Post with 'id'=9" }
+
+    it "names the set_* before_action whose def calls find" do
+      text = described_class.call(error: not_found, action: "posts#show").content.first[:text]
+
+      expect(text).to include("**Specific:** The `set_post` before_action uses `.find`")
+    end
+
+    it "blames no set_* before_action whose def does not call find" do
+      allow(RailsAiContext::ActionFilters).to receive(:for).and_return(
+        own: [], inherited: [], skipped: [], chain: [ { name: "post_params", kind: "before" }, { name: "set_locale", kind: "before" } ]
+      )
+
+      text = described_class.call(error: not_found, action: "posts#show").content.first[:text]
+
+      expect(text).not_to include("**Specific:**")
+    end
+
+    it "blames no filter on an action none runs before" do
+      text = described_class.call(error: not_found, action: "posts#index").content.first[:text]
+
+      expect(text).not_to include("**Specific:**")
+    end
+
+    def specific_on_app(files)
+      Dir.mktmpdir do |dir|
+        write_files(dir, files.merge("config/routes.rb" => "Rails.application.routes.draw do\n  resources :posts\nend\n"))
+        previous = RailsAiContext.tier
+        RailsAiContext.tier = :static
+        app = RailsAiContext::StaticApp.new(dir)
+        # On the base tool, so the controllers answer diagnose composes reads this app too.
+        allow(RailsAiContext::Tools::BaseTool).to receive(:cached_context).and_return(RailsAiContext::Introspector.new(app).call)
+        allow(RailsAiContext::Tools::BaseTool).to receive(:rails_app).and_return(app)
+        described_class.call(error: not_found, action: "posts#show").content.first[:text][/^\*\*Specific:\*\*.*/]
+      ensure
+        RailsAiContext.tier = previous
+      end
+    end
+
+    it "blames no set_* before_action when the action itself calls find" do
+      specific = specific_on_app("app/controllers/posts_controller.rb" => <<~RUBY)
+        class PostsController < ApplicationController
+          before_action :set_locale
+
+          def show
+            @post = Post.find(params[:id])
+          end
+
+          private
+
+          def set_locale
+            I18n.locale = params[:locale] || I18n.default_locale
+          end
+        end
+      RUBY
+
+      expect(specific).to be_nil
+    end
+
+    it "names a set_* before_action whose def calls find_by!" do
+      specific = specific_on_app("app/controllers/posts_controller.rb" => <<~RUBY)
+        class PostsController < ApplicationController
+          before_action :set_post, only: %i[show]
+
+          def show; end
+
+          private
+
+          def set_post
+            @post = Post.find_by!(slug: params[:id])
+          end
+        end
+      RUBY
+
+      expect(specific).to include("The `set_post` before_action")
+    end
+
+    it "names a set_* before_action a concern declares and defines" do
+      specific = specific_on_app(
+        "app/controllers/concerns/post_loading.rb" => <<~RUBY,
+          module PostLoading
+            extend ActiveSupport::Concern
+
+            included do
+              before_action :set_post, only: %i[show]
+            end
+
+            private
+
+            def set_post
+              @post = Post.find(params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < ApplicationController
+            include PostLoading
+
+            def show; end
+          end
+        RUBY
+      )
+
+      expect(specific).to include("The `set_post` before_action")
+    end
+
+    it "reads the controller's own def over the concern's" do
+      specific = specific_on_app(
+        "app/controllers/concerns/post_loading.rb" => <<~RUBY,
+          module PostLoading
+            extend ActiveSupport::Concern
+
+            included do
+              before_action :set_post, only: %i[show]
+            end
+
+            private
+
+            def set_post
+              @post = Post.find(params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < ApplicationController
+            include PostLoading
+
+            def show; end
+
+            private
+
+            def set_post
+              @post = Post.new
+            end
+          end
+        RUBY
+      )
+
+      expect(specific).to be_nil
+    end
+
+    it "reads the def a superclass holds for a filter the controller declares" do
+      specific = specific_on_app(
+        "app/controllers/application_controller.rb" => <<~RUBY,
+          class ApplicationController < ActionController::Base
+            private
+
+            def set_post
+              @post = Post.find(params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < ApplicationController
+            before_action :set_post, only: %i[show]
+
+            def show; end
+          end
+        RUBY
+      )
+
+      expect(specific).to include("The `set_post` before_action uses `.find`")
+    end
+
+    it "reads the def a module the controller includes holds" do
+      specific = specific_on_app(
+        "app/controllers/concerns/post_loading.rb" => <<~RUBY,
+          module PostLoading
+            private
+
+            def set_post
+              @post = Post.find_by!(slug: params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < ApplicationController
+            include PostLoading
+            before_action :set_post, only: %i[show]
+
+            def show; end
+          end
+        RUBY
+      )
+
+      expect(specific).to include("The `set_post` before_action uses `.find_by!`")
+    end
+
+    it "reads the superclass's def for a module the superclass already includes, as Ruby does" do
+      specific = specific_on_app(
+        "app/controllers/concerns/post_building.rb" => <<~RUBY,
+          module PostBuilding
+            private
+
+            def set_post
+              @post = Post.find(params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/application_controller.rb" => <<~RUBY,
+          class ApplicationController < ActionController::Base
+            include PostBuilding
+
+            private
+
+            def set_post
+              @post = Post.new
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < ApplicationController
+            include PostBuilding
+            before_action :set_post, only: %i[show]
+
+            def show; end
+          end
+        RUBY
+      )
+
+      expect(specific).to be_nil
+    end
+
+    it "makes no claim for a filter whose def an included module it cannot read may hold" do
+      specific = specific_on_app(
+        "app/controllers/application_controller.rb" => <<~RUBY,
+          class ApplicationController < ActionController::Base
+            private
+
+            def set_post
+              @post = Post.find(params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < ApplicationController
+            include SomeGem::PostLoading
+            before_action :set_post, only: %i[show]
+
+            def show; end
+          end
+        RUBY
+      )
+
+      expect(specific).to be_nil
+    end
+
+    it "makes no claim for a filter whose def a superclass it cannot read may hold" do
+      specific = specific_on_app(
+        "app/controllers/concerns/post_loading.rb" => <<~RUBY,
+          module PostLoading
+            private
+
+            def set_post
+              @post = Post.find(params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < SomeGem::BaseController
+            before_action :set_post, only: %i[show]
+            include PostLoading
+
+            def show; end
+          end
+        RUBY
+      )
+
+      expect(specific).to include("The `set_post` before_action uses `.find`")
+    end
+
+    it "reads the last included module's def first, as Ruby does" do
+      specific = specific_on_app(
+        "app/controllers/concerns/post_loading.rb" => <<~RUBY,
+          module PostLoading
+            private
+
+            def set_post
+              @post = Post.find(params[:id])
+            end
+          end
+        RUBY
+        "app/controllers/concerns/post_building.rb" => <<~RUBY,
+          module PostBuilding
+            private
+
+            def set_post
+              @post = Post.new
+            end
+          end
+        RUBY
+        "app/controllers/posts_controller.rb" => <<~RUBY
+          class PostsController < ApplicationController
+            include PostLoading
+            include PostBuilding
+            before_action :set_post, only: %i[show]
+
+            def show; end
+          end
+        RUBY
+      )
+
+      expect(specific).to be_nil
     end
   end
 

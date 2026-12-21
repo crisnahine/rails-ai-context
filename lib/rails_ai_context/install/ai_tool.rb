@@ -40,7 +40,7 @@ module RailsAiContext
     #
     # other_client_mcp_configs are configs other clients of the tool read, each under its own key. A config's
     # entry_defaults are keys its entry holds beyond the command, kept as a user set them.
-    AiTool = Struct.new(:number, :key, :name, :files, :context_paths, :rules_dir, :rule_files, :mcp_config,
+    AiTool = Struct.new(:number, :key, :name, :context_paths, :rules_dir, :rule_files, :mcp_config,
                         :legacy_paths, :owned_dir, :next_step, :root, :reads, :retired_paths, :other_client_mcp_configs, keyword_init: true)
 
     class AiTool
@@ -52,7 +52,6 @@ module RailsAiContext
       ALL = [
         new(
           number: "1", key: :claude, name: "Claude Code",
-          files: "CLAUDE.md + .claude/rules/",
           context_paths: %w[CLAUDE.md .claude/rules],
           rules_dir: ".claude/rules",
           rule_files: %w[rails-context.md rails-schema.md rails-models.md rails-mcp-tools.md rails-components.md],
@@ -66,7 +65,6 @@ module RailsAiContext
         ),
         new(
           number: "2", key: :cursor, name: "Cursor",
-          files: "AGENTS.md + .cursor/rules/",
           context_paths: %w[AGENTS.md .cursor/rules],
           retired_paths: %w[.cursorrules],
           rules_dir: ".cursor/rules",
@@ -88,7 +86,6 @@ module RailsAiContext
         ),
         new(
           number: "3", key: :copilot, name: "GitHub Copilot",
-          files: ".github/copilot-instructions.md + .github/instructions/",
           context_paths: %w[.github/copilot-instructions.md .github/instructions],
           rules_dir: ".github/instructions",
           rule_files: %w[
@@ -120,7 +117,6 @@ module RailsAiContext
         ),
         new(
           number: "4", key: :opencode, name: "OpenCode",
-          files: "AGENTS.md",
           context_paths: %w[AGENTS.md app/models/AGENTS.md app/controllers/AGENTS.md],
           mcp_config: { path: "opencode.json", root_key: "mcp", format: :opencode_json, client: "OpenCode", jsonc: true,
                         env_key: "environment", schema: "https://opencode.ai/config.json" },
@@ -132,7 +128,6 @@ module RailsAiContext
         ),
         new(
           number: "5", key: :codex, name: "Codex CLI",
-          files: "AGENTS.md + .codex/config.toml",
           context_paths: %w[AGENTS.md app/models/AGENTS.md app/controllers/AGENTS.md],
           mcp_config: { path: ".codex/config.toml", root_key: nil, format: :codex_toml, client: "Codex CLI" },
           next_step: "trust this folder when Codex CLI asks (it skips the project config of an untrusted one), then start a new codex session here; /mcp lists rails-ai-context",
@@ -149,11 +144,11 @@ module RailsAiContext
         context_paths + Array(retired_paths)
       end
 
-      # What a summary lists for the tool. `files` names Codex CLI's MCP
-      # config beside its context files, and a CLI-mode or per-app summary
-      # writes no MCP config, so it leaves that part out.
-      def files_label(mcp: true)
-        mcp ? files : context_files
+      # What the picker and the summaries list for the tool: the context files
+      # it writes, a rules folder with a slash. Read from context_paths, so a
+      # file the tool writes is never left out of its line.
+      def files
+        context_paths.map { |path| path == rules_dir ? "#{path}/" : path }.join(" + ")
       end
 
       class << self
@@ -191,12 +186,6 @@ module RailsAiContext
 
       def mcp_config_paths
         mcp_configs.values.map { |config| config[:path] }
-      end
-
-      # What `rails ai:context:<key>` writes for the tool: its files without
-      # its MCP configs, which only the install writes.
-      def context_files
-        files.split(" + ").reject { |file| mcp_config_paths.include?(file) }.join(" + ")
       end
     end
   end

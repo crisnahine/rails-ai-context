@@ -81,20 +81,26 @@ module RailsAiContext
         # The note about them describes the same models the counts do, or it
         # reads as a different fraction of a different set.
         unresolved = unresolved.select { |name, _| subgraph.key?(name) }
+        # So do the cycles and STI trees: a graph centered on one model lists
+        # none among models it does not hold.
+        counted = subgraph
         subgraph = subgraph.first(MAX_NODES).to_h if subgraph.size > MAX_NODES
 
         # Optional analyses. nil when not asked, so a search that found none can say so.
-        cycles = show_cycles ? detect_cycles(graph) : nil
+        cycles = show_cycles ? detect_cycles(counted) : nil
         sti_groups = show_sti ? extract_sti_groups(models_data) : []
+        sti_groups = sti_groups.select { |group| counted.key?(group[:base]) || group[:children].any? { |_, child, _| counted.key?(child) } } if model
         skipped = models_data.select { |_, data| data.is_a?(Hash) && data[:error] }.keys.map(&:to_s)
         macros = RailsAiContext.static_tier? ? subgraph.keys.to_h { |name| [ name, NegativeClaim.macros(models_data[name]) ] }.select { |_, found| found.any? } : {}
 
+        # The renderers name the model the graph holds, not the text typed:
+        # "users" finds User, and a Mermaid style on `users` makes a new node.
         case format
         when "mermaid"
-          text_response(render_mermaid(subgraph, model, cycles: cycles, sti_groups: sti_groups,
+          text_response(render_mermaid(subgraph, model_key, cycles: cycles, sti_groups: sti_groups,
             total_nodes: total_nodes, total_edges: total_edges, skipped: skipped, unresolved: unresolved, macros: macros))
         else
-          text_response(render_text(subgraph, model, cycles: cycles, sti_groups: sti_groups,
+          text_response(render_text(subgraph, model_key, cycles: cycles, sti_groups: sti_groups,
             total_nodes: total_nodes, total_edges: total_edges, skipped: skipped, unresolved: unresolved, macros: macros))
         end
       end
@@ -251,7 +257,8 @@ module RailsAiContext
           edges
         end
 
-        # DFS-based cycle detection over the foreign keys. Returns array of cycle paths.
+        # DFS over the keys between the graph's own models: a path out through
+        # another model would use up the nodes of a cycle inside it.
         def detect_cycles(graph)
           keys = foreign_key_edges(graph)
           cycles = []
@@ -265,7 +272,7 @@ module RailsAiContext
             in_stack.add(node)
             path.push(node)
 
-            keys[node].sort.each do |target|
+            keys[node].select { |target| graph.key?(target) }.sort.each do |target|
               if in_stack.include?(target)
                 # Found cycle: extract from target's position in path
                 cycle_start = path.index(target)
@@ -485,18 +492,16 @@ module RailsAiContext
 
         # Both a node cap and a model whose reflections could not be read
         # used to leave the graph looking complete.
-        def named_list(listed) = NegativeClaim.named(listed)
-
         def truncation_notes(graph, total_nodes, skipped, total_edges = nil, unresolved = {}, drawn: nil, focused: false, macros: {})
           notes = []
           if macros.any?
             notes << ""
-            notes << "_Class macros not read here, any of which may add associations: #{named_list(macros.map { |model, found| "#{model} (#{found.join(', ')})" })}._"
+            notes << "_Class macros not read here, any of which may add associations: #{NegativeClaim.named(macros.map { |model, found| "#{model} (#{found.join(', ')})" })}._"
           end
           computed = unresolved.flat_map { |model, names| names.grep(String).map { |n| "#{model}##{n}" } }.sort
           if computed.any?
             notes << ""
-            notes << "_The association count leaves out #{count_phrase(computed.size, "association")} whose `class_name` is a runtime expression: #{named_list(computed)}._"
+            notes << "_The association count leaves out #{count_phrase(computed.size, "association")} whose `class_name` is a runtime expression: #{NegativeClaim.named(computed)}._"
           end
           # A literal `through: :x` reads as a bare name; anything else is source computed at run time.
           computed_through, broken = unresolved.flat_map { |model, names| names.grep(Hash).map { |b| [ model, b ] } }
@@ -504,7 +509,7 @@ module RailsAiContext
           if computed_through.any?
             notes << ""
             listed = computed_through.map { |model, b| "#{model}##{b[:name]} (through `#{b[:through]}`)" }.sort
-            notes << "_Not drawn, a through association whose name is computed at run time: #{named_list(listed)}._"
+            notes << "_Not drawn, a through association whose name is computed at run time: #{NegativeClaim.named(listed)}._"
           end
           broken = broken.map do |model, b|
             unread = Array(b[:unread])
@@ -513,7 +518,7 @@ module RailsAiContext
           end.sort
           if broken.any?
             notes << ""
-            notes << "_Not drawn, a through association naming no association of its model: #{named_list(broken)}._"
+            notes << "_Not drawn, a through association naming no association of its model: #{NegativeClaim.named(broken)}._"
           end
           if total_nodes && total_nodes > graph.keys.size
             carried = graph.values.sum(&:size)

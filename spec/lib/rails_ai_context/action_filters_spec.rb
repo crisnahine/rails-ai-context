@@ -38,11 +38,6 @@ RSpec.describe RailsAiContext::ActionFilters do
     } } }
   end
 
-  # Every example below hands the walk a payload holding ApplicationController.
-  # The real one never does - the listing leaves it out because it would sit in
-  # every chain - so the walk ended on the first hop for most of an app's
-  # controllers, while the generated files read the same file directly and
-  # printed its filters. One run, two answers.
   describe "a skip on a line a def shares" do
     it "is the class body's, while one inside the def is not" do
       skips = described_class.send(:skip_records, "class C < ApplicationController; def index; end; skip_before_action :x; def a; skip_before_action :y; end; end")
@@ -51,6 +46,11 @@ RSpec.describe RailsAiContext::ActionFilters do
     end
   end
 
+  # The examples that use `context` hand the walk a payload holding
+  # ApplicationController. The real one never does - the listing leaves it out
+  # because it would sit in every chain - so the walk ended on the first hop
+  # for most of an app's controllers, while the generated files read the same
+  # file directly and printed its filters. One run, two answers.
   describe "the base controller the listing leaves out" do
     def app_with_base(dir)
       FileUtils.mkdir_p(File.join(dir, "app", "controllers"))
@@ -1214,8 +1214,6 @@ RSpec.describe RailsAiContext::ActionFilters do
   # that trusts the carried path can open it.
   context "a controller in a pack symlinked out of the root" do
     it "reads the skips out of the carried file" do
-      skip "symlinks unavailable" unless File.respond_to?(:symlink?)
-
       Dir.mktmpdir("outside-pack") do |outside|
         Dir.mktmpdir("pack-root") do |root|
           FileUtils.mkdir_p(File.join(outside, "billing", "app", "controllers"))
@@ -1224,7 +1222,11 @@ RSpec.describe RailsAiContext::ActionFilters do
               skip_before_action :authenticate
             end
           RUBY
-          File.symlink(outside, File.join(root, "packs"))
+          begin
+            File.symlink(outside, File.join(root, "packs"))
+          rescue NotImplementedError, SystemCallError
+            skip "symlinks unavailable"
+          end
 
           ctx = { controllers: { controllers: {
             "ApplicationController" => { filters: [ { kind: "before_action", name: "authenticate" } ] },
@@ -1255,7 +1257,9 @@ RSpec.describe RailsAiContext::ActionFilters do
       } } }
     end
 
-    it "carries the grandparent's filter into inherited" do
+    # Rails runs the root's callbacks first: authentication after the current
+    # user is loaded reads as the wrong order to an agent reading the chain.
+    it "carries the grandparent's filter into inherited, in the order Rails runs it" do
       result = described_class.for_controller(deep_context, "Admin::PostsController")
 
       expect(result[:inherited].map { |f| f[:name] }).to eq(%w[authenticate require_admin])
@@ -1270,14 +1274,6 @@ RSpec.describe RailsAiContext::ActionFilters do
       names = described_class.for_controller(deep_context, "Admin::PostsController")[:inherited].map { |f| f[:name] }
       expect(names.count("authenticate")).to eq(1)
       expect(names).to eq(%w[require_admin authenticate])
-    end
-
-    # Rails runs the root's callbacks first: authentication after the current
-    # user is loaded reads as the wrong order to an agent reading the chain.
-    it "emits the inherited list in the order Rails runs it" do
-      result = described_class.for_controller(deep_context, "Admin::PostsController")
-
-      expect(result[:inherited].map { |f| f[:name] }).to eq(%w[authenticate require_admin])
     end
 
     # sentry-rails and paper_trail add callbacks from an
@@ -1815,5 +1811,9 @@ RSpec.describe RailsAiContext::ActionFilters do
 
   it "keeps unplaced_conditional_skips off the public surface" do
     expect(described_class).not_to respond_to(:unplaced_conditional_skips)
+  end
+
+  it "keeps run_order off the public surface" do
+    expect(described_class).not_to respond_to(:run_order)
   end
 end

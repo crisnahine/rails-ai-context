@@ -26,7 +26,7 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
     end
 
     it "returns rate limiting as empty hash when no rate limiting" do
-      expect(result[:rate_limiting]).to be_a(Hash)
+      expect(result[:rate_limiting]).to eq({})
     end
 
     it "detects v1 API versioning from directory structure" do
@@ -117,24 +117,18 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
       context "with OpenAPI spec files" do
         let(:dirs) { %w[openapi swagger docs public doc app/api].map { |d| File.join(Rails.root, d) } }
 
-        def write(relative, content)
-          path = File.join(Rails.root, relative)
-          FileUtils.mkdir_p(File.dirname(path))
-          File.write(path, content)
-        end
-
         before do
-          write("openapi/v1.yaml", "openapi: 3.0.0\ninfo: { title: A, version: '1' }\n")
-          write("swagger/v2/api.json", '{"swagger": "2.0", "info": {}}')
-          write("docs/_config.yml", "title: My docs site\n")
-          write("docs/locales/en.yml", "en: { hello: Hi }\n")
-          write("docs/nested.yml", "components:\n  openapi: 3.0.0\n")
-          write("public/openapi.yml", "# the public spec\nopenapi: 3.0.0\n")
-          write("doc/api/openapi.yaml", "openapi: 3.0.0\n")
-          write("app/api/v0/openapi.json", '{"openapi":"3.0.0", "paths": {}}')
-          write("public/broken.json", '{"openapi": ')
-          write("docs/features.yml", "swagger:\n  enabled: true\n  ui_path: /docs\n")
-          write("docs/settings.json", '{"swagger": {"enabled": true}}')
+          write_file(Rails.root, "openapi/v1.yaml", "openapi: 3.0.0\ninfo: { title: A, version: '1' }\n")
+          write_file(Rails.root, "swagger/v2/api.json", '{"swagger": "2.0", "info": {}}')
+          write_file(Rails.root, "docs/_config.yml", "title: My docs site\n")
+          write_file(Rails.root, "docs/locales/en.yml", "en: { hello: Hi }\n")
+          write_file(Rails.root, "docs/nested.yml", "components:\n  openapi: 3.0.0\n")
+          write_file(Rails.root, "public/openapi.yml", "# the public spec\nopenapi: 3.0.0\n")
+          write_file(Rails.root, "doc/api/openapi.yaml", "openapi: 3.0.0\n")
+          write_file(Rails.root, "app/api/v0/openapi.json", '{"openapi":"3.0.0", "paths": {}}')
+          write_file(Rails.root, "public/broken.json", '{"openapi": ')
+          write_file(Rails.root, "docs/features.yml", "swagger:\n  enabled: true\n  ui_path: /docs\n")
+          write_file(Rails.root, "docs/settings.json", '{"swagger": {"enabled": true}}')
         end
 
         after { dirs.each { |dir| FileUtils.rm_rf(dir) } }
@@ -146,16 +140,16 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
         end
 
         it "never looks for a spec among uploaded files" do
-          write("public/system/users/000/001/openapi.json", '{"openapi": "3.0.0"}')
-          write("public/uploads/spec.yml", "openapi: 3.0.0\n")
+          write_file(Rails.root, "public/system/users/000/001/openapi.json", '{"openapi": "3.0.0"}')
+          write_file(Rails.root, "public/uploads/spec.yml", "openapi: 3.0.0\n")
 
           expect(result[:openapi_spec]).not_to include(a_string_matching(%r{public/(?:system|uploads)/}))
         end
 
         it "lists a spec in an API namespace that shares a name with a build or upload folder" do
-          write("app/api/system/openapi.json", '{"openapi": "3.0.0"}')
-          write("app/api/assets/openapi.json", '{"openapi": "3.0.0"}')
-          write("docs/vite/api.yml", "openapi: 3.0.0\n")
+          write_file(Rails.root, "app/api/system/openapi.json", '{"openapi": "3.0.0"}')
+          write_file(Rails.root, "app/api/assets/openapi.json", '{"openapi": "3.0.0"}')
+          write_file(Rails.root, "docs/vite/api.yml", "openapi: 3.0.0\n")
 
           expect(result[:openapi_spec]).to include("app/api/system/openapi.json", "app/api/assets/openapi.json", "docs/vite/api.yml")
         end
@@ -175,10 +169,10 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
         it "lists a spec over the per-file read limit by its head" do
           allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(1_000)
           paths = (1..2_000).to_h { |i| [ "/items/#{i}", { "get" => { "summary" => "Item #{i}" } } ] }
-          write("swagger/v1/big.json", JSON.generate({ "openapi" => "3.0.0", "paths" => paths }))
-          write("swagger/v1/big.yaml", "openapi: 3.0.0\npaths:\n" + paths.keys.map { |key| "  #{key}: {}\n" }.join)
-          write("swagger/v1/nested_big.json", JSON.generate({ "x" => { "openapi" => "3.0.0" }, "info" => paths }))
-          write("swagger/v1/settings_big.json", JSON.generate({ "swagger" => { "enabled" => true }, "info" => paths }))
+          write_file(Rails.root, "swagger/v1/big.json", JSON.generate({ "openapi" => "3.0.0", "paths" => paths }))
+          write_file(Rails.root, "swagger/v1/big.yaml", "openapi: 3.0.0\npaths:\n" + paths.keys.map { |key| "  #{key}: {}\n" }.join)
+          write_file(Rails.root, "swagger/v1/nested_big.json", JSON.generate({ "x" => { "openapi" => "3.0.0" }, "info" => paths }))
+          write_file(Rails.root, "swagger/v1/settings_big.json", JSON.generate({ "swagger" => { "enabled" => true }, "info" => paths }))
 
           expect(result[:openapi_spec]).to include("swagger/v1/big.json", "swagger/v1/big.yaml")
           expect(result[:openapi_spec]).not_to include("swagger/v1/nested_big.json", "swagger/v1/settings_big.json")
@@ -405,6 +399,50 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
         end
       end
 
+      context "with a comment inside a multi-line condition" do
+        let(:cors_path) { File.join(Rails.root, "config/initializers/cors.rb") }
+
+        before do
+          FileUtils.mkdir_p(File.dirname(cors_path))
+          File.write(cors_path, <<~RUBY)
+            # Orígenes permitidos: café, niño
+            Rails.application.config.middleware.insert_before 0, Rack::Cors do
+              allow do
+                if Rails.env.development? || # local ✓
+                   ENV["OPEN_CORS"]
+                  origins "*"
+                else
+                  origins ENV.fetch("ORIGINS") { "x" }.split(",") # größe
+                end
+                resource "*"
+              end
+            end
+          RUBY
+        end
+
+        after { FileUtils.rm_f(cors_path) }
+
+        it "drops the comment before folding the condition onto one line" do
+          expect(result[:cors_config][:allows].first[:origins]).to eq([
+            { value: "*", condition: "Rails.env.development? || ENV[\"OPEN_CORS\"]" },
+            { value: "ENV.fetch(\"ORIGINS\") { \"x\" }.split(\",\")", computed: true, otherwise: true }
+          ])
+          expect(result[:cors_config][:inserts]).to eq([ "Rack::Cors" ])
+        end
+
+        it "parses the file once" do
+          parses = 0
+          allow(Prism).to receive(:parse).and_wrap_original do |original, source, *rest, **opts|
+            parses += 1 if source.include?("OPEN_CORS")
+            original.call(source, *rest, **opts)
+          end
+          RailsAiContext::AstCache.clear
+
+          expect(result[:cors_config][:allows].first[:origins].first[:condition]).to include("OPEN_CORS")
+          expect(parses).to eq(1)
+        end
+      end
+
       it "returns nil when no cors initializer exists" do
         expect(result[:cors_config]).to be_nil
       end
@@ -469,6 +507,33 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
           expect(cors[:file]).to eq("config/initializers/008-rack-cors.rb")
           expect(cors[:allows]).to eq([])
           expect(cors[:inserts]).to eq([ "Forum::Cors" ])
+        end
+      end
+
+      context "with Rack::Cors inserted from an initializer not named for it, under a multibyte comment" do
+        let(:cors_path) { File.join(Rails.root, "config/initializers/middleware.rb") }
+
+        before do
+          FileUtils.mkdir_p(File.dirname(cors_path))
+          File.write(cors_path, <<~RUBY)
+            # Middleware de la aplicación
+            Rails.application.config.middleware.insert_before 0, Rack::Cors do
+              allow do
+                origins "https://shop.example.com"
+                resource "*"
+              end
+            end
+          RUBY
+        end
+
+        after { FileUtils.rm_f(cors_path) }
+
+        it "finds the config and names the inserted middleware" do
+          cors = result[:cors_config]
+
+          expect(cors[:file]).to eq("config/initializers/middleware.rb")
+          expect(cors[:inserts]).to eq([ "Rack::Cors" ])
+          expect(cors[:origins]).to eq([ "https://shop.example.com" ])
         end
       end
 
@@ -673,29 +738,13 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
         expect(result[:api_client_generation]).to include("openapi-typescript", "@graphql-codegen/cli", "orval")
       end
 
-      context "with codegen tools in package.json" do
-        let(:package_path) { File.join(Rails.root, "package.json") }
-        let!(:original_content) { File.read(package_path) }
+      it "detects a codegen tool named only in a frontend directory's package.json" do
+        Dir.mktmpdir do |root|
+          FileUtils.mkdir_p(File.join(root, "frontend"))
+          File.write(File.join(root, "frontend/package.json"), '{"devDependencies":{"orval":"^6.0.0"}}')
 
-        before do
-          File.write(package_path, <<~JSON)
-            {
-              "dependencies": {
-                "openapi-typescript": "^6.0.0",
-                "@graphql-codegen/cli": "^5.0.0"
-              },
-              "devDependencies": {
-                "orval": "^6.0.0"
-              }
-            }
-          JSON
-        end
-
-        after { File.write(package_path, original_content) }
-
-        it "detects API client generation tools" do
-          tools = result[:api_client_generation]
-          expect(tools).to include("openapi-typescript", "@graphql-codegen/cli", "orval")
+          static = described_class.new(RailsAiContext::StaticApp.new(root)).static_call
+          expect(static[:api_client_generation]).to eq([ "orval" ])
         end
       end
     end
@@ -716,8 +765,26 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
           revision: 0123456789abcdef0123456789abcdef01234567
           specs:
             pagy (9.3.3)
+
+        DEPENDENCIES
+          pagy!
       LOCK
       expect(pagination_for(lock)).to eq([ "pagy" ])
+    end
+
+    it "does not report pagy that another gem locks for itself" do
+      lock = <<~LOCK
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            avo (3.0.0)
+              pagy (>= 7)
+            pagy (9.3.3)
+
+        DEPENDENCIES
+          avo
+      LOCK
+      expect(pagination_for(lock)).to be_nil
     end
 
     it "does not report kaminari for kaminari-actionview alone" do
@@ -888,6 +955,15 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
       expect(serializers[:rabl]).to eq(1)
     end
 
+    it "counts a resource that inherits its namespace's base by the name it writes inside the module" do
+      serializers = static_serializers(
+        "app/resources/api/base_resource.rb" => "module Api\n  class BaseResource < JSONAPI::Resource\n  end\nend\n",
+        "app/resources/api/user_resource.rb" => "module Api\n  class UserResource < BaseResource\n    attributes :email\n  end\nend\n"
+      )
+
+      expect(serializers[:serializer_classes]).to eq(%w[Api::BaseResource Api::UserResource])
+    end
+
     it "does not count an Active Job argument serializer as a response serializer" do
       serializers = static_serializers(
         "app/serializers/money_serializer.rb" => <<~RUBY,
@@ -909,6 +985,13 @@ RSpec.describe RailsAiContext::Introspectors::ApiIntrospector do
 
       expect(static.keys).to match_array(booted.keys)
       expect(static).not_to have_key(:unavailable_sections)
+    end
+
+    it "lets a failing detection raise rather than report the section as needing a boot" do
+      introspector = described_class.new(RailsAiContext::StaticApp.new(Rails.root.to_s))
+      allow(introspector).to receive(:detect_rate_limiting).and_raise(RuntimeError, "boom")
+
+      expect { introspector.static_call }.to raise_error(RuntimeError, "boom")
     end
 
     it "reads the versions, serializers and rate limiting from source" do

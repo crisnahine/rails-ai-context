@@ -16,7 +16,8 @@ module RailsAiContext
       # Anchored past the line start so a commented example does not win:
       # in an app that ships `# config.i18n.default_locale = :de`, every coverage
       # line measured an English app against German.
-      DEFAULT_LOCALE_ASSIGNMENT = /^[^\S\n]*((?:(?:::)?Rails\.(?:application\.config|configuration)|config)\.i18n|I18n)\.default_locale\s*=\s*[:"']([\w-]+)/
+      # A hyphenated locale written as a symbol needs quotes: `:"zh-CN"`.
+      DEFAULT_LOCALE_ASSIGNMENT = /^[^\S\n]*((?:(?:::)?Rails\.(?:application\.config|configuration)|config)\.i18n|I18n)\.default_locale\s*=\s*(?::["']?|["'])([\w-]+)/
 
       # `config.i18n.available_locales`, and only that: the listener strips the
       # root it matched, so a bare `config.available_locales` is any gem's own
@@ -32,6 +33,24 @@ module RailsAiContext
       REFUSED_LOCALE_FILE = {
         parse_error: true, locales: [], key_count: 0, key_paths: []
       }.freeze
+
+      # The locales the app makes available: as I18n holds them booted, else as
+      # config.i18n.available_locales lists them, else as its locale files declare them.
+      def self.available_locales(app)
+        return I18n.available_locales.map(&:to_s).sort if booted?(app) && defined?(I18n)
+
+        static_locales(app).last
+      end
+
+      # [whether config lists them, the locales], read once a run for every section that asks,
+      # and kept by a server for as long as its context is fresh.
+      def self.static_locales(app)
+        RunCache.kept([ :i18n_static_locales, app.root.to_s ]) do
+          reader = new(app)
+          configured = reader.send(:configured_available_locales)
+          [ !configured.nil?, configured || reader.send(:locales_from_files) ]
+        end
+      end
 
       def call
         coverage, untranslated = detect_locale_coverage
@@ -55,8 +74,7 @@ module RailsAiContext
       # and the fallbacks belong to whichever process asks, so both keys stay
       # in the answer and are declared unanswered.
       def static_call
-        configured = configured_available_locales
-        locales = configured || locales_from_files
+        configured, locales = self.class.static_locales(app)
         default = default_locale_from_config
         coverage, untranslated = detect_locale_coverage(locales: locales.map(&:to_sym), default: default.to_sym)
 
@@ -184,19 +202,23 @@ module RailsAiContext
         @config_walks ||= {}
         return @config_walks[path] if @config_walks.key?(path)
 
+        @config_walks[path] = RunCache.fetch([ :i18n_config_walk, path ]) { walk_config(path) }
+      end
+
+      def walk_config(path)
         # Reading first also keeps an unreadable file away from the parser.
         source = RailsAiContext::SafeFile.read(path)
-        @config_walks[path] = if source&.match?(/available_locales|load_path/)
-          SourceIntrospector.walk(path, {
-            config:    -> { Listeners::ConfigAssignmentListener.new("config") },
-            i18n:      -> { Listeners::ConfigAssignmentListener.new("I18n") },
-            load_path: Listeners::I18nLoadPathListener
-          })
-        end
+        return nil unless source&.match?(/available_locales|load_path/)
+
+        SourceIntrospector.walk(path, {
+          config:    -> { Listeners::ConfigAssignmentListener.new("config") },
+          i18n:      -> { Listeners::ConfigAssignmentListener.new("I18n") },
+          load_path: Listeners::I18nLoadPathListener
+        })
       # One initializer this introspector cannot parse must not take the whole
       # I18n answer down through static_call's rescue.
       rescue StandardError => e
-        @config_walks[path] = RailsAiContext.debug_fail(e, nil, label: "i18n config walk of #{path}")
+        RailsAiContext.debug_fail(e, nil, label: "i18n config walk of #{path}")
       end
 
       # Files config.i18n.load_path adds, from literal paths and globs under the app root.
@@ -377,7 +399,7 @@ module RailsAiContext
       # every locale YAML resident trades an i18n-heavy app's CPU spike for a
       # memory one.
       def locale_index
-        @locale_index ||= locale_file_paths.to_h { |path| [ path, index_locale_file(path) ] }
+        @locale_index ||= RunCache.fetch([ :i18n_locale_index, root ]) { locale_file_paths.to_h { |path| [ path, index_locale_file(path) ] } }
       end
 
       BACKEND_SETTINGS = [ %w[i18n plural], %w[i18n transliterate] ].freeze

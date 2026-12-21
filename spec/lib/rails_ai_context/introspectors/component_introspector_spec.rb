@@ -119,12 +119,6 @@ RSpec.describe RailsAiContext::Introspectors::ComponentIntrospector do
     end
   end
 
-  # Every app of any size puts a class or two of its own between a component
-  # and ViewComponent::Base, and one level of name compare typed all of them
-  # "unknown" - on one app 156 of 559.
-  # Every other kind of code is read under an in-repo engine; components were
-  # read from the root tree only, so 398 of one app's 559 were invisible and
-  # asking for one by name answered not found.
   # An app can keep 93 previews under lookbook/previews, set in an
   # initializer; reading only the default directories answered "With
   # previews: 0".
@@ -304,6 +298,9 @@ RSpec.describe RailsAiContext::Introspectors::ComponentIntrospector do
     end
   end
 
+  # Every other kind of code is read under an in-repo engine; components were
+  # read from the root tree only, so 398 of one app's 559 were invisible and
+  # asking for one by name answered not found.
   describe "an app whose engines hold components" do
     it "reads components from every app tree, typed the same way" do
       Dir.mktmpdir do |dir|
@@ -337,6 +334,9 @@ RSpec.describe RailsAiContext::Introspectors::ComponentIntrospector do
     end
   end
 
+  # Every app of any size puts a class or two of its own between a component
+  # and ViewComponent::Base, and one level of name compare typed all of them
+  # "unknown" - on one app 156 of 559.
   describe "an app whose components descend through its own base classes" do
     def components(&build)
       Dir.mktmpdir do |dir|
@@ -393,6 +393,31 @@ RSpec.describe RailsAiContext::Introspectors::ComponentIntrospector do
       item = result[:components].find { |c| c[:file].end_with?("list_component/item.rb") }
       expect(item[:name]).to eq("Common::ListComponent::Item")
       expect(item[:type]).to eq(:view_component)
+    end
+
+    it "reads props from the component's own initialize, not a nested class's" do
+      result = components do |dir|
+        File.write(File.join(dir, "list_component.rb"), <<~RUBY)
+          class ListComponent < ViewComponent::Base
+            class Row
+              def initialize(label:)
+                @label = label
+              end
+            end
+
+            Cell = Struct.new(:value) do
+              def initialize(value:) = super
+            end
+
+            def initialize(items:, compact: false)
+              @items = items
+            end
+          end
+        RUBY
+      end
+
+      list = result[:components].find { |c| c[:name] == "ListComponent" }
+      expect(list[:props].map { |p| p[:name] }).to eq(%w[items compact])
     end
 
     it "counts what it could not place, so the buckets add up to the total" do

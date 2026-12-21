@@ -43,10 +43,11 @@ RSpec.describe RailsAiContext::Introspectors::SideEffects do
     expect(effects("# record.save!\nx = \"order.destroy\"\nupdate(attrs)\nsave")).to eq([])
   end
 
+  # update, delete and update_attribute count only on a known record, so each line needs its holder tracked.
   it "counts a write through an association chain, a namespaced model and a block over records" do
-    source = "Order.find(id).items.create(a: 1)\nBilling::Invoice.where(x: 1).update_all(y: 2)\nInvoice.find_each { |inv| inv.touch }\n" \
-             "@order ||= Order.find(id)\n@order.destroy\nspare = cached || Order.new\nspare.save\n"
-    expect(effects(source)).to eq([ "database write (create, destroy, save, touch, update_all)" ])
+    source = "Order.find(id).items.create(a: 1)\nBilling::Invoice.where(x: 1).update_all(y: 2)\nInvoice.find_each { |inv| inv.update(a: 1) }\n" \
+             "@order ||= Order.find(id)\n@order.delete\nspare = cached || Order.new\nspare.update_attribute(:a, 1)\n"
+    expect(effects(source)).to eq([ "database write (create, delete, update, update_all, update_attribute)" ])
   end
 
   it "takes a value derived from a model for no record, and a call chain only through methods that return records" do
@@ -84,6 +85,25 @@ RSpec.describe RailsAiContext::Introspectors::SideEffects do
     expect(effects("connection.execute(\"SELECT 1\")\nclient.execute(sql)\nclient.insert(row)")).to eq([])
   end
 
+  it "counts raw SQL that reads first and writes inside as a database write" do
+    [ "WITH d AS (DELETE FROM users RETURNING id) SELECT count(*) FROM d", "SELECT * INTO archive FROM users",
+      "EXPLAIN ANALYZE DELETE FROM users", "EXPLAIN (ANALYZE, VERBOSE) DELETE FROM users", "EXPLAIN (VERBOSE, ANALYZE on) DELETE FROM users",
+      "EXPLAIN ANALYSE DELETE FROM users", "EXPLAIN (ANALYSE) DELETE FROM users", "SELECT 1; DELETE FROM users", "SELECT 'a;b' FROM users; UPDATE users SET name = 'x'" ].each do |sql|
+      expect(effects("connection.execute(\"#{sql}\")")).to eq([ "database write (execute)" ]), sql
+    end
+    expect(effects("connection.execute(\"WITH r AS (SELECT id FROM users) SELECT count(*) FROM r\")")).to eq([])
+  end
+
+  it "reads a keyword inside a quoted span or a comment, and a plan without ANALYZE, as no write" do
+    [ "SELECT id FROM events WHERE kind = 'delete'", "SELECT id FROM events WHERE note LIKE '%drop%'",
+      "SELECT id -- skip rows we update later\\nFROM events", "SELECT id /* update */ FROM events",
+      "SELECT $$delete$$, \\\"update\\\" FROM events", "SELECT 'it''s set' FROM events;",
+      "EXPLAIN DELETE FROM users", "EXPLAIN (VERBOSE) DELETE FROM users", "EXPLAIN (ANALYZE false) DELETE FROM users",
+      "EXPLAIN (ANALYSE off) DELETE FROM users" ].each do |sql|
+      expect(effects("connection.execute(\"#{sql}\")")).to eq([]), sql
+    end
+  end
+
   it "takes Rails' own non-record objects and cache or Redis clients for no record, whatever they are called on" do
     [ "session.destroy", "cookies.delete(:a)", "flash.touch", "Rails.cache.increment!(:a)", "cache.save", "Shared.cache.touch", "REDIS.touch(:k)",
       "redis.destroy", "@redis.save", "$redis.touch", "page_cache.touch" ].each do |line|
@@ -111,6 +131,24 @@ RSpec.describe RailsAiContext::Introspectors::SideEffects do
     expect(effects("def perform(order, invoice: nil)\n  order.update(a: 1)\n  invoice.delete\n  thing.create(a: 1)\nend"))
       .to eq([ "database write (delete, update)" ])
     expect(effects("def perform((a, b), order = nil)\n  a.update(a: 1)\nend")).to eq([])
+  end
+
+  it "reads a block written with a numbered or an it parameter without raising" do
+    expect(effects("def perform\n  [1].map { _1 }\n  Order.all.each { it.to_s }\n  Order.first.save\nend\n")).to eq([ "database write (save)" ])
+  end
+
+  it "reads a write through a numbered or an it block parameter over records" do
+    expect(effects("def perform(ids)\n  Order.where(id: ids).each { _1.update(name: 1) }\nend\n")).to eq([ "database write (update)" ])
+    expect(effects("def perform(ids)\n  Order.where(id: ids).each { it.destroy }\nend\n")).to eq([ "database write (destroy)" ])
+    expect(effects("def perform(ids)\n  ids.each { it.update(name: 1) }\n  [1].each { _1.update(name: 2) }\nend\n")).to eq([])
+  end
+
+  it "scopes a block parameter to its own block, as Ruby does" do
+    expect(effects("def perform(rows)\n  Order.where(state: 1).each { it.touch }\n  rows.each { it.delete(:id) }\nend\n")).to eq([ "database write (touch)" ])
+    expect(effects("def perform(rows)\n  Order.where(state: 1).each { _1.touch }\n  rows.each { _1.update(a: 1) }\nend\n")).to eq([ "database write (touch)" ])
+    expect(effects("def perform(rows)\n  Order.all.each { |o| o.touch }\n  rows.each { |o| o.delete(:id) }\nend\n")).to eq([ "database write (touch)" ])
+    expect(effects("def perform(rows)\n  Order.all.each { |o| rows.each { o.update(a: 1) } }\nend\n")).to eq([ "database write (update)" ])
+    expect(effects("def perform\n  Order.all.each { x = it; x.update(a: 1) }\nend\n")).to eq([ "database write (update)" ])
   end
 
   it "reads a source with bytes that are not UTF-8 without raising" do

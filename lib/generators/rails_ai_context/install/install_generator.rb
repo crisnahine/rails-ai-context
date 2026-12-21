@@ -2,10 +2,8 @@
 
 require "fileutils"
 require "pathname"
-require "json"
 require "open3"
 require "ripper"
-require "shellwords"
 require "thor/line_editor"
 
 # Thor's interactive `ask` reads the line through Reline once the `readline`
@@ -133,7 +131,7 @@ module RailsAiContext
             # config.ai_tools = %i[claude cursor copilot opencode codex]  # default: all
 
             # Tool invocation mode:
-            #   :mcp - MCP primary + CLI fallback (default, requires `rails ai:serve`)
+            #   :mcp - MCP primary + CLI fallback (default; each AI tool starts the server from its MCP config)
             #   :cli - CLI only (no MCP server needed, uses `rails 'ai:tool[NAME]'`)
             # config.tool_mode = :mcp
 
@@ -191,7 +189,8 @@ module RailsAiContext
             # Max characters for any single tool response (safety net)
             # config.max_tool_response_chars = 200_000
 
-            # Live reload: auto-invalidate MCP tool caches on file changes
+            # Live reload: tell connected clients when files change, so they re-query.
+            # Answers follow edits either way: each tool call checks the files first.
             #   :auto - enable if `listen` gem is available (default)
             #   true  - enable, raise if `listen` gem is missing
             #   false - disable entirely
@@ -209,8 +208,7 @@ module RailsAiContext
             # config.max_test_file_size = 1_000_000    # Test file read (1MB)
             # config.max_schema_file_size = 10_000_000 # schema.rb parse (10MB)
             # config.max_view_total_size = 10_000_000  # Doctor view-size threshold (10MB)
-            # config.max_view_file_size = 1_000_000    # Accepted and stored; no check reads it (1MB)
-            # config.max_search_results = 200          # Max search results per call
+            # config.max_search_results = 200          # Max lines a search emits, context included
             # config.max_validate_files = 50           # Max files per validate call
         SECTION
         "Extensibility" => <<~SECTION,
@@ -380,38 +378,20 @@ module RailsAiContext
       end
 
       def create_new_initializer(path)
-        # Always write uncommented so re-install can detect previous selection
-        tools_line = build_ai_tools_line
-
-        tool_mode_line = build_tool_mode_line
-
         content = "# frozen_string_literal: true\n\nRailsAiContext.configure do |config|\n"
 
-        # AI Tools section gets dynamic values from user selection
-        content += <<~SECTION
-            # ── AI Tools ──────────────────────────────────────────────────────
-            # Which AI tools to generate context files for (selected during install)
-            # Run `rails generate rails_ai_context:install` to change selection
-          #{tools_line}
-
-            # Tool invocation mode:
-            #   :mcp - MCP primary + CLI fallback (default, requires `rails ai:serve`)
-            #   :cli - CLI only (no MCP server needed, uses `rails 'ai:tool[NAME]'`)
-          #{tool_mode_line}
-          #{build_context_files_line}
-
-        SECTION
-
-        # All remaining sections use defaults (commented out). They go through
-        # the same reindent the update path uses: the AI Tools section above
-        # carries the configure body's indent and these are written flush, so
-        # appending them raw left the file with two indents, and the guard wrap
-        # preserved the gap by indenting both equally. One blank line between
-        # sections and none before `end`, as the app's Rubocop wants it.
-        sections = CONFIG_SECTIONS.except("AI Tools") # already added with dynamic values
-        content += sections.values.map { |section_content| reindent_section_content(section_content, content) }.join("\n")
-
+        # Every section from CONFIG_SECTIONS, AI Tools too, so a fresh install
+        # and a re-install write the same text. They go through the same
+        # reindent the update path uses. One blank line between sections and
+        # none before `end`, as the app's Rubocop wants it.
+        content += CONFIG_SECTIONS.values.map { |section_content| reindent_section_content(section_content, content) }.join("\n")
         content += "end\n"
+
+        # The selection lines are made live, as the update path does, so a
+        # re-install can detect the previous selection.
+        content, = update_config_line(content, :ai_tools, @selected_formats)
+        content, = update_config_line(content, :tool_mode, tool_mode)
+        content, = update_config_line(content, :context_files, context_files?)
         content, = ensure_initializer_guard(content)
 
         create_file path, content
@@ -573,21 +553,6 @@ module RailsAiContext
 
       def indent_content(content)
         content.lines.map { |line| line == "\n" ? line : "  #{line}" }.join
-      end
-
-      # The three selection lines, at the configure body's indent. Always
-      # written uncommented, so a re-run reads the same answers the last one
-      # recorded.
-      def build_ai_tools_line
-        "  #{RailsAiContext::Install::SelectionRecord.config_line(:ai_tools, @selected_formats)}"
-      end
-
-      def build_tool_mode_line
-        "  #{RailsAiContext::Install::SelectionRecord.config_line(:tool_mode, tool_mode)}"
-      end
-
-      def build_context_files_line
-        "  #{RailsAiContext::Install::SelectionRecord.config_line(:context_files, context_files?)}"
       end
 
       def tool_mode
@@ -813,7 +778,7 @@ module RailsAiContext
         say "Your setup:", :yellow
         RailsAiContext::Install::AiTool.all.each do |tool|
           next unless @selected_formats.include?(tool.key)
-          files = context_files? ? tool.files_label(mcp: tool_mode == :mcp) : "MCP config only"
+          files = context_files? ? tool.files : "MCP config only"
           plugin = @plugin_off ? "the rails-ai-context plugin (off here: see below)" : "the rails-ai-context plugin"
           files = context_files? ? "#{plugin}; #{files}" : plugin if Array(@held).include?(tool.key)
           say "  ✅ #{tool.name.ljust(16)} -> #{files}"

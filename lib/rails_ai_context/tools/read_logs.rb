@@ -211,8 +211,9 @@ module RailsAiContext
         /\b(?:level|severity)=(#{SEVERITY})\b/io
       )
 
-      # semantic_logger writes the first letter of its level; trace sits below debug.
-      LEVEL_ALIASES = { "WARNING" => "WARN", "T" => "DEBUG", "D" => "DEBUG", "I" => "INFO", "W" => "WARN", "E" => "ERROR", "F" => "FATAL" }.freeze
+      # semantic_logger writes the first letter of its level (its JSON the whole
+      # word); trace sits below debug.
+      LEVEL_ALIASES = { "WARNING" => "WARN", "TRACE" => "DEBUG", "T" => "DEBUG", "D" => "DEBUG", "I" => "INFO", "W" => "WARN", "E" => "ERROR", "F" => "FATAL" }.freeze
       ANSI_COLOR = /\e\[[\d;]*m/
       BACKTRACE_FRAME = /\S:\d+:in /
 
@@ -225,15 +226,15 @@ module RailsAiContext
       end
 
       private_class_method def self.extract_level(line, format)
-        case format
+        level = case format
         when :json
-          match = line.match(/"(?:level|severity|lvl)"\s*:\s*"(\w+)"/i)
-          match[1].upcase if match
+          line.match(/"(?:level|severity|lvl)"\s*:\s*"(\w+)"/i)&.[](1)
         when :standard
-          match = line.gsub(ANSI_COLOR, "").match(SEVERITY_FIELD)
-          level = match&.captures&.compact&.first&.upcase
-          LEVEL_ALIASES.fetch(level, level)
-        end
+          line.gsub(ANSI_COLOR, "").match(SEVERITY_FIELD)&.captures&.compact&.first
+        end&.upcase
+        # One alias table for both formats: a word outside LEVEL_HIERARCHY
+        # ranks as FATAL in filter_by_level.
+        LEVEL_ALIASES.fetch(level, level)
       end
 
       private_class_method def self.filter_by_level(lines, min_level, format)

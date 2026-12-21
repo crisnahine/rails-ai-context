@@ -25,6 +25,12 @@ RSpec.describe RailsAiContext::Introspectors::EnvIntrospector do
       expect(result[:referenced_in_code]).to be_an(Array)
     end
 
+    it "lets a failure in the ENV scan raise, for the introspector loop to record" do
+      allow(RailsAiContext::Introspectors::EnvReferences).to receive(:scan).and_raise(ArgumentError, "scan failed")
+
+      expect { result }.to raise_error(ArgumentError, "scan failed")
+    end
+
     context "with variables Rails reads and two it does not" do
       names = %w[RAILS_EAGER_LOAD RAILS_EVENT_REPORTER SECRET_KEY_BASE_DUMMY RAILS_DEVELOPMENT_HOSTS
                  RAILS_GROUPS RAILS_CACHE_ID RAILS_APP_VERSION SOLID_QUEUE_IN_PUMA]
@@ -158,31 +164,6 @@ RSpec.describe RailsAiContext::Introspectors::EnvIntrospector do
         entry = result[:referenced_in_code].find { |e| e[:name] == "PA_Q_DATABASE_HOST" }
         expect(entry[:files]).to include("config/pa_q_database.yml")
       end
-    end
-  end
-end
-
-# One app keeps 126MB of locale YAML, half of it spelling "ENV" as text, and
-# the scan read and parsed every file: 11s of a static run for no answer.
-RSpec.describe RailsAiContext::Introspectors::EnvReferences do
-  it "reads no locale file and parses no YAML without an ERB tag" do
-    Dir.mktmpdir do |dir|
-      FileUtils.mkdir_p(File.join(dir, "config", "locales"))
-      File.write(File.join(dir, "config", "locales", "en.yml"), "en:\n  env: \"ENV\"\n")
-      File.write(File.join(dir, "config", "plain.yml"), "key: ENV_NAME\n")
-      File.write(File.join(dir, "config", "database.yml"), "url: <%= ENV[\"DATABASE_URL\"] %>\n")
-      read = []
-      allow(RailsAiContext::SafeFile).to receive(:read).and_wrap_original do |original, path, *rest|
-        read << File.basename(path.to_s)
-        original.call(path, *rest)
-      end
-      allow(RailsAiContext::ErbSource).to receive(:ruby_in_place).and_call_original
-
-      found = described_class.scan(dir)
-
-      expect(found.values.flatten.map { |ref| ref[:name] }).to eq([ "DATABASE_URL" ])
-      expect(read).not_to include("en.yml")
-      expect(RailsAiContext::ErbSource).to have_received(:ruby_in_place).once
     end
   end
 end

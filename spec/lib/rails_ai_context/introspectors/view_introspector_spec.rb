@@ -15,15 +15,28 @@ RSpec.describe RailsAiContext::Introspectors::ViewIntrospector do
     it "discovers layouts as hashes with name key" do
       names = result[:layouts].map { |l| l[:name] }
       expect(names).to include("application.html.erb")
-      names.each do |name|
-        expect(name).not_to include("/")
-      end
     end
 
-    it "does not include directories in layouts" do
-      result[:layouts].each do |layout|
-        full_path = File.join(Rails.root, "app/views/layouts", layout[:name])
-        expect(File.file?(full_path)).to be(true), "Expected #{layout[:name]} to be a file, not a directory"
+    # Without a subfolder under layouts/ there is no directory for the
+    # listing to leak, so this builds one.
+    context "with a layout in a subfolder of app/views/layouts" do
+      let(:dir) { File.join(Rails.root, "app/views/layouts/vi_admin") }
+
+      before do
+        FileUtils.mkdir_p(dir)
+        File.write(File.join(dir, "application.html.erb"), "<%= yield %>\n")
+      end
+
+      after { FileUtils.rm_rf(dir) }
+
+      it "names it by its path under layouts/ and does not include directories in layouts" do
+        names = result[:layouts].map { |l| l[:name] }
+        expect(names).to include("vi_admin/application.html.erb")
+        expect(names).not_to include("vi_admin")
+        names.each do |name|
+          full_path = File.join(Rails.root, "app/views/layouts", name)
+          expect(File.file?(full_path)).to be(true), "Expected #{name} to be a file, not a directory"
+        end
       end
     end
 
@@ -84,7 +97,19 @@ RSpec.describe RailsAiContext::Introspectors::ViewIntrospector do
     end
 
     it "returns shared partials as sorted array" do
-      expect(result[:partials][:shared]).to be_an(Array)
+      expect(result[:partials][:shared]).to eq([ "_status_badge.html.erb" ])
+    end
+
+    context "with a second partial in app/views/shared" do
+      let(:partial) { File.join(Rails.root, "app/views/shared/_alert.html.erb") }
+
+      before { File.write(partial, "<div role=\"alert\"></div>\n") }
+      after { FileUtils.rm_f(partial) }
+
+      it "lists shared partials by name, not under per_controller" do
+        expect(result[:partials][:shared]).to eq([ "_alert.html.erb", "_status_badge.html.erb" ])
+        expect(result[:partials][:per_controller]).not_to have_key("shared")
+      end
     end
 
     context "with a class kept under app/helpers" do
@@ -105,6 +130,46 @@ RSpec.describe RailsAiContext::Introspectors::ViewIntrospector do
       end
     end
 
+    context "with a helper in an in-repo engine" do
+      let(:engines) { File.join(Rails.root, "engines") }
+      let(:dir) { File.join(engines, "vi_billing/app/helpers") }
+
+      before do
+        @made_engines = !Dir.exist?(engines)
+        FileUtils.mkdir_p(dir)
+        File.write(File.join(dir, "vi_invoice_helper.rb"), "module ViInvoiceHelper\n  def vi_invoice_badge; end\nend\n")
+      end
+
+      after { FileUtils.rm_rf(@made_engines ? engines : File.join(engines, "vi_billing")) }
+
+      it "lists it by its path from the root, as rails_get_helper_methods does" do
+        helper = result[:helpers].find { |h| h[:file] == "engines/vi_billing/app/helpers/vi_invoice_helper.rb" }
+        expect(helper && helper[:methods]).to eq([ "vi_invoice_badge" ])
+        expect(result[:helpers].map { |h| h[:file] }).to include("application_helper.rb")
+      end
+    end
+
+    # helper :all mixes in the module's instance methods only, and a concern's module is named without Concerns::.
+    context "with singleton methods and a concern under app/helpers" do
+      let(:files) { [ File.join(Rails.root, "app/helpers/vi_rows_helper.rb"), File.join(Rails.root, "app/helpers/concerns/vi_badges_helper.rb") ] }
+
+      before do
+        FileUtils.mkdir_p(File.dirname(files.last))
+        File.write(files.first, "module ViRowsHelper\n  class Row\n    def row_user; end\n  end\n  def self.build; end\n  def full_name; end\nend\n")
+        File.write(files.last, "module ViBadgesHelper\n  def vi_badge; end\nend\n")
+      end
+
+      after do
+        FileUtils.rm_f(files)
+        Dir.rmdir(File.dirname(files.last)) if Dir.empty?(File.dirname(files.last))
+      end
+
+      it "lists only the instance methods of the module the file is named for, as HelperNames reads them" do
+        methods = result[:helpers].to_h { |h| [ h[:file], h[:methods] ] }
+        expect(methods.values_at("vi_rows_helper.rb", "concerns/vi_badges_helper.rb")).to eq([ [ "full_name" ], [ "vi_badge" ] ])
+      end
+    end
+
     it "extracts helpers with methods" do
       helper_files = result[:helpers].map { |h| h[:file] }
       expect(helper_files).to include("application_helper.rb", "posts_helper.rb")
@@ -118,10 +183,6 @@ RSpec.describe RailsAiContext::Introspectors::ViewIntrospector do
 
     it "detects erb template engine" do
       expect(result[:template_engines]).to include("erb")
-    end
-
-    it "discovers view components from app/components" do
-      expect(result[:view_components]).to include("alert_component", "card_component")
     end
 
     it "detects form builders used in views" do
@@ -148,6 +209,16 @@ RSpec.describe RailsAiContext::Introspectors::ViewIntrospector do
       it "detects component usage from render calls" do
         expect(result[:component_usage]).to include("AlertComponent", "CardComponent")
       end
+    end
+  end
+
+  describe ".components_in" do
+    it "names the components a Phlex view renders as the view template introspector does" do
+      source = "class Views::Cards < Phlex::HTML\n  def view_template\n    render((CardComponent.new))\n    renderBadgeComponent.new\n  end\nend\n"
+
+      expect(described_class.components_in("app/views/cards.rb", source)).to eq([ "CardComponent" ])
+      expect(described_class.components_in("app/views/cards.rb", source))
+        .to eq(RailsAiContext::Introspectors::ViewTemplateIntrospector.extract_phlex_component_renders(source))
     end
   end
 

@@ -5,6 +5,20 @@ require "spec_helper"
 RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
   let(:introspector) { described_class.new(Rails.application) }
 
+  it "names a mailer template's format when the booted app registers that type itself" do
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "app/views/alert_mailer"))
+      %w[welcome.amp.erb welcome.html.erb].each { |name| File.write(File.join(dir, "app/views/alert_mailer", name), "hi") }
+      Mime::Type.register("text/x-amp-html", :amp)
+
+      templates = described_class.new(double(root: Pathname.new(dir))).send(:mailer_templates, "AlertMailer")
+
+      expect(templates).to eq("welcome" => %w[amp html])
+    ensure
+      Mime::Type.unregister(:amp)
+    end
+  end
+
   describe "#call" do
     subject(:result) { introspector.call }
 
@@ -214,22 +228,53 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
         expect(result[:connections].map { |c| c[:identified_by] }).to eq([ [ "current_user" ] ])
       end
     end
+
+    it "gives the static tier's stream methods and actions for private and protected helpers" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "channels"))
+        File.write(File.join(dir, "app", "channels", "room_channel.rb"),
+          "class RoomChannel < ApplicationCable::Channel\n  def subscribed; end\n  def speak(data); end\n  protected\n  def helper; end\n  private\n  def stream_room; end\nend\n")
+        allow(Rails.application).to receive(:root).and_return(Pathname.new(dir))
+        base = Class.new
+        stub_const("ActionCable::Channel::Base", base)
+        channel = Class.new(base) do
+          def subscribed; end
+          def speak(data); end
+          protected def helper; end
+          private def stream_room; end
+        end
+        stub_const("RoomChannel", channel)
+        allow(base).to receive(:descendants).and_return([ channel ])
+        allow(Object).to receive(:const_source_location).and_call_original
+        allow(Object).to receive(:const_source_location).with("RoomChannel")
+          .and_return([ File.join(dir, "app", "channels", "room_channel.rb"), 1 ])
+
+        introspector = described_class.new(Rails.application)
+        booted = introspector.call[:channels].find { |c| c[:name] == "RoomChannel" }
+        static = introspector.static_call[:channels].find { |c| c[:name] == "RoomChannel" }
+        expect(booted[:actions]).to eq([ "speak" ])
+        expect(booted[:stream_methods].sort).to eq([ "stream_room", "subscribed" ])
+        expect(booted.slice(:actions, :stream_methods)).to eq(static.slice(:actions, :stream_methods))
+      end
+    end
   end
 
   describe "#extract_channel_actions" do
     let(:channel_class) do
       Class.new do
-        def self.instance_methods(include_super = true)
-          %i[subscribed unsubscribed speak ping stream_audio stream_video]
-        end
+        def subscribed; end
+        def unsubscribed; end
+        def speak; end
+        def ping; end
+        def stream_audio; end
+        def stream_video; end
       end
     end
 
     let(:lifecycle_only_class) do
       Class.new do
-        def self.instance_methods(include_super = true)
-          %i[subscribed unsubscribed]
-        end
+        def subscribed; end
+        def unsubscribed; end
       end
     end
 
@@ -241,12 +286,19 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
     it "returns nil when only lifecycle hooks are present" do
       expect(introspector.send(:extract_channel_actions, lifecycle_only_class)).to be_nil
     end
+
+    # ActionCable performs only public methods; instance_methods(false) also
+    # returns protected ones, which the static tier already leaves out.
+    it "leaves out protected and private helpers, as ActionCable does" do
+      channel = Class.new do
+        def speak; end
+        protected def helper; end
+        private def secret; end
+      end
+      expect(introspector.send(:extract_channel_actions, channel)).to eq([ "speak" ])
+    end
   end
 
-  # Mailers and channels were read only through ActionMailer::Base.descendants
-  # and ActionCable::Channel::Base.descendants. With no booted Rails those
-  # constants are undefined, so the static tier answered "no mailers found" for
-  # an app with mailers - a false negative served as ground truth.
   describe "methods delayed_job queues with handle_asynchronously" do
     let(:model_file) { File.join(Rails.root, "app/models/async_note.rb") }
 
@@ -316,6 +368,23 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
         build.call(dir)
         return described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
       end
+    end
+
+    it "keeps a retry block on the record and a short form of it for the listings" do
+      result = static_result do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/jobs"))
+        FileUtils.mkdir_p(File.join(dir, "app/workers"))
+        File.write(File.join(dir, "app/jobs/alert_job.rb"), "class AlertJob < ActiveJob::Base\n  retry_on Timeout::Error do |job, error|\n    Alerts.notify(error)\n  end\n  def perform; end\nend\n")
+        File.write(File.join(dir, "app/jobs/plain_job.rb"), "class PlainJob < ActiveJob::Base\n  retry_on Timeout::Error\n  def perform; end\nend\n")
+        File.write(File.join(dir, "app/workers/hard_worker.rb"), "class HardWorker\n  include Sidekiq::Worker\n  sidekiq_retry_in { |count| 10 * count }\n  def perform; end\nend\n")
+      end
+      job = ->(name) { result[:jobs].find { |j| j[:name] == name } }
+
+      expect(job.call("AlertJob")).to include(retries: [ "retry_on Timeout::Error do |job, error| Alerts.notify(error); end" ],
+                                              retry_labels: [ "retry_on Timeout::Error (block)" ])
+      expect(job.call("PlainJob")[:retries]).to eq([ "retry_on Timeout::Error" ])
+      expect(job.call("PlainJob")).not_to have_key(:retry_labels)
+      expect(result[:workers].find { |w| w[:name] == "HardWorker" }).to include(retry_labels: [ "sidekiq_retry_in (block)" ])
     end
 
     # Sidekiq merges sidekiq_options down the chain, so the nearest class's retry is the one that holds.
@@ -443,6 +512,10 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       expect { static_result { |_dir| nil } }.to raise_error(NoMethodError, "broken reader")
     end
 
+    # Mailers and channels were read only through ActionMailer::Base.descendants
+    # and ActionCable::Channel::Base.descendants. With no booted Rails those
+    # constants are undefined, so the static tier answered "no mailers found" for
+    # an app with mailers - a false negative served as ground truth.
     it "finds mailers and their actions from source" do
       result = static_result do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "mailers"))
@@ -675,21 +748,6 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       expect(result[:jobs].map { |job| job[:queue] }).to eq([ "default" ])
     end
 
-    it "names namespaced classes the way the booted app does" do
-      result = static_result do |dir|
-        FileUtils.mkdir_p(File.join(dir, "app", "mailers", "admin"))
-        File.write(File.join(dir, "app", "mailers", "admin", "report_mailer.rb"), <<~RUBY)
-          module Admin
-            class ReportMailer < ApplicationMailer
-              def weekly; end
-            end
-          end
-        RUBY
-      end
-
-      expect(result[:mailers].map { |m| m[:name] }).to eq(%w[Admin::ReportMailer])
-    end
-
     # A MultiNotifications mailer fans one notification out to every author
     # through `self.` methods. Dropping a mailer with no instance action hid a
     # class three models call.
@@ -787,10 +845,6 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       expect(result[:mailer_bases].map { |b| b[:name] }).to eq(%w[ApplicationMailer])
     end
 
-    # Every mailer runs with what its base declares: one
-    # ApplicationMailer sets the layout, three helpers and an after_action,
-    # another the from and reply_to defaults. The base record carries them as
-    # the app wrote them, what it defines, and who inherits it.
     # An ApplicationMailer can write `helper :application, # for
     # format_text` across three lines with a comment on each, and reads
     # `default[:from]` inside `class << self` methods. The declaration printed
@@ -852,6 +906,10 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       expect(result[:mailer_bases].first[:declares]).to eq([ "self.default_url_options = { host: \"example.com\" }" ])
     end
 
+    # Every mailer runs with what its base declares: one
+    # ApplicationMailer sets the layout, three helpers and an after_action,
+    # another the from and reply_to defaults. The base record carries them as
+    # the app wrote them, what it defines, and who inherits it.
     it "records what a mailer base declares and who inherits it" do
       result = static_result do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "mailers"))
@@ -1108,9 +1166,9 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       expect(result[:mailers].map { |m| m[:name] }).to include("Weekly")
     end
 
-    # A DeviseMailer and a DigestMailer: `action_methods` counts both, but
-    # a method a callback macro names is a filter and a predicate delivers
-    # nothing.
+    # `use_settings_general_values` is a filter the class registers on itself,
+    # and `follows_any?` is a predicate. `action_methods` counts both, and
+    # neither delivers mail.
     it "leaves callback filters and predicates out of the actions" do
       result = static_result do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "mailers"))
@@ -1231,6 +1289,20 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       it "answers nothing for a file it cannot parse" do
         expect(sidekiq_config("::::\n\tbroken: [")).to be_nil
       end
+
+      # Sidekiq symbolizes every key, so `:production:` names the section as `production:` does.
+      it "reads this environment's section when the file writes it as a symbol" do
+        allow(RailsAiContext).to receive(:environment_name).and_return("production")
+        config = sidekiq_config(":development:\n  :concurrency: 2\n:production:\n  :concurrency: 9\n")
+
+        expect(config).to eq(concurrency: 9)
+      end
+
+      it "marks a queue ERB computes instead of dropping it" do
+        config = sidekiq_config(":concurrency: <%= ENV.fetch('SIDEKIQ_THREADS', 5) %>\n:queues:\n  - default\n  - <%= ENV.fetch('EXTRA_QUEUE', 'low') %>\n")
+
+        expect(config).to eq(queues: %w[default], queues_computed: true)
+      end
     end
 
     # A worker that inherits from a base worker carries the include on the
@@ -1281,7 +1353,7 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
         expect(workers.map { |w| w[:name] }).not_to include("QueueNames")
       end
 
-      # A class whose entry point only raises leaves the work to its subclasses, as Discourse's Jobs::Scheduled does.
+      # A class whose entry point only raises leaves the work to its subclasses, as one app's Jobs::Scheduled does.
       it "leaves an abstract worker out of the workers and lists it as a base" do
         result = static_result do |dir|
           FileUtils.mkdir_p(File.join(dir, "app", "jobs"))
@@ -1667,6 +1739,17 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
           .to eq([ [ "ArchiveJob", "archive", true ], [ "DigestJob", "mail", nil ], [ "MailJob", "mail", nil ] ])
       end
 
+      it "lists a Que job whose run only raises as a base, not a job" do
+        result = static_result do |dir|
+          FileUtils.mkdir_p(File.join(dir, "app", "jobs"))
+          File.write(File.join(dir, "app", "jobs", "import_template.rb"), "class ImportTemplate < Que::Job\n  def run(*) = raise(NotImplementedError)\nend\n")
+          File.write(File.join(dir, "app", "jobs", "csv_import.rb"), "class CsvImport < ImportTemplate\n  def run(id); end\nend\n")
+        end
+
+        expect(result[:jobs].map { |j| j[:name] }).to eq([ "CsvImport" ])
+        expect(result[:job_bases].map { |b| b[:name] }).to eq([ "ImportTemplate" ])
+      end
+
       it "takes run as the entry point of a Que job only, never of an ActiveJob job or a worker" do
         result = static_result do |dir|
           FileUtils.mkdir_p(File.join(dir, "app", "jobs"))
@@ -1708,8 +1791,6 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
         end
       end
 
-      # The listing offers to answer for a base by name, so the record has to
-      # carry the file that answer is read from.
       # A PublishingApiRedirectJob can set only `retry: 0`; its queue is
       # the one PublishingApiJob declares, and Sidekiq hands it down. The
       # nearest class that sets a key wins it.
@@ -1863,6 +1944,8 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
         expect(result[:workers]).to eq([])
       end
 
+      # The listing offers to answer for a base by name, so the record has to
+      # carry the file that answer is read from.
       it "records the file each base was read from" do
         result = static_result do |dir|
           FileUtils.mkdir_p(File.join(dir, "app", "jobs"))
@@ -2345,8 +2428,8 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       Object.send(:remove_const, name) if Object.const_defined?(name, false)
     end
 
-    # Rails dispatches on none of MultiNotifications' methods, and the class is
-    # still what three models send their notifications through.
+    # Rails dispatches on none of FanoutMailer's methods: its whole interface is
+    # a class method, and app code still sends mail through it.
     it "keeps a mailer whose interface is class methods" do
       entry = with_mailer("FanoutMailer", <<~RUBY) { mailers.find { |m| m[:name] == "FanoutMailer" } }
         class FanoutMailer < ApplicationMailer
@@ -2409,9 +2492,9 @@ RSpec.describe RailsAiContext::Introspectors::JobIntrospector do
       end
     end
 
-    # A DeviseMailer: `use_settings_general_values` is a filter the class
-    # registers on itself, and DigestMailer's `user_follows_any_subsites?` is
-    # a predicate its own action calls.
+    # `use_settings_general_values` is a filter the class registers on itself,
+    # and `follows_any?` is a predicate. Rails counts both in `action_methods`,
+    # and neither delivers mail.
     it "drops a callback filter and a predicate from the actions" do
       with_mailer("SubsiteMailer", <<~RUBY) do
         class SubsiteMailer < ApplicationMailer

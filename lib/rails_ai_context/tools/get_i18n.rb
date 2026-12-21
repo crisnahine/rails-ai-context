@@ -5,28 +5,14 @@ module RailsAiContext
     class GetI18n < BaseTool
       tool_name "rails_get_i18n"
       section_renderer!
-      description "Get I18n setup: default/available locales, backend, locale files with key counts, per-locale coverage vs the default locale, and fallbacks. " \
-        "Use when: adding translations, checking locale coverage before shipping, or finding which file defines a locale. " \
-        "Filter with locale:\"fr\". Omit for the full picture."
 
       input_schema(
         properties: {
-          locale: {
-            type: "string",
-            description: "Show only this locale's files and coverage (e.g. \"fr\"). Default: all locales."
-          },
-          offset: {
-            type: "integer",
-            description: "Skip this many locale files for pagination. Default: 0."
-          },
-          limit: {
-            type: "integer",
-            description: "Max locale files to return. Default: 50."
-          }
+          locale: { type: "string" },
+          offset: { type: "integer" },
+          limit: { type: "integer" }
         }
       )
-
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
       def self.call(locale: nil, offset: 0, limit: nil, server_context: nil)
         fetch_section(:i18n, subject: "I18n introspection") do |i18n|
@@ -70,7 +56,7 @@ module RailsAiContext
           # They are summarised as a group rather than listed - and rows for
           # them still exist, so asking for one by name answers with numbers.
           untranslated = i18n[:locales_without_translations] || []
-          grouped = untranslated.map { |u| (u.is_a?(Hash) ? u[:locale] : u).to_s }.to_set
+          grouped = untranslated.to_set { |u| u[:locale].to_s }
 
           coverage = i18n[:locale_coverage] || {}
           listed = coverage.reject { |loc, _| grouped.include?(loc.to_s) }
@@ -111,12 +97,12 @@ module RailsAiContext
           if coverage
             lines << ""
             lines << "- **Unique keys:** #{coverage[:keys]} (#{coverage[:coverage_pct]}% of #{i18n[:default_locale]})#{coverage_gap(coverage)}"
-          elsif (left_out = Array(i18n[:locales_without_translations]).find { |u| (u.is_a?(Hash) ? u[:locale] : u).to_s == locale.to_s })
+          elsif (left_out = Array(i18n[:locales_without_translations]).find { |u| u[:locale].to_s == locale.to_s })
             # Otherwise the coverage line every other locale carries is simply
             # missing here, and the reader cannot tell absent from zero.
             lines << ""
-            own = left_out.is_a?(Hash) ? " It defines #{count_phrase(left_out[:keys], "key")} of its own." : ""
-            lines << "- **Coverage:** `#{locale}` rounds to 0.0% against #{i18n[:default_locale]}.#{own}"
+            lines << "- **Coverage:** `#{locale}` rounds to 0.0% against #{i18n[:default_locale]}. " \
+                     "It defines #{count_phrase(left_out[:keys], "key")} of its own."
           end
 
           fallbacks = i18n[:fallbacks] || {}
@@ -139,16 +125,16 @@ module RailsAiContext
 
         # A language-name table gives every locale in it the same key count,
         # and repeating it per name ran to 138 copies of "(2 keys)".
+        # Each entry is { locale:, keys: }, as I18nIntrospector#detect_locale_coverage writes it.
         def own_key_counts(untranslated)
-          named = untranslated.map { |u| u.is_a?(Hash) ? u : { locale: u.to_s } }
-          counts = named.map { |u| u[:keys] }.uniq
-          locales = named.map { |u| u[:locale].to_s }.sort
+          counts = untranslated.map { |u| u[:keys] }.uniq
+          locales = untranslated.map { |u| u[:locale].to_s }.sort
 
-          if counts.size == 1 && counts.first
+          if counts.size == 1
             "Each defines #{count_phrase(counts.first, "key")} of its own: #{locales.join(', ')}."
           else
-            listed = named.sort_by { |u| u[:locale].to_s }
-              .map { |u| u[:keys] ? "#{u[:locale]} (#{count_phrase(u[:keys], "key")})" : u[:locale].to_s }
+            listed = untranslated.sort_by { |u| u[:locale].to_s }
+              .map { |u| "#{u[:locale]} (#{count_phrase(u[:keys], "key")})" }
             "Their own key counts: #{listed.join(', ')}."
           end
         end

@@ -21,11 +21,12 @@ RSpec.describe "Section-fetch migration, byte for byte" do
     { tool: RailsAiContext::Tools::GetRoutes,        key: :routes,         subject: "Route introspection" },
     { tool: RailsAiContext::Tools::GetStimulus,      key: :stimulus,       subject: "Stimulus introspection" },
     { tool: RailsAiContext::Tools::GetTestInfo,      key: :tests,          subject: "Test introspection" },
+    { tool: RailsAiContext::Tools::GetTurboMap,      key: :turbo,          subject: "Turbo introspection" },
     { tool: RailsAiContext::Tools::GetConfig,        key: :config,         subject: "Config introspection",
       remedy: "Add :config to introspectors or use `config.preset = :full`." },
     { tool: RailsAiContext::Tools::GetConventions,   key: :conventions,    subject: "Convention detection" },
-    # The sixteenth. Its failed-case wording was "not available: <error>",
-    # the only one of the sixteen that did not say "failed:"; migrating it
+    # The seventeenth. Its failed-case wording was "not available: <error>",
+    # the only one of the seventeen that did not say "failed:"; migrating it
     # onto the shared seam settles it on the common phrasing.
     { tool: RailsAiContext::Tools::GetSchema,        key: :schema,         subject: "Schema introspection" }
   ].freeze
@@ -61,17 +62,17 @@ RSpec.describe "Section-fetch migration, byte for byte" do
     end
   end
 
-  # The other migrated tools pass `unusable_message:`, one answer covering both
-  # "never introspected" and "the introspector raised". Same guard, different
-  # shape: the opening is pinned and the two cases must stay indistinguishable.
+  # The other migrated tools pass `unusable_message:` for "never introspected".
+  # Same guard, different shape: the opening is pinned, and an introspector
+  # that raised still says so, with its error.
   FLAT = [
-    { tool: RailsAiContext::Tools::GetApi, key: :api,
+    { tool: RailsAiContext::Tools::GetApi, key: :api, subject: "API introspection",
       opening: "No API layer data available." },
-    { tool: RailsAiContext::Tools::GetComponentCatalog, key: :components,
+    { tool: RailsAiContext::Tools::GetComponentCatalog, key: :components, subject: "Component introspection",
       opening: "No component data available." },
-    { tool: RailsAiContext::Tools::GetFrontendStack, key: :frontend_frameworks,
+    { tool: RailsAiContext::Tools::GetFrontendStack, key: :frontend_frameworks, subject: "Frontend framework introspection",
       opening: "No frontend framework data available." },
-    { tool: RailsAiContext::Tools::PerformanceCheck, key: :performance,
+    { tool: RailsAiContext::Tools::PerformanceCheck, key: :performance, subject: "Performance introspection",
       opening: "No performance data available." }
   ].freeze
 
@@ -83,14 +84,13 @@ RSpec.describe "Section-fetch migration, byte for byte" do
         expect(text_of(row[:tool].call)).to start_with(row[:opening])
       end
 
-      it "gives the raised case the same answer" do
-        allow(row[:tool]).to receive(:cached_context).and_return({})
-        never_introspected = text_of(row[:tool].call)
-
+      it "names the error when the introspector raised" do
         allow(row[:tool]).to receive(:cached_context)
           .and_return({ row[:key] => { error: "disk on fire" } })
 
-        expect(text_of(row[:tool].call)).to eq(never_introspected)
+        text = text_of(row[:tool].call)
+        expect(text).to start_with("#{row[:subject]} failed: disk on fire")
+        expect(text).not_to include(row[:opening])
       end
 
       it "says the data source was absent, unchanged" do

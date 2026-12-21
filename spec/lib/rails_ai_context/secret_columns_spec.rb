@@ -306,6 +306,12 @@ RSpec.describe RailsAiContext::SecretColumns do
     end
 
     it "refuses no view where the family traces a result column to its table column" do
+      views = { "people" => "SELECT passwd AS p1 FROM users" }
+      expect(refused(views, "SELECT * FROM people", traced_views: %w[people])).to be_nil
+      expect(refused(views, "SELECT * FROM people", traced_views: %w[others])&.first).to eq("people")
+    end
+
+    it "refuses no view where the views are not known" do
       expect(refused(nil, "SELECT * FROM people")).to be_nil
     end
   end
@@ -336,6 +342,12 @@ RSpec.describe RailsAiContext::SecretColumns do
       taxed = { "users" => { "hidden" => "`tax_number`" } }
       secrets = described_class.new(relations: relations, generated: taxed, encrypted: %w[tax_number])
       expect([ secrets.secret?("hidden"), secrets.encrypted?("hidden") ]).to eq([ true, true ])
+    end
+
+    it "is encrypted when any column its expression reads is an encrypts column, not only the first" do
+      secrets = described_class.new(relations: { "t" => %w[password_digest ssn both] }, encrypted: %w[ssn],
+                                    generated: { "t" => { "both" => "password_digest || ssn" } })
+      expect(secrets.encrypted?("both")).to be(true)
     end
 
     it "makes a view that names it a refused view" do

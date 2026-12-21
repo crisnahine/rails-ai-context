@@ -20,8 +20,10 @@ module RailsAiContext
             next if source && !view_helper?(source, path, dir)
 
             walked = SourceIntrospector.walk(path, { methods: Listeners::MethodsListener, mixins: Listeners::MixinsListener }, source: source)
-            names.merge(Array(walked[:methods]).map { |m| m[:name].to_s })
-            included.concat(Array(walked[:mixins]).select { |m| m[:macro] == :include && m[:ancestor] }.map { |m| m[:name] })
+            # Only the helper module's own instance methods and includes reach a view, as in defined_methods.
+            owner = helper_module(source.to_s, path, dir)
+            names.merge(ActionResolver.own_methods(walked[:methods], owner).select { |m| m[:scope] == :instance }.map { |m| m[:name].to_s })
+            included.concat(ActionResolver.own_methods(walked[:mixins], owner).select { |m| m[:macro] == :include && m[:ancestor] }.map { |m| m[:name] })
           end
         end
         roots = PathResolver.autoload_roots(root)
@@ -38,8 +40,16 @@ module RailsAiContext
       def view_helper?(source, path, dir)
         return false unless path.end_with?("_helper.rb")
 
-        path_name = path.delete_prefix("#{dir}/").delete_prefix("concerns/").delete_suffix(".rb").camelize
-        !DeclaredConstant.declared_names(source, path_name: path_name).include?(DeclaredConstant.named(source, path_name))
+        !DeclaredConstant.declared_names(source, path_name: path_name(path, dir)).include?(helper_module(source, path, dir))
+      end
+
+      # The module a helper file is named for, as the file spells it.
+      def helper_module(source, path, dir)
+        DeclaredConstant.named(source, path_name(path, dir))
+      end
+
+      def path_name(path, dir)
+        path.delete_prefix("#{dir}/").delete_prefix("concerns/").delete_suffix(".rb").camelize
       end
 
       # The instance methods `owner` defines in a file: what including it gives a view.

@@ -6,8 +6,9 @@ RSpec.describe RailsAiContext::Serializers::SectionFacts do
   let(:context) { IntrospectedFixture.context }
 
   describe ".auth_line" do
-    # The fixture declares Devise on two models and no authorization gem, so
-    # the section resolves and names one framework.
+    # The fixture declares Devise on two models. It bundles pundit too, but a
+    # gem is named only beside app/policies, which the fixture does not have,
+    # so the section resolves and names one framework.
     it "names the framework the fixture's auth section found" do
       expect(described_class.auth_line(context)).to eq("- Auth: Devise")
     end
@@ -26,7 +27,7 @@ RSpec.describe RailsAiContext::Serializers::SectionFacts do
     it "does not name a gem for a policies directory the app does not bundle one for" do
       ctx = { auth: { authentication: {}, authorization: { policies: [ "PostPolicy" ], ability_class: "app/models/ability.rb" } } }
 
-      expect(described_class.auth_line(ctx)).to eq("- Auth: policies in app/policies + Ability class in app/models/ability.rb")
+      expect(described_class.auth_line(ctx)).to eq("- Auth: policy classes + Ability class in app/models/ability.rb")
     end
 
     it "names Rodauth and Action Policy" do

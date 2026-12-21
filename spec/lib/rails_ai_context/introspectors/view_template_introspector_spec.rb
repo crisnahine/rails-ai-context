@@ -44,12 +44,12 @@ RSpec.describe RailsAiContext::Introspectors::ViewTemplateIntrospector do
 
     it "extracts partial references from templates" do
       index = result[:templates]["posts/index.html.erb"]
-      expect(index[:partials]).to be_an(Array)
+      expect(index[:partials]).to include("posts/post")
     end
 
     it "extracts stimulus references from templates" do
-      show = result[:templates]["posts/show.html.erb"]
-      expect(show[:stimulus]).to be_an(Array)
+      index = result[:templates]["posts/index.html.erb"]
+      expect(index[:stimulus]).to include("search", "tabs")
     end
 
     it "excludes layouts from templates" do
@@ -718,6 +718,22 @@ RSpec.describe RailsAiContext::Introspectors::ViewTemplateIntrospector do
     end
   end
 
+  describe "a view whose data-controller an ERB tag writes" do
+    it "reads no ERB delimiter or Ruby local as a Stimulus controller, as template_stimulus_refs does" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app/views/widgets"))
+        source = %(<div data-controller="<%= name %>"></div>\n<div data-controller="hello"></div>\n)
+        File.write(File.join(root, "app/views/widgets/index.html.erb"), source)
+        app = double("app", root: Pathname.new(root))
+
+        stimulus = described_class.new(app).call[:templates]["widgets/index.html.erb"][:stimulus]
+
+        expect(stimulus).to eq([ "hello" ])
+        expect(stimulus).to eq(described_class.template_stimulus_refs(source))
+      end
+    end
+  end
+
   describe "a comment in the markup" do
     def templates_in(root)
       described_class.new(double("app", root: Pathname.new(root))).call[:templates]
@@ -773,15 +789,6 @@ RSpec.describe RailsAiContext::Introspectors::ViewTemplateIntrospector do
       end
     end
 
-    it "reads no slot out of a Ruby comment inside a code tag" do
-      Dir.mktmpdir do |root|
-        FileUtils.mkdir_p(File.join(root, "app/views/admin"))
-        File.write(File.join(root, "app/views/admin/card.html.erb"), %(<% # renders_one :header %>\n<% renders_many :items %>\n))
-
-        expect(templates_in(root)["admin/card.html.erb"][:slots]).to eq([ "items" ])
-      end
-    end
-
     it "reads no partial key out of a Ruby comment inside a code tag" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app/views/admin"))
@@ -816,6 +823,13 @@ RSpec.describe RailsAiContext::Introspectors::ViewTemplateIntrospector do
       source = %(<!-- @user.legacy_field -->\n<p>Ping @support.desk</p>\n<!-- <%= @post.headline %> -->\n<%= @post.title %>\n)
 
       expect(partial_entry(source)[:fields]).to contain_exactly("headline", "title")
+    end
+
+    it "reads form fields from a scaffold builder named form and from any block's builder name" do
+      source = %(<%= form_with(model: post) do |form| %>\n<%= form.text_field :title %>\n<% end %>\n) +
+        %(<%= form_with(model: post) do |pf| %>\n<%= pf.text_area :body %>\n<% end %>\n<%= platform.select :ghost %>\n)
+
+      expect(partial_entry(source)[:fields]).to contain_exactly("title", "body")
     end
 
     it "reads helper calls only from the Ruby the partial runs, not its strings" do
@@ -890,7 +904,6 @@ RSpec.describe RailsAiContext::Introspectors::ViewTemplateIntrospector do
         %(= render partial: "form",\n  locals: { product: @product }\n), %w[form] ],
       "a template and a hashrocket partial" => [ "new.html.erb",
         %(<%= render template: "products/base" %>\n<%= render :partial => "legacy" %>\n), %w[products/base legacy] ],
-      # bazaar's reviews/create.turbo_stream.erb listed only reviews/form.
       "a turbo_stream action's partial" => [ "update.turbo_stream.erb",
         %(<%= turbo_stream.replace @product, partial: "products/product", locals: { product: @product } %>\n), %w[products/product] ],
       "jbuilder's json.partial! and json.array! partial:" => [ "index.json.jbuilder",

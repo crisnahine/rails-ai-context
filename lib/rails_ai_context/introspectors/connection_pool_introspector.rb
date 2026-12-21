@@ -4,8 +4,7 @@ module RailsAiContext
   module Introspectors
     # Extracts ActiveRecord connection pool & adapter configuration per
     # database: pool size, checkout timeout, reaping, prepared_statements,
-    # advisory_locks, read-replica flag. Covers RAILS_NERVOUS_SYSTEM.md
-    # §10 (ActiveRecord - Connections & Adapters).
+    # advisory_locks, read-replica flag.
     class ConnectionPoolIntrospector < Base
       extend StaticTier
       static_tier :runtime_only
@@ -82,13 +81,13 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, [], label: "detect_pool_handlers")
       end
 
-      # Rails 7.1+ introduced ActiveRecord::Middleware::ShardSelector.
-      # Detect via the middleware stack + initializer references.
+      # Rails 7.0 introduced ActiveRecord::Middleware::ShardSelector, found in the middleware stack or an initializer.
+      # Code only: the active_record:multi_db initializer names ShardSelector in comments.
       def detect_automatic_shard_selector
         return true if app.middleware.any? { |m| (m.name || m.klass.to_s).include?("ShardSelector") }
         PathResolver.initializer_paths(root).any? do |path|
           content = RailsAiContext::SafeFile.read(path) or next false
-          content.include?("ShardSelector") || content.include?("connected_to role:")
+          RailsAiContext::RubySource.code_only(content).include?("ShardSelector")
         end
       rescue => e
         RailsAiContext.debug_fail(e, false, label: "detect_automatic_shard_selector")

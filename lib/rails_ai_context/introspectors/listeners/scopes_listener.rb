@@ -164,8 +164,6 @@ module RailsAiContext
           return nil unless body
 
           one_line_source(body)
-        rescue StandardError
-          nil
         end
 
         # Required parameter names of the scope lambda. A scope with required
@@ -177,8 +175,6 @@ module RailsAiContext
           return [] unless params.respond_to?(:requireds)
 
           params.requireds.map { |p| p.respond_to?(:name) ? p.name.to_s : p.slice }
-        rescue StandardError
-          []
         end
       end
     end

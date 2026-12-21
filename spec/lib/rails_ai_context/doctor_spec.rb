@@ -15,7 +15,13 @@ RSpec.describe RailsAiContext::Doctor do
     File.write(plugin_registry, JSON.generate("version" => 2, "plugins" => { "rails-ai-context@rails-ai-context" => [ { "scope" => "user" } ] }))
   end
 
-  after { FileUtils.rm_rf(File.dirname(plugin_registry)) }
+  # The suite shares one CLAUDE_CONFIG_DIR (spec_helper.rb), so whatever an example
+  # writes there (the registry, settings.json, .claude.json, the managed folder) goes
+  # with it, or it would decide what a later example sees.
+  after do
+    config_dir = ENV.fetch("CLAUDE_CONFIG_DIR")
+    Dir.children(config_dir).each { |entry| FileUtils.rm_rf(File.join(config_dir, entry)) }
+  end
 
   describe "#run" do
     subject(:result) { doctor.run }
@@ -171,9 +177,19 @@ RSpec.describe RailsAiContext::Doctor do
       end
     end
 
-    it "checks preset coverage" do
-      preset = result[:checks].find { |c| c.name == "Preset coverage" }
-      expect(preset).not_to be_nil
+    it "warns about preset coverage when the preset leaves out a feature the app has" do
+      allow(RailsAiContext.configuration).to receive(:introspectors).and_return(%i[schema models])
+
+      preset = doctor.send(:check_preset_coverage)
+      expect(preset.status).to eq(:warn)
+      expect(preset.message).to include("views (app/views/ exists)")
+      expect(preset.fix).to include("config.introspectors += %i[")
+    end
+
+    it "passes preset coverage when the preset covers every feature the app has" do
+      allow(RailsAiContext.configuration).to receive(:introspectors).and_return(RailsAiContext::Introspector::INTROSPECTOR_MAP.keys)
+
+      expect(doctor.send(:check_preset_coverage).status).to eq(:pass)
     end
   end
 
@@ -361,6 +377,27 @@ RSpec.describe RailsAiContext::Doctor do
       expect(check.fix).to include("no Gemfile.lock here")
     end
 
+    it "warns on a collector that failed inside a section and names it" do
+      only_introspectors(:gems)
+      allow(doctor).to receive(:introspection).and_return(_warnings: [ { introspector: "gems", collector: "detect_gem_helpers", error: "boom" } ])
+
+      expect(check.status).to eq(:warn)
+      expect(check.message).to eq("1 collector failed inside a section: gems detect_gem_helpers")
+      expect(check.fix).to eq("gems detect_gem_helpers: boom")
+    end
+
+    it "counts the collectors the section's warnings only count, past the five they list" do
+      only_introspectors(:turbo)
+      allow_any_instance_of(RailsAiContext::Introspectors::TurboIntrospector).to receive(:call) do
+        7.times { |i| RailsAiContext.debug_fail(RuntimeError.new("e#{i}"), [], label: "read #{i}.erb") }
+        {}
+      end
+      allow(doctor).to receive(:introspection).and_return(RailsAiContext::Introspector.new(Rails.application).call)
+
+      expect(check.message).to start_with("7 collectors failed inside a section: turbo read 0.erb")
+      expect(check.fix).to eq("turbo read 0.erb: e0; turbo read 1.erb: e1; turbo read 2.erb: e2; and 4 more failures")
+    end
+
     it "reports an introspector that raises a ScriptError" do
       only_introspectors(:gems)
       allow_any_instance_of(RailsAiContext::Introspectors::GemIntrospector)
@@ -384,6 +421,13 @@ RSpec.describe RailsAiContext::Doctor do
 
       expect(check.fix.scan("boom").size).to eq(3)
       expect(check.fix).to include("and 2 more introspectors")
+    end
+
+    it "fails the row, rather than dropping it, when the introspection run itself raises" do
+      allow(RailsAiContext).to receive(:introspect).and_raise(RuntimeError, "boom")
+
+      expect(check).to have_attributes(status: :fail, message: "Introspection failed: RuntimeError: boom")
+      expect(doctor.run[:checks].map(&:name)).to include("Introspector health")
     end
 
     it "keeps the rest of the report when a check raises a ScriptError" do
@@ -557,8 +601,10 @@ RSpec.describe RailsAiContext::Doctor do
 
   # A directory holding an executable of each name, to stand for a client's PATH.
   # Windows runs a file by its extension, and PATH finds a bare name as one.
+  # Each goes after its example, whichever hook or example made it.
   def bin_dir_with(*names)
     dir = Dir.mktmpdir("bin")
+    (@bin_dirs ||= []) << dir
     names.each do |name|
       file = File.join(dir, Gem.win_platform? ? "#{name}.exe" : name)
       File.write(file, "#!/bin/sh\n")
@@ -566,6 +612,8 @@ RSpec.describe RailsAiContext::Doctor do
     end
     dir
   end
+
+  after { FileUtils.rm_rf(@bin_dirs) if @bin_dirs }
 
   # Bundler's copy of the environment is a plain Hash, and Windows keeps its
   # variable names in any case: PATH there is `Path`.
@@ -602,8 +650,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(File.join(@root, "app", "models", "widget.rb"), "class Widget\nend\n")
         @bin = bin_dir_with("bundle", "rails-ai-context")
         example.run
-      ensure
-        FileUtils.rm_rf(@bin)
       end
     end
 
@@ -617,8 +663,9 @@ RSpec.describe RailsAiContext::Doctor do
     subject(:check) { app_doctor.send(:check_mcp_json) }
 
     def write(path, content)
-      FileUtils.mkdir_p(File.dirname(File.join(@root, path)))
-      File.binwrite(File.join(@root, path), content)
+      full = File.join(@root, path)
+      FileUtils.mkdir_p(File.dirname(full))
+      File.binwrite(full, content)
     end
 
     def server(command)
@@ -693,8 +740,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"), plugin_settings)
 
         expect(check.status).to eq(:pass)
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       it "lets the local settings turn off what the project settings turn on" do
@@ -749,8 +794,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(user, JSON.generate("allowedMcpServers" => [ { "serverName" => "github" } ]))
         expect(fresh_doctor.send(:check_mcp_json).fix)
           .to eq('Add {"serverName":"rails-ai-context"} to allowedMcpServers in your user settings')
-      ensure
-        FileUtils.rm_f(user)
       end
 
       # A command named by its path is no PATH lookup, so no gem install puts it there.
@@ -779,7 +822,7 @@ RSpec.describe RailsAiContext::Doctor do
       it "reports a broken entry before any second server" do
         write(".claude/settings.json", plugin_settings)
         write(".mcp.json", server(%w[rails-ai-context serve]))
-        allow(app_doctor).to receive(:client_path).and_return(Dir.mktmpdir)
+        allow(app_doctor).to receive(:client_path).and_return(bin_dir_with)
 
         expect(check.message).to include("cannot start")
         expect(check.message).not_to include("lists every tool twice")
@@ -804,8 +847,6 @@ RSpec.describe RailsAiContext::Doctor do
                    JSON.generate("projects" => { @root => { "disabledMcpServers" => [ "plugin:rails-ai-context:rails-ai-context" ] } }))
         expect(fresh_doctor.send(:mcp_config_verdict, :claude).status).to eq(:pass)
         expect(fresh_doctor.send(:claude_code).plugin?).to be(false)
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # The install's own fix would add the second server the plugin replaces,
@@ -829,8 +870,6 @@ RSpec.describe RailsAiContext::Doctor do
         FileUtils.rm_rf(File.dirname(plugin_registry))
 
         expect(check.fix).to eq("Run `claude plugin install rails-ai-context --marketplace crisnahine/rails-ai-context --scope user`")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # init would add the second server the plugin is there to replace.
@@ -846,8 +885,6 @@ RSpec.describe RailsAiContext::Doctor do
           fix: "Turn the plugin's server back on with /mcp in a session started here"
         )
         expect(app_doctor.send(:check_context_freshness)).to be_nil
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       it "says Claude Code's MCP policy keeps the plugin's server from starting, and what would let it" do
@@ -865,8 +902,6 @@ RSpec.describe RailsAiContext::Doctor do
         # One command entry turns every stdio server to matching by command, so the github one needs its own.
         expect(check.fix).to eq("Add #{JSON.generate("serverCommand" => command)} to allowedMcpServers in your user settings, and a serverCommand " \
                                 "entry for each stdio server it admits by name, since then every one matches by command")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # Claude Code then reads its settings and plugins from whatever folder a session starts in.
@@ -905,8 +940,6 @@ RSpec.describe RailsAiContext::Doctor do
                    JSON.generate("deniedMcpServers" => [ { "serverName" => "plugin:rails-ai-context:rails-ai-context" } ]))
 
         expect(check.fix).to eq("Remove {\"serverName\":\"plugin:rails-ai-context:rails-ai-context\"} from deniedMcpServers in your user settings")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # A server the policy blocks serves no session, so it is no setup to pass.
@@ -926,8 +959,6 @@ RSpec.describe RailsAiContext::Doctor do
         expect(verdict.message).to include("Claude Code's MCP policy keeps `rails-ai-context` from starting")
         # A name entry admits it without turning the github entry to matching by command.
         expect(verdict.fix).to eq("Add {\"serverName\":\"rails-ai-context\"} to allowedMcpServers in your user settings")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # Unread, Claude Code's settings say nothing about the duplicate or its fix.
@@ -1004,8 +1035,6 @@ RSpec.describe RailsAiContext::Doctor do
 
         expect(check.fix).to eq("Turn `rails-ai-context` off with /mcp in a session started here, " \
                                 "or run `claude plugin disable rails-ai-context@rails-ai-context --scope local`")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # A /mcp switch is kept for the repository, but only a session that loads the server lists it.
@@ -1024,8 +1053,6 @@ RSpec.describe RailsAiContext::Doctor do
         doctor = described_class.new(RailsAiContext::StaticApp.new(tree), from: tree)
         allow(doctor).to receive(:client_path).and_return(@bin)
         expect(doctor.send(:check_mcp_json).fix).to start_with("Turn `rails-ai-context` off with /mcp in a session started here,")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # Turning the plugin off still leaves two of the gem's servers.
@@ -1038,8 +1065,6 @@ RSpec.describe RailsAiContext::Doctor do
 
         expect(check.fix).to eq("Run `claude mcp remove usr -s user` and run `claude mcp remove loc -s local`")
         expect(check.message).to end_with("so Claude Code lists every tool 3 times")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # Claude Code refuses to disable a plugin managed settings turn on.
@@ -1051,8 +1076,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(managed, plugin_settings)
 
         expect(check.fix).to eq("Remove `rails-ai-context` from .mcp.json")
-      ensure
-        FileUtils.rm_f(managed)
       end
 
       # Deployed, managed-mcp.json names every server Claude Code starts, the plugin's and .mcp.json's left out.
@@ -1074,8 +1097,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(managed_mcp, server(bare))
         expect(fresh_doctor.send(:check_mcp_json))
           .to have_attributes(status: :pass, message: "1 of 1 MCP config valid")
-      ensure
-        FileUtils.rm_f(managed_mcp)
       end
 
       # Claude Code applies a deny and /mcp to managed-mcp.json's servers, so doctor names what keeps the one for this app off.
@@ -1092,9 +1113,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"), JSON.generate("projects" => { @root => { "disabledMcpServers" => [ "rails" ] } }))
         expect(fresh_doctor.send(:check_mcp_json).fix)
           .to eq("Turn `rails` back on with /mcp in a session started here")
-      ensure
-        FileUtils.rm_rf(managed_dir)
-        FileUtils.rm_f([ File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"), File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json") ])
       end
 
       # An HTTP entry is the endpoint's own to judge, as in .mcp.json; a serverUrl deny still keeps it off.
@@ -1109,9 +1127,6 @@ RSpec.describe RailsAiContext::Doctor do
         fresh = fresh_doctor.send(:check_mcp_json)
         expect(fresh).to have_attributes(status: :warn, fix: 'Remove {"serverUrl":"http://localhost:3000/*"} from deniedMcpServers in your user settings')
         expect(fresh.message).to include("Claude Code does not start `rails-ai-context`, its server for this app: the MCP policy keeps it off")
-      ensure
-        FileUtils.rm_rf(managed_dir)
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # A gem's executables are batch files on Windows, which Claude Code cannot start without a shell.
@@ -1122,8 +1137,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(File.join(managed_dir, "managed-mcp.json"), JSON.generate("mcpServers" => {}))
 
         expect(check.fix).to include(JSON.generate("rails-ai-context" => { "command" => "cmd", "args" => %w[/d /c rails-ai-context serve] }))
-      ensure
-        FileUtils.rm_rf(managed_dir)
       end
 
       # Claude Code takes it from the settings' env block too, and resolves a relative one under each session's folder.
@@ -1137,8 +1150,6 @@ RSpec.describe RailsAiContext::Doctor do
                    "#{user} is not an absolute path, so Claude Code reads its settings and plugins from that path under whatever folder a session starts in",
           fix: "Set CLAUDE_CONFIG_DIR in the env block of #{user} to the absolute path of the folder Claude Code keeps its settings in, or remove it"
         )
-      ensure
-        FileUtils.rm_f(user)
       end
 
       # A marketplace Claude Code recorded from another source refuses a second add.
@@ -1164,8 +1175,6 @@ RSpec.describe RailsAiContext::Doctor do
         expect(check.fix).to eq("Run `claude plugin install rails-ai-context --marketplace crisnahine/rails-ai-context --scope local`, whose server " \
                                 "this lock still starts, or have whoever manages your Claude Code settings lift strictPluginOnlyCustomization's " \
                                 "mcp lock, which lets only plugin and managed servers start")
-      ensure
-        FileUtils.rm_f(managed)
       end
 
       it "asks whoever manages the settings to change a managed allowlist, and to turn a managed off back on" do
@@ -1182,8 +1191,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(managed, plugin_settings(false))
         expect(fresh_doctor.send(:check_mcp_json))
           .to have_attributes(fix: "Have whoever manages your Claude Code settings turn it on")
-      ensure
-        FileUtils.rm_f(managed)
       end
 
       # Claude Code starts one server per name, whatever scopes hold it.
@@ -1195,15 +1202,6 @@ RSpec.describe RailsAiContext::Doctor do
         expect(check.message).to end_with("lists every tool twice")
         # The folder above holds this app and another, so a session there runs the plugin for this app too; on Windows the plugin serves one app per session.
         expect(check.fix).to end_with("or run `claude plugin disable rails-ai-context@rails-ai-context --scope local`#{" here and in .." unless Gem.win_platform?}")
-      ensure
-        FileUtils.rm_f([ File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"), File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json") ])
-      end
-
-      # Only true turns a plugin on, as init says too.
-      it "names a local value that is no boolean as turning the committed plugin off" do
-        write(".claude/settings.json", plugin_settings)
-        write(".claude/settings.local.json", plugin_settings([ "1.0" ]))
-        expect(fresh_doctor.send(:check_mcp_json).message).to include("turns it off for you")
       end
 
       # The plugin's choice counts where its committed settings make it, whatever one user turned off.
@@ -1269,8 +1267,6 @@ RSpec.describe RailsAiContext::Doctor do
 
           expect(doctor.send(:check_mcp_json).fix).to eq("Turn the plugin's server back on with /mcp in a session started here")
         end
-      ensure
-        FileUtils.rm_f([ File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"), File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json") ])
       end
 
       # A session started where doctor was typed is one that could serve the app.
@@ -1308,8 +1304,6 @@ RSpec.describe RailsAiContext::Doctor do
         expect(check.message).to eq("1 of 1 MCP config needs attention: the rails-ai-context plugin (Claude Code): the user scope " \
                                     "server `rails-ai-context` runs the server beside the rails-ai-context plugin, so Claude Code " \
                                     "lists every tool twice")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # A file named from the app's folder would be one that is not there.
@@ -1337,8 +1331,6 @@ RSpec.describe RailsAiContext::Doctor do
           allow(doctor).to receive(:client_path).and_return(@bin)
           expect(doctor.send(:check_mcp_json).fix).to eq("Add {\"serverName\":\"rails-ai-context\"} to allowedMcpServers in ../.claude/settings.local.json")
         end
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # Each deny holds on its own, and a managed one only an admin lifts.
@@ -1353,8 +1345,6 @@ RSpec.describe RailsAiContext::Doctor do
         rule = JSON.generate("serverName" => "plugin:rails-ai-context:rails-ai-context")
         expect(check.fix).to eq("Have whoever manages your Claude Code settings remove #{rule} from deniedMcpServers in the managed settings, " \
                                 "and remove #{rule} from deniedMcpServers in your user settings")
-      ensure
-        FileUtils.rm_f([ managed, File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json") ])
       end
 
       it "sends a CLAUDE_CONFIG_DIR the managed settings set to whoever manages them" do
@@ -1364,8 +1354,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(managed, JSON.generate("env" => { "CLAUDE_CONFIG_DIR" => "rel" }))
 
         expect(check.fix).to start_with("Have whoever manages your Claude Code settings set CLAUDE_CONFIG_DIR in the env block of #{managed}")
-      ensure
-        FileUtils.rm_f(managed)
       end
 
       # Filled by the install, an empty file would hold the second server the plugin replaces.
@@ -1469,8 +1457,6 @@ RSpec.describe RailsAiContext::Doctor do
                    "Gemfile.lock has no rails-ai-context",
           fix: "Have whoever manages your Claude Code settings fix `rails-ai-context` in #{managed_mcp}"
         )
-      ensure
-        FileUtils.rm_f(managed_mcp)
       end
 
       # Added under the name already there, it would replace the other app's server; unpinned, it would start there too.
@@ -1484,8 +1470,6 @@ RSpec.describe RailsAiContext::Doctor do
 
         expect(check.fix).to eq("Have whoever manages your Claude Code settings add " \
                                 "#{JSON.generate("#{name}-2" => { "command" => "rails-ai-context", "args" => [ "serve", "--app-path", @root ] })} to its mcpServers")
-      ensure
-        FileUtils.rm_f(managed_mcp)
       end
 
       # Claude Code refuses to start with a managed file it cannot read.
@@ -1500,8 +1484,6 @@ RSpec.describe RailsAiContext::Doctor do
           message: "1 of 1 MCP config needs attention: #{managed} (Claude Code): Claude Code will not start until #{managed} is fixed",
           fix: "Ask whoever manages your Claude Code settings to fix it"
         )
-      ensure
-        FileUtils.rm_f(managed)
       end
 
       it "names the managed marketplace gate that keeps the plugin from loading, and the key that sets it" do
@@ -1519,8 +1501,6 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(managed, JSON.generate("blockedMarketplaces" => [ { "source" => "github", "repo" => "crisnahine/rails-ai-context" } ]))
         expect(fresh_doctor.send(:check_mcp_json).fix)
           .to eq("Have whoever manages your Claude Code settings take the entry that names the rails-ai-context marketplace out of blockedMarketplaces in #{managed}")
-      ensure
-        FileUtils.rm_f(managed)
       end
 
       # An install fails while the marketplace's folder is gone.
@@ -1691,6 +1671,23 @@ RSpec.describe RailsAiContext::Doctor do
         expect(check.message).to eq("2 of 2 MCP configs need attention: .mcp.json (Claude Code), .codex/config.toml (Codex CLI): " \
                                     "holds no rails-ai-context server")
         expect(check.fix).to eq("Run `#{RailsAiContext::InstallMode.command(:install)}` to fix")
+      end
+    end
+
+    # The install reads it the same way and fails the same, so sent to run it, the reader was told the same thing again.
+    context "when a config cannot be read" do
+      before do
+        allow(RailsAiContext.configuration).to receive(:tool_mode).and_return(:mcp)
+        allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[claude])
+        write(".mcp.json", server(bundled))
+        make_unreadable(File.join(@root, ".mcp.json"))
+      end
+
+      after { File.chmod(0o644, File.join(@root, ".mcp.json")) }
+
+      it "names the file's permissions as the fix, not the install that fails on it too" do
+        expect(check.message).to include(".mcp.json (Claude Code): cannot be read: Permission denied")
+        expect(check.fix).to eq("Make .mcp.json a file you can read and write; the install fails on it the same way until then")
       end
     end
 
@@ -1950,15 +1947,14 @@ RSpec.describe RailsAiContext::Doctor do
         expect(check.message).to include(".mcp.json (Claude Code): it does not parse as JSON")
       end
 
-      # The install refuses a file holding comments whichever json version
-      # reads it, and doctor names the same problem.
-      it "names comments as the problem, as the install does" do
+      # Comments are allowed on every json version, so a commented file that
+      # fails to parse is named for where it stopped, as the install names it.
+      it "names where a commented config stopped parsing, as the install does" do
         allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[copilot])
         write(".vscode/mcp.json", %({\n  // the gem's\n  "servers": {"rails-ai-context": {"command": "bundle"} "other": {}}\n}))
         write(".github/mcp.json", server(bundled))
 
-        expect(check.message).to eq("1 of 2 MCP configs needs attention: .vscode/mcp.json (GitHub Copilot): " \
-                                    "#{RailsAiContext::McpConfigGenerator::COMMENTS_PROBLEM}")
+        expect(check.message).to match(/\A1 of 2 MCP configs needs attention: \.vscode\/mcp\.json \(GitHub Copilot\): it does not parse as JSON( at line 3,? column \d+)?\z/)
       end
 
       # Claude Code reads .mcp.json with JSON.parse, so a trailing comma or a
@@ -2010,8 +2006,9 @@ RSpec.describe RailsAiContext::Doctor do
         expect(check.message).to include("2 of 3")
         expect(check.fix).to eq('Make .mcp.json a JSON object and make "servers" in .vscode/mcp.json an object, ' \
                                 "then run `rails generate rails_ai_context:install`")
+        expect(check.message).to include(".mcp.json (Claude Code): it is JSON but not an object")
         expect(fresh_doctor.run[:checks].map(&:message).join)
-          .not_to include("has invalid JSON")
+          .not_to include("does not parse as JSON")
       end
     end
 
@@ -2258,18 +2255,13 @@ RSpec.describe RailsAiContext::Doctor do
       allow(workspace_doctor).to receive(:client_path).and_return(bin_dir_with("bundle", "rails-ai-context"))
     end
 
-    def write(path, content)
-      FileUtils.mkdir_p(File.dirname(File.join(@work, path)))
-      File.write(File.join(@work, path), content)
-    end
-
     # A workspace entry reaches its app's bundle through the Gemfile its env
     # names, from the folder's own name for itself where the tool has one.
     it "reads the bundle a workspace entry's BUNDLE_GEMFILE names" do
       allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[cursor])
-      write("a/Gemfile", %(gem "rails"\n))
-      write("a/Gemfile.lock", lockfile("rails"))
-      write(".cursor/mcp.json", JSON.generate("mcpServers" => {
+      write_file(@work, "a/Gemfile", %(gem "rails"\n))
+      write_file(@work, "a/Gemfile.lock", lockfile("rails"))
+      write_file(@work, ".cursor/mcp.json", JSON.generate("mcpServers" => {
         "rails-ai-context-a" => { "command" => "bundle", "args" => %w[exec rails-ai-context serve --app-path ${workspaceFolder}/a],
                                   "env" => { "BUNDLE_GEMFILE" => "${workspaceFolder}/a/Gemfile" } }
       }))
@@ -2285,9 +2277,9 @@ RSpec.describe RailsAiContext::Doctor do
     # too, and names the entries to add by hand: this app's is one of them.
     it "names this app's entry as init writes it, for a commented config of the folder's that needs it rewritten" do
       allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[copilot])
-      write("a/Gemfile", %(gem "rails"\n))
-      write("a/Gemfile.lock", lockfile("rails"))
-      write(".vscode/mcp.json", %({\n  // the folder's servers\n  "servers": {\n    "rails-ai-context-a": { "command": "bundle", ) +
+      write_file(@work, "a/Gemfile", %(gem "rails"\n))
+      write_file(@work, "a/Gemfile.lock", lockfile("rails"))
+      write_file(@work, ".vscode/mcp.json", %({\n  // the folder's servers\n  "servers": {\n    "rails-ai-context-a": { "command": "bundle", ) +
                                 %("args": ["exec", "rails-ai-context", "serve", "--app-path", "${workspaceFolder}/a"], ) +
                                 %("env": { "BUNDLE_GEMFILE": "${workspaceFolder}/a/Gemfile" } }\n  }\n}\n))
       servers = RailsAiContext::Install::Workspace.apps(@work, [ app_root ]).map(&:server)
@@ -2305,10 +2297,10 @@ RSpec.describe RailsAiContext::Doctor do
     context "with the Claude Code plugin on" do
       before do
         allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[claude])
-        write("a/config/application.rb", "")
-        write("a/.claude/settings.json", plugin_settings)
-        write(".claude/settings.json", plugin_settings)
-        write(".mcp.json", JSON.generate("mcpServers" => {
+        write_file(@work, "a/config/application.rb", "")
+        write_file(@work, "a/.claude/settings.json", plugin_settings)
+        write_file(@work, ".claude/settings.json", plugin_settings)
+        write_file(@work, ".mcp.json", JSON.generate("mcpServers" => {
           "rails-ai-context-a" => { "command" => "rails-ai-context", "args" => %w[serve --app-path a] }
         }))
       end
@@ -2325,7 +2317,7 @@ RSpec.describe RailsAiContext::Doctor do
       end
 
       it "counts an entry naming no app, which serves the one app the folder holds" do
-        write(".mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
+        write_file(@work, ".mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
 
         expect(workspace_doctor.send(:check_mcp_json).message).to include("`rails-ai-context` in ../.mcp.json runs the server")
       end
@@ -2340,13 +2332,11 @@ RSpec.describe RailsAiContext::Doctor do
         expect(workspace_doctor.send(:check_mcp_json).fix).to eq(
           "Run `claude mcp remove rac -s local` in .., or run `claude plugin disable rails-ai-context@rails-ai-context --scope local` in .."
         )
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       it "names the folder to run the enable in, from where doctor ran" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.json", plugin_settings(false))
+        write_file(@work, "a/.claude/settings.json", plugin_settings(false))
         doctor = described_class.new(RailsAiContext::StaticApp.new(app_root), from: @work)
 
         expect(doctor.send(:check_mcp_json).fix).to end_with("`claude plugin enable rails-ai-context@rails-ai-context --scope local` in a")
@@ -2362,13 +2352,11 @@ RSpec.describe RailsAiContext::Doctor do
         expect(workspace_doctor.send(:check_mcp_json).fix).to eq(
           "Start Claude Code there, or turn the plugin's server back on with /mcp in a session started here"
         )
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       it "asks for both steps where the app turned the plugin off and /mcp turned its server off" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.json", plugin_settings(false))
+        write_file(@work, "a/.claude/settings.json", plugin_settings(false))
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"), JSON.generate("projects" => {
           app_root => { "disabledMcpServers" => [ "plugin:rails-ai-context:rails-ai-context" ] }
         }))
@@ -2377,8 +2365,6 @@ RSpec.describe RailsAiContext::Doctor do
           "Start Claude Code there, or run `claude plugin enable rails-ai-context@rails-ai-context --scope local`, " \
           "then turn the plugin's server back on with /mcp in a session started here"
         )
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # Each session's plugin may come from another marketplace.
@@ -2387,9 +2373,9 @@ RSpec.describe RailsAiContext::Doctor do
         File.write(plugin_registry, JSON.generate("version" => 2, "plugins" => {
           "rails-ai-context@one" => [ { "scope" => "user" } ], "rails-ai-context@two" => [ { "scope" => "user" } ]
         }))
-        write(".claude/settings.json", JSON.generate("enabledPlugins" => { "rails-ai-context@one" => true }))
-        write("a/.claude/settings.json", JSON.generate("enabledPlugins" => { "rails-ai-context@two" => true }))
-        write("a/app/.claude/settings.json", JSON.generate("enabledPlugins" => { "rails-ai-context@two" => true }))
+        write_file(@work, ".claude/settings.json", JSON.generate("enabledPlugins" => { "rails-ai-context@one" => true }))
+        write_file(@work, "a/.claude/settings.json", JSON.generate("enabledPlugins" => { "rails-ai-context@two" => true }))
+        write_file(@work, "a/app/.claude/settings.json", JSON.generate("enabledPlugins" => { "rails-ai-context@two" => true }))
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"),
                    JSON.generate("mcpServers" => { "rac" => { "command" => "rails-ai-context", "args" => [ "serve" ] } },
                                  "projects" => { File.join(app_root, "app") => {} }))
@@ -2398,8 +2384,6 @@ RSpec.describe RailsAiContext::Doctor do
           "Run `claude mcp remove rac -s user`, or run `claude plugin disable rails-ai-context@two --scope local` here and in app " \
           "and run `claude plugin disable rails-ai-context@one --scope local` in .."
         )
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # `--scope local` writes the git root's settings.local.json, which every session in that repository reads.
@@ -2414,8 +2398,6 @@ RSpec.describe RailsAiContext::Doctor do
         expect(workspace_doctor.send(:check_mcp_json).fix).to eq(
           "Run `claude mcp remove rac -s user`, or run `claude plugin disable rails-ai-context@rails-ai-context --scope local`"
         )
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # A project install counts in its own project alone, so enabling it here changes nothing.
@@ -2434,7 +2416,7 @@ RSpec.describe RailsAiContext::Doctor do
       # Typed where the plugin runs, the folder is here.
       it "says here for the folder doctor runs in" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.json", plugin_settings(false))
+        write_file(@work, "a/.claude/settings.json", plugin_settings(false))
         doctor = described_class.new(RailsAiContext::StaticApp.new(app_root), from: @work)
 
         expect(doctor.send(:check_mcp_json)).to have_attributes(
@@ -2445,7 +2427,7 @@ RSpec.describe RailsAiContext::Doctor do
 
       it "names the session whose /mcp turned the plugin's server off, where that is not the app's" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.json", plugin_settings(false))
+        write_file(@work, "a/.claude/settings.json", plugin_settings(false))
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"), JSON.generate("projects" => {
           @work => { "disabledMcpServers" => [ "plugin:rails-ai-context:rails-ai-context" ] }
         }))
@@ -2454,8 +2436,6 @@ RSpec.describe RailsAiContext::Doctor do
           "Turn the plugin's server back on with /mcp in a session started in .., " \
           "or run `claude plugin enable rails-ai-context@rails-ai-context --scope local`"
         )
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # A session at the git root never loads the app's own .mcp.json, so its /mcp has no such server to turn off.
@@ -2464,18 +2444,16 @@ RSpec.describe RailsAiContext::Doctor do
         FileUtils.rm_f(File.join(@work, ".claude", "settings.json"))
         FileUtils.rm_f(File.join(app_root, ".claude", "settings.json"))
         FileUtils.mkdir_p(File.join(@work, ".git"))
-        write("a/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
+        write_file(@work, "a/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"), plugin_settings)
 
         expect(workspace_doctor.send(:check_mcp_json).fix).to start_with("Turn `rails-ai-context` off with /mcp in a session started here")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), "settings.json"))
       end
 
       # Starting Claude Code there as told would list every tool twice.
       it "names the second servers of the sessions it sends the user to" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.json", plugin_settings(false))
+        write_file(@work, "a/.claude/settings.json", plugin_settings(false))
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"), JSON.generate("projects" => {
           @work => { "mcpServers" => { "rac" => { "command" => "rails-ai-context", "args" => [ "serve" ] } } }
         }))
@@ -2483,14 +2461,12 @@ RSpec.describe RailsAiContext::Doctor do
         check = workspace_doctor.send(:check_mcp_json)
         expect(check.message).to include("only in sessions started in ..", "the local scope server `rac` runs the server beside")
         expect(check.fix).to start_with("Run `claude mcp remove rac -s local` in ..")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # A session started in the app runs no server, though one in the folder above would.
       it "warns where the plugin runs only for sessions started in another folder" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.json", plugin_settings(false))
+        write_file(@work, "a/.claude/settings.json", plugin_settings(false))
 
         expect(workspace_doctor.send(:check_mcp_json)).to have_attributes(
           status: :warn,
@@ -2503,7 +2479,7 @@ RSpec.describe RailsAiContext::Doctor do
       # Enabled and installed for the app's folder, it is the policy there that keeps it off.
       it "names the deny that keeps the plugin off in the app's folder, where it runs from the one above" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.local.json", JSON.generate("deniedMcpServers" => [ { "serverName" => "plugin:rails-ai-context:rails-ai-context" } ]))
+        write_file(@work, "a/.claude/settings.local.json", JSON.generate("deniedMcpServers" => [ { "serverName" => "plugin:rails-ai-context:rails-ai-context" } ]))
 
         expect(workspace_doctor.send(:check_mcp_json).fix).to eq(
           "Start Claude Code there, or remove {\"serverName\":\"plugin:rails-ai-context:rails-ai-context\"} from deniedMcpServers in .claude/settings.local.json"
@@ -2512,7 +2488,7 @@ RSpec.describe RailsAiContext::Doctor do
 
       it "names no alternative where nothing would turn the plugin on for the app's folder" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.claude/settings.json", plugin_settings(false))
+        write_file(@work, "a/.claude/settings.json", plugin_settings(false))
         allow(workspace_doctor).to receive(:claude_plugin_switch_on).and_return("")
 
         expect(workspace_doctor.send(:check_mcp_json).fix).to eq("Start Claude Code there")
@@ -2529,7 +2505,7 @@ RSpec.describe RailsAiContext::Doctor do
       # A session started in the folder never reads the app's own .mcp.json.
       it "judges a session started in the folder doctor was typed in, above the app, by the configs it reads" do
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
-        write("a/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
+        write_file(@work, "a/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
         FileUtils.rm_rf(File.dirname(plugin_registry))
         doctor = described_class.new(RailsAiContext::StaticApp.new(app_root), from: @work)
         allow(doctor).to receive(:client_path).and_return(bin_dir_with("bundle", "rails-ai-context"))
@@ -2553,7 +2529,7 @@ RSpec.describe RailsAiContext::Doctor do
 
         FileUtils.rm_f(File.join(@work, ".mcp.json"))
         FileUtils.mkdir_p(File.join(@work, ".git"))
-        write("a/app/.claude/settings.json", plugin_settings)
+        write_file(@work, "a/app/.claude/settings.json", plugin_settings)
         File.write(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"),
                    JSON.generate("mcpServers" => { "rac" => { "command" => "rails-ai-context", "args" => [ "serve" ] } },
                                  "projects" => { File.join(app_root, "app") => {} }))
@@ -2562,15 +2538,13 @@ RSpec.describe RailsAiContext::Doctor do
 
         allow(Dir).to receive(:home).and_return(@work)
         expect(described_class.new(RailsAiContext::StaticApp.new(app_root)).send(:check_mcp_json).fix).to eq("#{disable} here and in app")
-      ensure
-        FileUtils.rm_f(File.join(ENV.fetch("CLAUDE_CONFIG_DIR"), ".claude.json"))
       end
 
       # Started in a folder of apps, the plugin serves each of them, so the folder's entry runs a second server.
       it "warns of the folder's entry when the folder holds more apps" do
         skip "on Windows the plugin serves one app per session" if Gem.win_platform?
 
-        write("b/config/application.rb", "")
+        write_file(@work, "b/config/application.rb", "")
 
         check = workspace_doctor.send(:check_mcp_json)
         expect(check.status).to eq(:warn)
@@ -2580,10 +2554,10 @@ RSpec.describe RailsAiContext::Doctor do
     end
 
     it "finds its MCP configs in the workspace and names where they are" do
-      write(".mcp.json", JSON.generate("mcpServers" => {
+      write_file(@work, ".mcp.json", JSON.generate("mcpServers" => {
         "rails-ai-context-a" => { "command" => "rails-ai-context", "args" => %w[serve --app-path a] }
       }))
-      write(".codex/config.toml", %([mcp_servers.rails-ai-context-a]\ncommand = "rails-ai-context"\nargs = ["serve", "--app-path", "a"]\n))
+      write_file(@work, ".codex/config.toml", %([mcp_servers.rails-ai-context-a]\ncommand = "rails-ai-context"\nargs = ["serve", "--app-path", "a"]\n))
 
       check = workspace_doctor.send(:check_mcp_json)
 
@@ -2592,7 +2566,7 @@ RSpec.describe RailsAiContext::Doctor do
     end
 
     it "still asks for a config when the workspace's serves other apps only" do
-      write(".mcp.json", JSON.generate("mcpServers" => {
+      write_file(@work, ".mcp.json", JSON.generate("mcpServers" => {
         "rails-ai-context-b" => { "command" => "rails-ai-context", "args" => %w[serve --app-path b] }
       }))
 
@@ -2606,7 +2580,7 @@ RSpec.describe RailsAiContext::Doctor do
     # one a client opened at the folder reads.
     it "names a config of the gem's above it that does not parse" do
       allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[copilot])
-      write(".vscode/mcp.json", %({"servers": {"rails-ai-context-a": {"command": "rails-ai-context"}))
+      write_file(@work, ".vscode/mcp.json", %({"servers": {"rails-ai-context-a": {"command": "rails-ai-context"}))
       servers = RailsAiContext::Install::Workspace.apps(@work, [ app_root ]).map(&:server)
       RailsAiContext::McpConfigGenerator.new(tools: [ :copilot_cli ], output_dir: @work, tool_mode: :mcp, servers: servers).call
 
@@ -2632,7 +2606,7 @@ RSpec.describe RailsAiContext::Doctor do
 
     it "passes over a config above it that names no server of the gem's" do
       allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[copilot])
-      write(".vscode/mcp.json", %({"servers": {"github": {"url": "x"}))
+      write_file(@work, ".vscode/mcp.json", %({"servers": {"github": {"url": "x"}))
 
       check = workspace_doctor.send(:check_mcp_json)
 
@@ -2644,7 +2618,7 @@ RSpec.describe RailsAiContext::Doctor do
     it "warns about the Ruby setup an earlier release saved into the workspace's Codex entry" do
       allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[codex])
       allow(workspace_doctor).to receive(:client_path).and_return(bin_dir_with("rails-ai-context"))
-      write(".codex/config.toml", <<~TOML)
+      write_file(@work, ".codex/config.toml", <<~TOML)
         [mcp_servers.rails-ai-context-a]
         command = "rails-ai-context"
         args = ["serve", "--app-path", "a"]
@@ -2662,7 +2636,7 @@ RSpec.describe RailsAiContext::Doctor do
 
     it "fails when the PATH a workspace entry saved no longer reaches its command" do
       allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[codex])
-      write(".codex/config.toml", <<~TOML)
+      write_file(@work, ".codex/config.toml", <<~TOML)
         [mcp_servers.rails-ai-context-a]
         command = "rails-ai-context"
         args = ["serve", "--app-path", "a"]
@@ -2686,10 +2660,7 @@ RSpec.describe RailsAiContext::Doctor do
 
     def app_with(files)
       Dir.mktmpdir do |dir|
-        files.each do |path, content|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), content)
-        end
+        write_files(dir, files)
         yield dir
       end
     end
@@ -2761,11 +2732,14 @@ RSpec.describe RailsAiContext::Doctor do
 
     # Doctor asks the names the tools redact by, which a list of its own left short of.
     it "reads a secret by every name the tools redact by, and not by a descriptor's" do
-      app_with("config/settings.local.yml" => "master_key: 0f1e2d3c4b5a6978\npepper: s4ltyp3pp3r\ntoken_ttl: 3600s\n", ".gitignore" => "/.env*\n") do |dir|
-        check = gitignore_check_for(dir)
+      # One name to a file, as the check reports only the first it meets.
+      %w[master_key pepper signing_key].each do |name|
+        app_with("config/settings.local.yml" => "token_ttl: 3600s\n#{name}: 0f1e2d3c4b5a6978\n", ".gitignore" => "/.env*\n") do |dir|
+          check = gitignore_check_for(dir)
 
-        expect(check.status).to eq(:warn)
-        expect(check.message).to eq("A literal secret in config/settings.local.yml (`master_key` on line 1), which .gitignore does not cover")
+          expect(check.status).to eq(:warn)
+          expect(check.message).to eq("A literal secret in config/settings.local.yml (`#{name}` on line 2), which .gitignore does not cover")
+        end
       end
       app_with("config/settings.local.yml" => "token_ttl: 3600s\n", ".gitignore" => "/.env*\n") do |dir|
         expect(gitignore_check_for(dir).status).to eq(:pass)
@@ -3122,6 +3096,14 @@ RSpec.describe RailsAiContext::Doctor do
         expect(check_named(dir, "Models")).to have_attributes(status: :warn, message: "No model files")
       end
     end
+
+    # Doctor found the app, so sending the reader to its root changes nothing; the routes file is what is missing.
+    it "names the missing routes file as the fix, typed at the app's root" do
+      Dir.mktmpdir do |dir|
+        expect(check_named(dir, "Routes")).to have_attributes(status: :fail, message: "config/routes.rb not found",
+          fix: "Create config/routes.rb with `Rails.application.routes.draw do ... end`")
+      end
+    end
   end
 
   describe "view counts" do
@@ -3158,6 +3140,8 @@ RSpec.describe RailsAiContext::Doctor do
           check = check_named(dir, "View aggregation size")
           expect(check.status).to eq(:warn)
           expect(check.fix).to eq("Increase `config.max_view_total_size`")
+          expect(check.message).to include("warning threshold; no tool stops reading at it")
+          expect(check.message).not_to include("limit for UI pattern extraction")
         ensure
           RailsAiContext.configuration.max_view_total_size = original
         end
@@ -3207,16 +3191,10 @@ RSpec.describe RailsAiContext::Doctor do
       described_class.new(RailsAiContext::StaticApp.new(root)).send(:check_tests)
     end
 
-    def write(root, rel, body = "")
-      path = File.join(root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     it "agrees with test_info about a spec directory that holds no specs" do
       Dir.mktmpdir do |root|
-        write(root, "spec/javascripts/admin_spec.js")
-        write(root, "test/unit/user_test.rb")
+        write_file(root, "spec/javascripts/admin_spec.js")
+        write_file(root, "test/unit/user_test.rb")
 
         check = tests_check(root)
         expect(check.status).to eq(:pass)
@@ -3232,8 +3210,8 @@ RSpec.describe RailsAiContext::Doctor do
 
     it "names both suites when the app runs both" do
       Dir.mktmpdir do |root|
-        write(root, "spec/models/user_spec.rb")
-        write(root, "test/unit/user_test.rb")
+        write_file(root, "spec/models/user_spec.rb")
+        write_file(root, "test/unit/user_test.rb")
 
         expect(tests_check(root).message).to eq("rspec, minitest test suite found")
       end
@@ -3246,6 +3224,18 @@ RSpec.describe RailsAiContext::Doctor do
       expected = RailsAiContext::Introspectors::SourceScan.paths(root, kind: "app/models", skip_concerns: false).count
       check = described_class.new(RailsAiContext::StaticApp.new(root)).run[:checks].find { |c| c.name == "Models" }
       expect(check.message).to eq("#{expected} model files found")
+    end
+
+    # The fixture has no concerns folder, so the count above holds either way.
+    it "counts a file under app/models/concerns, as the tools read it" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/models/concerns"))
+        File.write(File.join(dir, "app/models/post.rb"), "class Post; end\n")
+        File.write(File.join(dir, "app/models/concerns/taggable.rb"), "module Taggable; end\n")
+        check = described_class.new(RailsAiContext::StaticApp.new(dir)).run[:checks].find { |c| c.name == "Models" }
+
+        expect(check.message).to eq("2 model files found")
+      end
     end
   end
 
@@ -3283,20 +3273,15 @@ RSpec.describe RailsAiContext::Doctor do
       end
     end
 
-    def write(path, content = "")
-      FileUtils.mkdir_p(File.dirname(File.join(@top, path)))
-      File.write(File.join(@top, path), content)
-    end
-
     def check_named(root, name)
       described_class.new(RailsAiContext::StaticApp.new(File.join(@top, root))).send(:"check_#{name}")
     end
 
     it "finds a monorepo's shared lockfile through config/boot.rb" do
       FileUtils.mkdir_p(File.join(@top, ".git"))
-      write("Gemfile", %(gem "rails"\n))
-      write("Gemfile.lock", lockfile("rails"))
-      write("web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
+      write_file(@top, "Gemfile", %(gem "rails"\n))
+      write_file(@top, "Gemfile.lock", lockfile("rails"))
+      write_file(@top, "web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
 
       expect(check_named("web", "gems")).to have_attributes(status: :pass, message: "../Gemfile.lock found", fix: nil)
     end
@@ -3305,33 +3290,30 @@ RSpec.describe RailsAiContext::Doctor do
     # the row named no file: " not found".
     it "names a shared lockfile that is not there yet" do
       FileUtils.mkdir_p(File.join(@top, ".git"))
-      write("Gemfile", %(gem "rails"\n))
-      write("web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
+      write_file(@top, "Gemfile", %(gem "rails"\n))
+      write_file(@top, "web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
 
       expect(check_named("web", "gems")).to have_attributes(status: :warn, message: "../Gemfile.lock not found")
     end
 
     it "names that lockfile where a config's bundle exec reads a bundle without the gem" do
       FileUtils.mkdir_p(File.join(@top, ".git"))
-      write("Gemfile", %(gem "rails"\n))
-      write("web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
-      write("web/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "bundle", "args" => %w[exec rails-ai-context serve] } }))
+      write_file(@top, "Gemfile", %(gem "rails"\n))
+      write_file(@top, "web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
+      write_file(@top, "web/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "bundle", "args" => %w[exec rails-ai-context serve] } }))
       allow(RailsAiContext.configuration).to receive(:tool_mode).and_return(:mcp)
       allow(RailsAiContext.configuration).to receive(:ai_tools).and_return(%i[claude])
       doctor = described_class.new(RailsAiContext::StaticApp.new(File.join(@top, "web")))
-      bin = bin_dir_with("bundle")
-      allow(doctor).to receive(:client_path).and_return(bin)
+      allow(doctor).to receive(:client_path).and_return(bin_dir_with("bundle"))
 
       expect(doctor.send(:check_mcp_json).message).to end_with("`bundle exec rails-ai-context serve` cannot start - ../Gemfile.lock has no rails-ai-context")
-    ensure
-      FileUtils.rm_rf(bin) if bin
     end
 
     # Outside a git repository the tools leave that bundle unread, and
     # `bundle install` would not change it.
     it "says why a shared lockfile is not read, without sending the reader to bundle install" do
-      write("Gemfile.lock", lockfile("rails"))
-      write("web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
+      write_file(@top, "Gemfile.lock", lockfile("rails"))
+      write_file(@top, "web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
 
       check = check_named("web", "gems")
       expect(check.status).to eq(:warn)
@@ -3347,15 +3329,15 @@ RSpec.describe RailsAiContext::Doctor do
       end
 
       it "runs bundle install in the app that has its own Gemfile" do
-        write("web/Gemfile", %(gem "rails"\n))
+        write_file(@top, "web/Gemfile", %(gem "rails"\n))
 
         expect(gems_from("web", @top)).to have_attributes(message: "web/Gemfile.lock not found", fix: "Run `cd web && bundle install`")
       end
 
       it "runs it where a monorepo's shared Gemfile is" do
         FileUtils.mkdir_p(File.join(@top, ".git"))
-        write("Gemfile", %(gem "rails"\n))
-        write("web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
+        write_file(@top, "Gemfile", %(gem "rails"\n))
+        write_file(@top, "web/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../Gemfile", __dir__)\n))
 
         expect(gems_from("web", @top)).to have_attributes(message: "Gemfile.lock not found", fix: "Run `bundle install`")
         expect(gems_from("web", File.join(@top, "web"))).to have_attributes(message: "../Gemfile.lock not found", fix: "Run `cd .. && bundle install`")
@@ -3368,16 +3350,16 @@ RSpec.describe RailsAiContext::Doctor do
 
       before do
         FileUtils.mkdir_p(File.join(@top, ".git"))
-        write("Gemfile", %(gemspec\n))
-        write("Gemfile.lock", lockfile("rails"))
-        write("blorgh.gemspec")
-        write("app/models/blorgh/article.rb", "module Blorgh; class Article < ApplicationRecord; end; end\n")
-        write("app/controllers/blorgh/articles_controller.rb", "module Blorgh; class ArticlesController < ApplicationController; end; end\n")
-        write("db/migrate/20240101000000_create_blorgh_articles.rb", "class CreateBlorghArticles < ActiveRecord::Migration[7.1]; end\n")
-        write("test/test_helper.rb")
-        write("test/models/article_test.rb")
-        write("test/dummy/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../../Gemfile", __dir__)\n))
-        write("test/dummy/app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; end\n")
+        write_file(@top, "Gemfile", %(gemspec\n))
+        write_file(@top, "Gemfile.lock", lockfile("rails"))
+        write_file(@top, "blorgh.gemspec")
+        write_file(@top, "app/models/blorgh/article.rb", "module Blorgh; class Article < ApplicationRecord; end; end\n")
+        write_file(@top, "app/controllers/blorgh/articles_controller.rb", "module Blorgh; class ArticlesController < ApplicationController; end; end\n")
+        write_file(@top, "db/migrate/20240101000000_create_blorgh_articles.rb", "class CreateBlorghArticles < ActiveRecord::Migration[7.1]; end\n")
+        write_file(@top, "test/test_helper.rb")
+        write_file(@top, "test/models/article_test.rb")
+        write_file(@top, "test/dummy/config/boot.rb", %(ENV["BUNDLE_GEMFILE"] ||= File.expand_path("../../../Gemfile", __dir__)\n))
+        write_file(@top, "test/dummy/app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; end\n")
         allow(RailsAiContext::PathResolver).to receive(:enclosing_engine_roots).and_call_original
         allow(RailsAiContext::PathResolver).to receive(:enclosing_engine_roots).with(dummy).and_return([ engine ])
       end
@@ -3425,10 +3407,10 @@ RSpec.describe RailsAiContext::Doctor do
         let(:doctor) { described_class.new(RailsAiContext::StaticApp.new(dummy), from: engine) }
 
         before do
-          write("app/views/blorgh/articles/index.html.erb", "")
-          write("test/dummy/app/views/layouts/application.html.erb", "")
-          write("test/dummy/db/schema.rb", "ActiveRecord::Schema[7.1].define(version: 1) do\nend\n")
-          write("test/dummy/config/routes.rb", "Rails.application.routes.draw do\nend\n")
+          write_file(@top, "app/views/blorgh/articles/index.html.erb", "")
+          write_file(@top, "test/dummy/app/views/layouts/application.html.erb", "")
+          write_file(@top, "test/dummy/db/schema.rb", "ActiveRecord::Schema[7.1].define(version: 1) do\nend\n")
+          write_file(@top, "test/dummy/config/routes.rb", "Rails.application.routes.draw do\nend\n")
         end
 
         it "names the engine's files from there, and the dummy app's under test/dummy" do
@@ -3442,7 +3424,7 @@ RSpec.describe RailsAiContext::Doctor do
         end
 
         it "reads the engine's own settings file, leaving the running configuration alone" do
-          write(".rails-ai-context.yml", "ai_tools: [cursor]\nskip_tools: [rails_query]\n")
+          write_file(@top, ".rails-ai-context.yml", "ai_tools: [cursor]\nskip_tools: [rails_query]\n")
           running = RailsAiContext.configuration
 
           expect(doctor.send(:configured_ai_tools)).to eq(%i[cursor])
@@ -3482,7 +3464,7 @@ RSpec.describe RailsAiContext::Doctor do
 
         # `git rm --cached` runs where it is typed.
         it "names a secret file of the dummy app's as the git command there reads it" do
-          write("test/dummy/config/master.key", "x\n")
+          write_file(@top, "test/dummy/config/master.key", "x\n")
           system("git", "-C", @top, "init", "-q", out: File::NULL, err: File::NULL) or raise "git init failed"
           system("git", "-C", @top, "add", "-f", "test/dummy/config/master.key", out: File::NULL, err: File::NULL) or raise "git add failed"
 
@@ -3503,8 +3485,8 @@ RSpec.describe RailsAiContext::Doctor do
         let(:doctor) { described_class.new(RailsAiContext::StaticApp.new(dummy), from: engine) }
 
         before do
-          write("Gemfile.lock", lockfile("rails", "rails-ai-context"))
-          write(".rails-ai-context.yml", "ai_tools:\n- claude\ntool_mode: mcp\ncontext_files: true\n")
+          write_file(@top, "Gemfile.lock", lockfile("rails", "rails-ai-context"))
+          write_file(@top, ".rails-ai-context.yml", "ai_tools:\n- claude\ntool_mode: mcp\ncontext_files: true\n")
         end
 
         it "reads the selection and the MCP configs there, and names the install that runs there" do
@@ -3515,7 +3497,7 @@ RSpec.describe RailsAiContext::Doctor do
         end
 
         it "passes the config there that serves the engine" do
-          write(".mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "bundle", "args" => %w[exec rails-ai-context serve] } }))
+          write_file(@top, ".mcp.json", JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "bundle", "args" => %w[exec rails-ai-context serve] } }))
           allow(doctor).to receive(:client_path).and_return(bin_dir_with("bundle"))
 
           expect(doctor.send(:check_mcp_json)).to have_attributes(status: :pass, message: "1 of 1 MCP config valid")
@@ -3538,7 +3520,7 @@ RSpec.describe RailsAiContext::Doctor do
             allow(RailsAiContext::InstallMode).to receive(:command).with(:context, form: :bundled).and_return("#{RbConfig.ruby} #{path}")
           end
 
-          before { write("CLAUDE.md", "# blorgh\n") }
+          before { write_file(@top, "CLAUDE.md", "# blorgh\n") }
 
           it "passes the files it would leave as they are, and changes none of them" do
             context_command(%(dir = ARGV[ARGV.index("--output-dir") + 1]\nFile.write(File.join(dir, "CLAUDE.md"), "# blorgh\\n")\n))
@@ -3574,7 +3556,7 @@ RSpec.describe RailsAiContext::Doctor do
 
         it "keeps a dummy app's own install when the engine's root has none" do
           File.delete(File.join(@top, ".rails-ai-context.yml"))
-          write("test/dummy/.rails-ai-context.yml", "ai_tools:\n- claude\n")
+          write_file(@top, "test/dummy/.rails-ai-context.yml", "ai_tools:\n- claude\n")
 
           # Typed at the engine's root, the dummy app's install runs in the dummy app.
           expect(doctor.send(:check_mcp_json).fix).to eq("Run `cd test/dummy && #{RailsAiContext::InstallMode.command(:install)}` to fix")
@@ -3596,11 +3578,10 @@ RSpec.describe RailsAiContext::Doctor do
     let(:app_doctor) { described_class.new(RailsAiContext::StaticApp.new(@root)) }
 
     def write(path, content)
-      FileUtils.mkdir_p(File.dirname(File.join(@root, path)))
-      File.write(File.join(@root, path), content)
+      write_file(@root, path, content)
     end
 
-    def database_named(name, database)
+    def sqlite_config(name, database)
       ActiveRecord::DatabaseConfigurations::HashConfig.new(Rails.env, name, { adapter: "sqlite3", database: database })
     end
 
@@ -3660,15 +3641,15 @@ RSpec.describe RailsAiContext::Doctor do
       stub_const("File::ALT_SEPARATOR", "\\")
       allow(app_doctor).to receive(:typed_path) { |path| "typed from here: #{path}" }
 
-      expect(app_doctor.send(:database_named, database_named("analytics", "D:/shop/db/analytics.sqlite3")))
+      expect(app_doctor.send(:database_named, sqlite_config("analytics", "D:/shop/db/analytics.sqlite3")))
         .to eq("D:/shop/db/analytics.sqlite3")
-      expect(app_doctor.send(:database_named, database_named("analytics", "db/analytics.sqlite3")))
+      expect(app_doctor.send(:database_named, sqlite_config("analytics", "db/analytics.sqlite3")))
         .to eq("typed from here: #{File.join(@root, 'db/analytics.sqlite3')}")
     end
 
     def unreachable(error)
       allow(app_doctor).to receive(:database_states).and_return([
-        { name: "primary", config: database_named("primary", "shop_development"), error: error }
+        { name: "primary", config: sqlite_config("primary", "shop_development"), error: error }
       ])
       app_doctor.send(:check_pending_migrations)
     end
@@ -3696,8 +3677,8 @@ RSpec.describe RailsAiContext::Doctor do
     it "runs the task in the app, and names its settings from where it was typed" do
       above = described_class.new(RailsAiContext::StaticApp.new(@root), from: File.dirname(@root))
       allow(above).to receive(:database_states).and_return([
-        { name: "primary", config: database_named("primary", "shop_development"), error: RailsAiContext::AppDatabases::Missing.new("no") },
-        { name: "queue", config: database_named("queue", "shop_queue"), error: ActiveRecord::ConnectionNotEstablished.new("refused") }
+        { name: "primary", config: sqlite_config("primary", "shop_development"), error: RailsAiContext::AppDatabases::Missing.new("no") },
+        { name: "queue", config: sqlite_config("queue", "shop_queue"), error: ActiveRecord::ConnectionNotEstablished.new("refused") }
       ])
       app_dir = File.basename(@root)
 

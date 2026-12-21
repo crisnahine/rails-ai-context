@@ -49,7 +49,7 @@ module RailsAiContext
 
     # The text from the bracket at `open` through the one that closes it,
     # skipping strings, comments and the language's literals; nil when it never closes.
-    # ponytail: no heredocs, and interpolation is read as code only in double-quoted and backtick Ruby strings and JS template literals, not in percent or regex literals; a real parser if that bites.
+    # shortcut: no heredocs, and interpolation is read as code only in double-quoted and backtick Ruby strings and JS template literals, not in percent or regex literals; a real parser if that bites.
     def span(text, open, comments: nil)
       return nil unless OPENERS.include?(text[open])
 

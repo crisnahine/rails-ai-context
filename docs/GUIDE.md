@@ -2,7 +2,7 @@
 
 # rails-ai-context - Complete Guide
 
-**The all-in-one rails-ai-context reference: every command, parameter and option in one file.**
+**The rails-ai-context reference for every command and option. Each tool's parameters are in the [Tools Reference](TOOLS.md).**
 
 [Quickstart](QUICKSTART.md) · [Tools](TOOLS.md) · [Recipes](RECIPES.md) · [FAQ](FAQ.md)
 
@@ -11,7 +11,7 @@
 ---
 
 > [!NOTE]
-> This is the full single-file reference. For focused guides, see the docs below. For a quick overview, see the [Home](index.md).
+> This is the reference for commands and options. For focused guides, see the docs below. For a quick overview, see the [Home](index.md).
 
 ## Focused guides
 
@@ -27,6 +27,7 @@
 | [Architecture](ARCHITECTURE.md) | System design and internals |
 | [Introspectors](INTROSPECTORS.md) | All 40 introspectors |
 | [Security](SECURITY.md) | Security model and SQL safety |
+| [Compatibility](COMPATIBILITY.md) | Supported versions, operating tiers, app shape matrix |
 | [CLI Reference](CLI.md) | All commands and argument syntax |
 | [Standalone Mode](STANDALONE.md) | Use without Gemfile |
 | [Troubleshooting](TROUBLESHOOTING.md) | Common issues and fixes |
@@ -51,6 +52,7 @@
 - [Stack Compatibility](#stack-compatibility)
 - [Diagnostics](#diagnostics)
 - [Watch Mode](#watch-mode)
+- [Live Reload (MCP)](#live-reload-mcp)
 - [Works Without a Database](#works-without-a-database)
 - [Security](#security)
 - [Troubleshooting](#troubleshooting)
@@ -99,8 +101,8 @@ No Gemfile entry, no initializer, no files in your project besides config and co
    1. Claude Code      -> CLAUDE.md + .claude/rules/
    2. Cursor           -> AGENTS.md + .cursor/rules/
    3. GitHub Copilot   -> .github/copilot-instructions.md + .github/instructions/
-   4. OpenCode         -> AGENTS.md
-   5. Codex CLI        -> AGENTS.md + .codex/config.toml
+   4. OpenCode         -> AGENTS.md + app/models/AGENTS.md + app/controllers/AGENTS.md
+   5. Codex CLI        -> AGENTS.md + app/models/AGENTS.md + app/controllers/AGENTS.md
    a. All of the above
    ```
 
@@ -159,7 +161,7 @@ rails-ai-context uninstall               # standalone; then, once no app uses it
 - The lines the install added to `.gitignore`, with their comments.
 - The pre-commit hook, when it is the one the install wrote and covers only this app. A hook that covers other apps of the repository loses this one; a hook changed by hand is named and left for you.
 
-A `mount RailsAiContext::Engine` line in `config/routes.rb` is your code, so it is named with its line number, not edited. Run in a folder of apps, it does the same for every app below and for the folder's MCP configs. It needs no boot, so it works on an app that cannot start, and the binary of any install can run it: in an app whose bundle pins a version from before `uninstall` existed, `gem install rails-ai-context` and run `rails-ai-context uninstall`. Where the Claude Code plugin runs the gem, it first names the commands that turn the plugin off and take it out ([SETUP](SETUP.md#as-a-plugin)); a release from before the plugin names none, so turn it off yourself with `claude plugin disable rails-ai-context@rails-ai-context --scope local`.
+A `mount RailsAiContext::Engine` line in `config/routes.rb` is your code, so it is named with its line number, not edited. Run in a folder of apps, it does the same for every app below and for the folder's MCP configs. It needs no boot, so it works on an app that cannot start, and the binary of any install can run it: in an app whose bundle pins a version from before `uninstall` existed, `gem install rails-ai-context` and run `rails-ai-context uninstall`. Where the Claude Code plugin runs the gem, it leaves Claude Code's settings alone and first names the commands that turn the plugin off and take it out ([SETUP](SETUP.md#as-a-plugin)), one disable per repository whose sessions run the plugin; where managed settings turn the plugin on, or a deployed `managed-mcp.json` runs the gem, it says to ask whoever manages them. A release from before the plugin names none, so turn it off yourself with `claude plugin disable rails-ai-context@rails-ai-context --scope local`.
 
 ---
 
@@ -307,7 +309,7 @@ unmarked file was generated with the app running.
 
 | Command | Mode | Format | Description |
 |---------|------|--------|-------------|
-| `rails ai:context` | compact | all | Generate all 19 context files |
+| `rails ai:context` | compact | configured | Generate the context files of the configured AI tools (asks which on the first run) |
 | `rails ai:context:full` | full | all | Generate all files in full mode |
 | `rails ai:context:claude` | compact | Claude | CLAUDE.md + .claude/rules/, and the AGENTS.md it imports when Cursor, OpenCode or Codex is selected too |
 | `rails ai:context:opencode` | compact | OpenCode | AGENTS.md + per-directory AGENTS.md |
@@ -358,7 +360,7 @@ rails-ai-context init --tools claude --defaults  # The same, every answer given 
 rails-ai-context serve                     # Start MCP server (stdio)
 rails-ai-context serve --transport http    # Start MCP server (HTTP, port 6029)
 rails-ai-context serve --transport http --port 8080  # Custom port
-rails-ai-context context                   # Generate all context files
+rails-ai-context context                   # The configured AI tools' files (every format when none is configured)
 rails-ai-context context --format claude   # Generate Claude files only
 rails-ai-context tool                      # List all available tools
 rails-ai-context tool schema --table users --detail full  # Run a tool
@@ -460,23 +462,15 @@ The `tool_mode` is selected during `rails generate rails_ai_context:install`.
 
 ## MCP Tools - Common Reference
 
-The 21 tools below are the ones worth reading about before you start. [Tools Reference](TOOLS.md) carries all 35 with their parameters.
+The 21 tools below are the ones worth reading about before you start. Each entry says what the tool is for and shows calls; its parameters are in the [Tools Reference](TOOLS.md), which carries all 35.
 
-Every tool is **read-only** and **idempotent** - they never modify your application or database.
+Every tool is **read-only** - they never modify your application or database. Most are also **idempotent**: the same call gives the same answer until the app changes. Six are not, because what they read moves between calls: `rails_read_logs`, `rails_runtime_info`, `rails_diagnose`, `rails_review_changes`, `rails_query` (live data), and `rails_session_context` (it keeps the session's record of calls).
 
 ### rails_get_schema
 
 Returns database schema: tables, columns, indexes, foreign keys.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `table` | string | Specific table name for full detail. Omit for listing. |
-| `detail` | string | `summary` / `standard` (default) / `full` |
-| `limit` | integer | Max tables to return. Default: 50 (summary), 25 (standard), 10 (full). |
-| `offset` | integer | Skip tables for pagination. Default: 0. |
-| `format` | string | `markdown` (default) / `json`. JSON returns the same page of tables keyed by table name, or the single table's own data when `table` is given. |
+Parameters: [`rails_get_schema` in the Tools Reference](TOOLS.md#rails_get_schema).
 
 **Examples:**
 
@@ -501,14 +495,7 @@ rails_get_schema(detail: "full", format: "json")
 
 Returns model details: associations, validations, scopes, enums, callbacks, concerns. Source parsing uses Prism AST. The model heading and each scope carry a confidence tag: `[VERIFIED]` (confirmed by the booted app, or static literal arguments), `[INFERRED]` (dynamic expressions) or `[STATIC]` (read from source without a boot).
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `model` | string | Model class name (e.g. `User`). Case-insensitive. Omit for listing. |
-| `detail` | string | `summary` / `standard` (default) / `full`. Ignored when model is specified. |
-| `limit` | integer | Max models to return when listing. Default: 50. |
-| `offset` | integer | Skip models for pagination. Default: 0. |
+Parameters: [`rails_get_model_details` in the Tools Reference](TOOLS.md#rails_get_model_details).
 
 **Examples:**
 
@@ -533,15 +520,7 @@ rails_get_model_details(detail: "full")
 
 Returns all routes: HTTP verbs, paths, controller actions, route names.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `controller` | string | Filter by controller name (e.g. `users`, `api/v1/posts`). Case-insensitive. |
-| `detail` | string | `summary` / `standard` (default) / `full` |
-| `limit` | integer | Max routes to return. Default: 150 (standard), 200 (full). |
-| `offset` | integer | Skip routes for pagination. Default: 0. |
-| `app_only` | boolean | Leave out the routes Rails' engines and gems draw on their own (Active Storage, Action Mailbox and its conductor, Turbo Native navigation, `rails/info`, `rails/mailers`, `rails/welcome`). The app's own declarations stay, `devise_for` and the health check included. A `controller` filter searches every route. Default: true. |
+Parameters: [`rails_get_routes` in the Tools Reference](TOOLS.md#rails_get_routes).
 
 **Examples:**
 
@@ -569,15 +548,7 @@ rails_get_routes(detail: "standard", limit: 20, offset: 100)
 
 Returns controller details: actions, filters, strong params, concerns. Automatically includes **Schema Hints** for models referenced in the controller (via Prism AST detection).
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `controller` | string | Specific controller name (e.g. `UsersController`, `posts`, `admin/posts`). Case-insensitive, flexible format. |
-| `action` | string | Specific action (e.g. `index`). Requires controller. Returns source code with applicable filters. |
-| `detail` | string | `summary` / `standard` (default) / `full`. Ignored when controller is specified. |
-| `limit` | integer | Max controllers to return when listing. Default: 50. |
-| `offset` | integer | Skip this many controllers for pagination. Default: 0. |
+Parameters: [`rails_get_controllers` in the Tools Reference](TOOLS.md#rails_get_controllers).
 
 **Examples:**
 
@@ -599,16 +570,7 @@ rails_get_controllers(detail: "full")
 
 Returns the app's configuration, one section per call. `section` picks it: `app` (the default), `gems`, `frontend`, `api`, `engines`, `conventions`, `autoload`, `active_support`, `env`, `env_config` or `i18n`. Ten sections were tools of their own (`rails_get_gems`, `rails_get_env` and the rest); each answers what its tool did, and the old names still work from the CLI and over MCP.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `section` | string | Which section. Default: `app`. Required when `skip_tools` turns `app` off. |
-| `detail` | string | `summary` / `standard` (default) / `full`. Read by `frontend`, `api` and `env`. For `env`, summary is env var names only, standard groups them by source with external services, full adds per-file locations, Dockerfile vars and credentials keys. |
-| `category` | string | Read by `gems`: `auth`, `jobs`, `frontend`, `api`, `database`, `files`, `testing`, `deploy`, `monitoring`, `admin`, `pagination`, `search`, `forms`, `server`, `notifications`, `validation`, `utilities`, `services`, `payments`, `all` (default). |
-| `environment` | string | Read by `env_config`: one environment, by exact name. |
-| `locale` | string | Read by `i18n`: one locale's files and coverage. |
-| `offset`, `limit` | integer | Read by `gems`, `env_config` and `i18n`. Defaults: 0 and 50. |
+Parameters: [`rails_get_config` in the Tools Reference](TOOLS.md#rails_get_config).
 
 A parameter the asked section does not read is named in the answer as ignored.
 
@@ -632,13 +594,7 @@ rails_get_config(section: "env", detail: "summary")
 
 Returns test infrastructure details. Optionally filter by model or controller to find existing tests.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `model` | string | Show tests for a specific model (e.g. `User`). Also searches concern test paths (`spec/models/concerns/`, `test/models/concerns/`). |
-| `controller` | string | Show tests for a specific controller (e.g. `Posts`). |
-| `detail` | string | `summary` / `standard` (default) / `full`. |
+Parameters: [`rails_get_test_info` in the Tools Reference](TOOLS.md#rails_get_test_info).
 
 ```
 rails_get_test_info()
@@ -652,14 +608,7 @@ rails_get_test_info(model: "User")
 
 Returns Stimulus controller details: targets, values, actions, outlets, classes.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `controller` | string | Specific Stimulus controller name (e.g. `hello`, `filter-form`). Case-insensitive. |
-| `detail` | string | `summary` / `standard` (default) / `full` |
-| `limit` | integer | Max controllers to return when listing. Default: 50. |
-| `offset` | integer | Skip controllers for pagination. Default: 0. |
+Parameters: [`rails_get_stimulus` in the Tools Reference](TOOLS.md#rails_get_stimulus).
 
 **Examples:**
 
@@ -681,13 +630,7 @@ rails_get_stimulus(detail: "full")
 
 Returns view template contents, partials, and Stimulus controller references. In standard detail, includes **Schema Hints** for models inferred from instance variables, and opens with the form builders the views call (with counts) and the ViewComponents they render.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `controller` | string | Filter views by controller name (e.g. `posts`, `comments`). Use `layouts` for layout files. |
-| `path` | string | Specific view path relative to `app/views` (e.g. `posts/index.html.erb`). Returns full content. |
-| `detail` | string | `summary` / `standard` (default) / `full` |
+Parameters: [`rails_get_view` in the Tools Reference](TOOLS.md#rails_get_view).
 
 **Examples:**
 
@@ -712,14 +655,7 @@ rails_get_view(controller: "posts", detail: "full")
 
 Returns just enough context to make a surgical Edit to a file. Returns the target area with line numbers and surrounding code.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `file` | string | **Required.** File path relative to Rails root (e.g. `app/models/post.rb`). |
-| `near` | string | **Required** unless `line` is given. What to find - a method name, keyword, or string to locate (e.g. `scope`, `def index`). |
-| `context_lines` | integer | Lines of context above and below the match. Default: 5. |
-| `line` | integer | Show `context_lines` either side of this line number instead of searching for `near`. |
+Parameters: [`rails_get_edit_context` in the Tools Reference](TOOLS.md#rails_get_edit_context).
 
 **Examples:**
 
@@ -735,12 +671,7 @@ rails_get_edit_context(file: "app/controllers/posts_controller.rb", near: "def i
 
 Validates syntax of multiple files at once (Ruby, ERB, JavaScript). Optionally runs Rails-aware semantic checks. JavaScript needs `node` on the PATH; without it a file whose brackets balance is listed as skipped, not as OK.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `files` | array | **Required.** File paths relative to Rails root (e.g. `["app/models/post.rb", "app/views/posts/index.html.erb"]`). |
-| `level` | string | `syntax` (default) - check syntax only (fast). `rails` - syntax + semantic checks (partial existence, route helpers, column references, strong params vs schema, callback methods, route-action consistency, has_many dependent, FK indexes, Stimulus controllers). |
+Parameters: [`rails_validate` in the Tools Reference](TOOLS.md#rails_validate).
 
 **Examples:**
 
@@ -762,22 +693,7 @@ rails_validate(files: ["app/views/posts/index.html.erb"], level: "rails")
 
 Ripgrep-powered regex search across the codebase.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `pattern` | string | **Required.** Regex pattern or method name to search for. With `definition` or `class`, a plain method or constant name matches literally (`valid?`), anything else as a regex (`generate_.*`). |
-| `path` | string | Subdirectory to search in (e.g. `app/models`, `config`). Default: entire app. |
-| `file_type` | string | Filter by file extension (e.g. `rb`, `erb`, `js`). Alphanumeric only. |
-| `match_type` | string | `any` (default), `definition` (def lines whose method name contains the pattern), `class` (class/module lines whose name contains it), `call` (call sites only), `trace` (**full picture** - definition with class context + source code + internal calls + sibling methods + callers with route chain + test coverage separated). |
-| `exact_match` | boolean | Match the pattern literally, whole-word where its edges are word characters. `def reblog?` does not match `def reblog`. Default: false. |
-| `exclude_tests` | boolean | Exclude test/spec/features directories. Default: false. |
-| `group_by_file` | boolean | Group results by file with match counts. Default: false. |
-| `offset` | integer | Skip this many lines for pagination. Default: 0. |
-| `limit` | integer | Max lines to return; the default is sized in matches. |
-| `context_lines` | integer | Lines of context before and after each match (like grep -C). Default: 2, max: 5. |
-
-Smart result limiting, sized in matches: under 10 shows all, 10-100 shows half, over 100 caps at 100. `offset` and `limit` count emitted lines, so a search with context returns more lines than matches. The header says how many matches were found, how many the page shows, and whether the line cap was reached. The cap always holds the first match and the context before it, so a `max_search_results` below `context_lines + 1` is raised to that. Once it names the cap, the count covers only the lines it scanned, so it is written `N+`.
+Parameters: [`rails_search_code` in the Tools Reference](TOOLS.md#rails_search_code).
 
 **Examples:**
 
@@ -809,17 +725,13 @@ rails_search_code(pattern: "\\w+Job", match_type: "class")
   → Only class/module definitions whose name matches the regex
 ```
 
-**Security:** Uses `Open3.capture3` with array arguments (no shell injection). Validates file_type. Blocks path traversal. Respects `excluded_paths` and `sensitive_patterns` config on both backends, and the Ruby fallback reads the ignore files ripgrep reads and ranks them the way ripgrep does: `.rgignore` over `.ignore` over `.gitignore` (each scoped to its own directory) over `.git/info/exclude` over the global excludes file, the file type deciding before depth, which breaks ties only within one type; `.ignore` and `.rgignore` apply outside a git repository too, and a directory the rules ignore is never entered. As ripgrep does, the fallback also reads the ignore files of every directory above the app, the git ones only as far up as the nearest `.git` (a file for a worktree or submodule), so an app nested in a larger repository gets that repository's rules and a repository nested in the app stops the app's `.gitignore`. Patterns match case-sensitively, symlinks are not followed but for a directory linked in from the app's git repository, which both search under the app's name for it, and a file with a NUL byte in its first 64 KiB is skipped unread, all as in ripgrep, so the two return the same set.
+**Security:** Uses `Open3.capture3` with array arguments (no shell injection), validates `file_type`, blocks path traversal, and respects `excluded_paths` and `sensitive_patterns` on both backends; [`rails_search_code`](TOOLS.md#rails_search_code) gives the rules the Ruby fallback follows to return the files ripgrep would.
 
 ### rails_analyze_feature
 
 Full-stack feature analysis: models, controllers, routes, services, jobs, views, Stimulus controllers, tests, related models, concerns, callbacks, channels, mailers, and environment dependencies in one call.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `feature` | string | **Required.** Feature keyword to search for (e.g. `authentication`, `User`, `payments`, `orders`). Case-insensitive partial match across models, controllers, and routes. |
+Parameters: [`rails_analyze_feature` in the Tools Reference](TOOLS.md#rails_analyze_feature).
 
 **Examples:**
 
@@ -845,14 +757,7 @@ rails_analyze_feature(feature: "orders")
 
 Runs Brakeman static security analysis on the Rails app. Detects SQL injection, XSS, mass assignment, command injection, and other vulnerabilities. Uses the app's `brakeman` gem, or a `brakeman` gem installed for the same Ruby when the bundle has none. Returns installation instructions when neither is there.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `files` | array | Filter results to specific files (e.g. `["app/controllers/users_controller.rb"]`). Omit to scan entire app. |
-| `confidence` | string | Minimum confidence: `high`, `medium`, `weak` (default) |
-| `checks` | array | Run only specific checks (e.g. `["CheckSQL", "CheckXSS"]`) |
-| `detail` | string | `summary` (counts only), `standard` (file/line + message, default), `full` (+ code snippets + CWE + remediation links) |
+Parameters: [`rails_security_scan` in the Tools Reference](TOOLS.md#rails_security_scan).
 
 **Examples:**
 
@@ -873,13 +778,7 @@ rails_security_scan(detail: "full", checks: ["CheckSQL"])
 
 Get ActiveSupport::Concern details: public methods, included modules, and which models/controllers include it. Specify a name for full detail, or omit to list all concerns. Filter by type to narrow to model or controller concerns.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `name` | string | Concern module name (e.g. `Searchable`, `Authenticatable`). Omit to list all concerns. |
-| `type` | string | Filter by concern type, the name the listing's section headings print: `model`, `controller`, `mailer`, the root a concern outside every concerns directory lives in (`service`, `lib`), `other`, or `all` (default). |
-| `detail` | string | `summary` / `standard` (default) / `full`. Only read when `name` is given: `full` adds each method's source code, `summary` and `standard` both return method signatures. The listing is the same at every level. |
+Parameters: [`rails_get_concern` in the Tools Reference](TOOLS.md#rails_get_concern).
 
 **Examples:**
 
@@ -900,12 +799,7 @@ rails_get_concern(type: "model")
 
 Get ActiveRecord model callbacks grouped by type, in Rails event order: before/after/around for validation, save, create, update, destroy. Specify a model for one model's callbacks, or omit to see all models with their callbacks.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `model` | string | Model class name (e.g. `User`, `Post`). Omit to see all models with their callbacks. |
-| `detail` | string | `summary` / `standard` (default) / `full`. summary: model names + callback counts. standard: callbacks by type in Rails event order. full: callbacks with method source code. |
+Parameters: [`rails_get_callbacks` in the Tools Reference](TOOLS.md#rails_get_callbacks).
 
 **Examples:**
 
@@ -937,14 +831,7 @@ read from the running app; Rails' own callbacks are left out.
 
 Get the app's Rails helper modules: method signatures, the view helpers controllers declare with `helper_method`, and which views call each helper. Helper modules that gems or `on_load` hooks add are not listed; on a booted app the `helper_method` names they declare are, and on the static tier `detail:"full"` names the helpers of gems the lockfile holds, checked against the locked version. Specify a helper for full detail, or omit to list all helpers with method counts.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `helper` | string | Helper module name (e.g. `ApplicationHelper`, `UsersHelper`). Omit to list all helpers. |
-| `detail` | string | `summary` / `standard` (default) / `full`. summary: names + method counts. standard: names + method signatures. full: method signatures + view cross-references. |
-| `limit` | integer | Max helpers to return. Default: 50. |
-| `offset` | integer | Skip this many helpers for pagination. Default: 0. |
+Parameters: [`rails_get_helper_methods` in the Tools Reference](TOOLS.md#rails_get_helper_methods).
 
 **Examples:**
 
@@ -965,12 +852,7 @@ rails_get_helper_methods(detail: "full")
 
 Analyze service objects in app/services/, app/interactions/ and app/interactors/: patterns, interfaces, dependencies, and side effects. Specify a service for full detail, or omit to detect the common pattern and list all services.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `service` | string | Service class name or filename (e.g. `CreateOrder`, `create_order`). Omit to list all services with pattern detection. |
-| `detail` | string | `summary` / `standard` (default) / `full`. summary: names only. standard: names + method signatures + line counts. full: everything including side effects, error handling, and callers. |
+Parameters: [`rails_get_service_pattern` in the Tools Reference](TOOLS.md#rails_get_service_pattern).
 
 **Examples:**
 
@@ -991,12 +873,7 @@ rails_get_service_pattern(detail: "full")
 
 Analyze background jobs in app/jobs/, app/workers/ and app/sidekiq/: queues, retries, perform signatures, guards, and what they call. Specify a job for full detail, or omit to list all jobs with queue names and retry config.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `job` | string | Job class name or filename (e.g. `SendWelcomeEmailJob`, `send_welcome_email`). Omit to list all jobs. |
-| `detail` | string | `summary` / `standard` (default) / `full`. summary: names + queues. standard: names + queues + retries + what they call. full: everything including guards, broadcasts, schedules, and enqueuers. |
+Parameters: [`rails_get_job_pattern` in the Tools Reference](TOOLS.md#rails_get_job_pattern).
 
 **Examples:**
 
@@ -1017,12 +894,7 @@ rails_get_job_pattern(detail: "full")
 
 Analyze a partial's interface: local variables it expects, where it's rendered from, and what methods are called on each local. Use when rendering a partial, understanding what locals to pass, or refactoring partial dependencies.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `partial` | string | **Required.** Partial path relative to app/views (e.g. `shared/status_badge`, `users/form`). The leading underscore is optional. |
-| `detail` | string | `summary` / `standard` (default) / `full`. summary: locals list + usage count. standard: locals + usage examples from codebase. full: locals + usage + full partial source. |
+Parameters: [`rails_get_partial_interface` in the Tools Reference](TOOLS.md#rails_get_partial_interface).
 
 **Examples:**
 
@@ -1043,13 +915,7 @@ rails_get_partial_interface(partial: "shared/card", detail: "full")
 
 Map Turbo Streams and Frames across the app: model broadcasts, channel subscriptions, frame tags, and DOM target mismatches. Filter by stream or controller name.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `detail` | string | `summary` / `standard` (default) / `full`. summary: count of streams, frames, model broadcasts. standard: each stream with source to target. full: everything including inline template refs and DOM IDs. |
-| `stream` | string | Filter by stream/channel name (e.g. `notifications`, `messages`). Shows only broadcasts and subscriptions for this stream. |
-| `controller` | string | Filter by controller name (e.g. `messages`, `comments`). Shows Turbo usage in that controller's views and actions. |
+Parameters: [`rails_get_turbo_map` in the Tools Reference](TOOLS.md#rails_get_turbo_map).
 
 **Examples:**
 
@@ -1068,29 +934,21 @@ rails_get_turbo_map(controller: "messages", detail: "full")
 
 ### rails_get_context
 
-Get cross-layer context in a single call - combines schema, model, controller, routes, views, stimulus, and tests. Automatically includes **Schema Hints** for models referenced in controller/view code. Use when you need full context for implementing a feature or modifying an action.
+Get cross-layer context in a single call - controller (and action): its source, model, routes and views; model: model details, schema and tests; feature: the feature analysis and schema tables. Stimulus, tests for a controller and the rest come only with `include`. Automatically includes **Schema Hints** for models referenced in controller/view code. Use when you need full context for implementing a feature or modifying an action.
 
-**Parameters:**
-
-| Param | Type | Description |
-|-------|------|-------------|
-| `controller` | string | Controller name (e.g. `PostsController`). Returns action source, filters, strong params, routes, views. |
-| `action` | string | Specific action name (e.g. `create`). Requires controller. Returns full action context. |
-| `model` | string | Model name (e.g. `Post`). Returns schema, associations, validations, scopes, callbacks, tests. |
-| `feature` | string | Feature keyword (e.g. `post`). Like analyze_feature but includes schema columns and scope bodies. |
-| `include` | array | Extra context to append in any mode: `stimulus`, `turbo`, `services`, `jobs`, `conventions`, `helpers`, `env`, `callbacks`. |
+Parameters: [`rails_get_context` in the Tools Reference](TOOLS.md#rails_get_context).
 
 **Examples:**
 
 ```
 rails_get_context(controller: "PostsController", action: "create")
-  → Controller action source + model details + routes + views - everything for that action
+  → Controller action source + model details + routes + views (add include: ["stimulus", "tests"] for those)
 
 rails_get_context(model: "User")
   → Model details + schema columns + the names of its tests
 
 rails_get_context(feature: "orders")
-  → Full-stack feature analysis including schema columns and scope bodies
+  → Full-stack feature analysis plus the schema columns of matching models
 ```
 
 **Returns:** Combined context from multiple tools in a single response. For controller+action: controller source with filters, inferred model details, matching routes, and view templates. For model: model details with associations/validations/scopes, schema columns with types, and the names of the tests in its test file. For feature: delegates to full-stack feature analysis.
@@ -1220,21 +1078,14 @@ claude mcp add rails-ai-context -- cmd /d /c bundle exec rails-ai-context serve
 
 ### Claude Desktop
 
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
+Claude Desktop gets no config file from the install, and it starts servers from its own folder with its own `PATH`, so a bare `bundle` or `rails-ai-context` command may not be found, or may run under another Ruby. Print an entry that works from anywhere, with the full Ruby path and `--app-path` naming the app:
 
-```json
-{
-  "mcpServers": {
-    "rails-ai-context": {
-      "command": "bundle",
-      "args": ["exec", "rails-ai-context", "serve"],
-      "cwd": "/path/to/your/rails/app"
-    }
-  }
-}
+```bash
+rails-ai-context mcp-entry               # standalone install
+bundle exec rails-ai-context mcp-entry   # in the Gemfile
 ```
 
-Or for standalone: replace `"command": "bundle"` / `"args": ["exec", "rails-ai-context", "serve"]` with `"command": "rails-ai-context"` / `"args": ["serve"]`. On Windows, start either through `cmd /d /c`: `"command": "cmd"`, with `"/d", "/c"` ahead of the rest of the args.
+Merge the printed `rails-ai-context` entry under `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows), and run it again after the app moves or its Ruby changes ([Other MCP clients](SETUP.md#other-mcp-clients)).
 
 ### Cursor
 
@@ -1306,8 +1157,9 @@ if defined?(RailsAiContext) && RailsAiContext.respond_to?(:configure)
     # Presets: :full (40 introspectors, default) or :standard (17)
     config.preset = :full
 
-    # Cherry-pick on top of a preset
-    config.introspectors += %i[views turbo auth api]
+    # Or start from :standard and add what it leaves out (:full already runs all 40)
+    # config.preset = :standard
+    # config.introspectors += %i[views api]
 
     # --- Context files ---
 
@@ -1332,7 +1184,7 @@ if defined?(RailsAiContext) && RailsAiContext.respond_to?(:configure)
     config.cache_ttl = 60
 
     # Additional MCP tool classes to register alongside built-in tools
-    # config.custom_tools = [MyApp::Tools::CustomTool]
+    # config.custom_tools = ["MyApp::Tools::CustomTool"]  # class name as string - resolved after boot
 
     # Exclude specific built-in tools (e.g. if you don't use Brakeman)
     # config.skip_tools = %w[rails_security_scan]
@@ -1380,10 +1232,7 @@ if defined?(RailsAiContext) && RailsAiContext.respond_to?(:configure)
     # app/views size the doctor warns past - not a read cap (default: 10MB)
     # config.max_view_total_size = 10_000_000
 
-    # Accepted and stored; no check reads it (default: 1MB)
-    # config.max_view_file_size = 1_000_000
-
-    # Max search results per call (default: 200)
+    # Max lines a search may emit per call, matches and context together (default: 200)
     # config.max_search_results = 200
 
     # Max files per validate call (default: 50)
@@ -1401,7 +1250,8 @@ if defined?(RailsAiContext) && RailsAiContext.respond_to?(:configure)
 
     # --- Live reload ---
 
-    # Auto-invalidate MCP tool caches on file changes
+    # Tell connected clients when files change, so they re-query.
+    # Answers follow edits either way: each tool call checks the files first.
     # :auto - enable if `listen` gem is available (default)
     # true  - enable, raise if `listen` is missing
     # false - disable entirely
@@ -1457,7 +1307,6 @@ end
 | `max_test_file_size` | Integer | `1_000_000` | Test file read limit (1MB) |
 | `max_schema_file_size` | Integer | `10_000_000` | schema.rb / structure.sql parse limit (10MB) |
 | `max_view_total_size` | Integer | `10_000_000` | Doctor threshold: app/views above this warns (10MB). Not a read cap |
-| `max_view_file_size` | Integer | `1_000_000` | Accepted and stored; no check reads it (1MB). Not a read cap |
 | `max_search_results` | Integer | `200` | Max lines a search may emit per call, matches and context together |
 | `max_validate_files` | Integer | `50` | Max files per validate call |
 | `excluded_controllers` | Array | `DeviseController`, etc. | Controller classes hidden from listings |
@@ -1474,7 +1323,7 @@ end
 | `query_timeout` | Number | `5` | `rails_query` statement timeout in seconds, a positive number |
 | `query_row_limit` | Integer | `100` | Max rows `rails_query` returns (1 to 1000) |
 | `query_redacted_columns` | Array | `password_digest`, `encrypted_password`, tokens, etc. | Column names `rails_query` refuses: a query naming one is rejected before it runs, and a returned column of that name comes back `[FILTERED]` |
-| `query_allowed_columns` | Array | `[]` | Column names to exempt from the built-in secret column names. It does not release an `encrypts` column |
+| `query_allowed_columns` | Array | `[]` | Column names exempted from the built-in secret column names and from `query_redacted_columns`. It does not release an `encrypts` column |
 | `allow_query_in_production` | Boolean | `false` | Allow `rails_query` outside development and test |
 | `log_lines` | Integer | `50` | Default number of lines `rails_read_logs` tails |
 | `instrumentation_include_arguments` | Boolean | `false` | Forward raw tool arguments in `ActiveSupport::Notifications` events |
@@ -1511,7 +1360,7 @@ Core Rails structure only. Use `config.preset = :standard` for a lighter footpri
 | `models` | Associations, validations, scopes, enums, callbacks, concerns, instance methods, class methods. Source-level macros via Prism AST (single-pass, 8 listeners): `has_secure_password`, `encrypts`, `normalizes`, `delegate`, `serialize`, `store`, `generates_token_for`, `has_one_attached`, `has_many_attached`, `has_rich_text`, `broadcasts`, `broadcasts_to`, `broadcasts_refreshes`, `broadcasts_refreshes_to`. Every result tagged `[VERIFIED]` or `[INFERRED]`. |
 | `routes` | All routes with HTTP verbs, paths, controller actions, route names, API namespaces, mounted engines. |
 | `jobs` | ActiveJob classes with queue names. Mailers with action methods. Action Cable channels. |
-| `gems` | 127 notable gems categorized: auth, jobs, frontend, api, database, files, testing, deploy, monitoring, admin, pagination, search, forms, server, notifications, validation, utilities, services, payments. |
+| `gems` | 129 notable gems categorized: auth, jobs, frontend, api, database, files, testing, deploy, monitoring, admin, pagination, search, forms, server, notifications, validation, utilities, services, payments. |
 | `conventions` | Architecture patterns (MVC, service objects, STI, polymorphism, etc.), directory structure with file counts, config files, detected patterns. |
 | `controllers` | Actions, filters (before/after/around with only/except), strong params methods, parent class, API controller detection, concerns. |
 | `tests` | Test framework (rspec/minitest), factories/fixtures with locations and counts, system tests, CI config files, coverage tool, test helpers, VCR cassettes. |
@@ -1521,7 +1370,7 @@ Core Rails structure only. Use `config.preset = :standard` for a lighter footpri
 | `view_templates` | View file contents, partial references, Stimulus data attributes, model field usage in partials. |
 | `components` | ViewComponent/Phlex components: props, slots, previews, sidecar assets, usage examples. |
 | `turbo` | Turbo Frames (IDs and files), Turbo Stream templates, model broadcasts (`broadcasts_to`, `broadcasts`). |
-| `auth` | Devise models with modules, Rails 8 built-in auth, has_secure_password, policy classes in app/policies (named Pundit only when the app bundles it), an Ability class (named CanCanCan only when the app bundles it), CORS config, CSP config. |
+| `auth` | Devise models with modules, Rails 8 built-in auth, has_secure_password, policy classes in app/policies, packs or engines (named Pundit only when the app bundles it), an Ability class (named CanCanCan only when the app bundles it), CORS config, CSP config. |
 | `performance` | N+1 query risks, missing counter_cache, missing FK indexes, Model.all anti-patterns, eager load candidates. |
 | `i18n` | Default locale, available locales, locale files with key counts, backend class, parse errors. |
 
@@ -1545,7 +1394,7 @@ Includes all standard introspectors plus:
 | `env_config` | Per-environment config files (`config/environments/*.rb`): notable toggles (`force_ssl`, `eager_load`, caching, log level, queue adapter, mailer delivery) with URI credentials redacted, assigned config keys, plus the keys `config/application.rb` sets for every environment and the keys each `config_for` YAML file gives. |
 | `multi_database` | Multiple databases, replicas, sharding config, model-specific `connects_to` declarations. database.yml parsing fallback. |
 | `frontend_frameworks` | Frontend JS framework detection (React/Vue/Svelte/Angular), mounting strategy (Inertia/react-rails), TypeScript config, state management, package manager. |
-| `database_stats` | PostgreSQL approximate row counts via `pg_stat_user_tables`. Gracefully skips on non-PostgreSQL adapters. |
+| `database_stats` | Approximate row counts per table: `pg_stat_user_tables` on PostgreSQL (plus dead rows), `information_schema` `TABLE_ROWS` on MySQL and MariaDB, a `COUNT(*)` capped at 100,000 rows on SQLite. Skips any other adapter. |
 | `initializers` | The `Rails.application.initializers` graph (name, owner, `before:`/`after:` edges) and a per-file summary of `config/initializers/*.rb`. |
 | `autoload` | Zeitwerk autoloaders with collapsed and ignored dirs, `autoload_paths`, `eager_load_paths`, custom inflections. |
 | `connection_pool` | Per-database adapter config: pool size, `checkout_timeout`, `reaping_frequency`, `prepared_statements`, replica flag, connection-handler roles. |
@@ -1564,9 +1413,9 @@ config.preset = :standard
 ### Cherry-picking introspectors
 
 ```ruby
-# Start with standard, add specific ones
+# Start with standard, add ones it leaves out (it already has turbo and auth)
 config.preset = :standard
-config.introspectors += %i[views turbo auth api]
+config.introspectors += %i[views api]
 
 # Or build from scratch
 config.introspectors = %i[schema models routes gems auth api]
@@ -1585,6 +1434,24 @@ config.introspectors = %i[schema models routes gems auth api]
 - `.claude/rules/*.md` - the schema, models and components rules load when Claude Code opens a file their `paths:` frontmatter matches; the overview and tools rules, written only with `generate_root_files` off, load in every session
 
 **MCP tools:** Available once the server is approved. `/mcp` lists it.
+
+### The Claude Code plugin
+
+How the plugin finds the app, picks a Ruby and loads its rules. The install steps are in [AI tool setup](SETUP.md#as-a-plugin), and what `doctor` checks for it is in [Troubleshooting](TROUBLESHOOTING.md#what-doctor-reads-for-the-claude-code-plugin).
+
+**Where it runs:** Claude Code reads `.claude/settings.json` only from the folder a session starts in, so project scope reaches sessions started in the app's folder. For sessions started in a folder inside the app, or in a monorepo's app folder from the repository's root, enable it with `--scope local` (the git repository's `settings.local.json`) or at user scope. The server then reads the app Claude Code was started in, the app above that folder, or the one app below it, as every command does. At user scope the plugin starts in every project; outside a Rails app its server connects with no tools and tells the session why. A monorepo's root whose `bin/rails` boots an app below it serves that app, and an engine whose code is all in `lib/` serves its `test/dummy` or `spec/dummy` app.
+
+A local setting lives at the git repository's root, and a linked worktree's repository is the one it was added from. On macOS and Linux a local setting written at a git repository's root reaches every session in that repository, the apps' too. On Windows, and where the repository's root is your home folder or belongs to another user, a local setting reaches only sessions started in the folder it was written in. Where `init` at a repository's root wrote an app's own `.mcp.json`, which sessions started in the app read, a `--scope local` install that reaches those sessions runs the plugin beside it; `doctor` names the one to turn off.
+
+**A folder of apps:** On Windows the plugin serves one app per session: in a folder of several apps its server connects with no tools and names each app and the `--app-path` command that runs its tools. Elsewhere a folder that holds several apps serves them all from one server (rails-ai-context 5.38.0 or later): every tool takes an `app` argument naming the app, the session-start rules list the names, and each app's own server starts at the first call that names it. Once it has started, the list follows that app's own tools (its custom tools, its `skip_tools`, an older bundled copy's arguments, under a name ending in the app's) and Claude Code reads it again. An app whose server stops is started again at its next call, and the failed call says what it printed last. Resources name the app in the URI (`rails-ai-context://apps/<app>/schema`). Each answer's paths are relative to its app's folder, which the server's instructions name. The design is in [ADR-0012](adr/0012-one-plugin-server-serves-every-app-in-the-session.md).
+
+**How it picks a Ruby:** The plugin runs the gem installed for the `ruby` on Claude Code's `PATH`. A shim version manager (rbenv, asdf, or mise with its shims on `PATH`) picks that Ruby by the folder Claude Code starts in: that folder's `.ruby-version` or `.tool-versions`, or the global one, so a session started above the app runs that folder's Ruby. A shell-hook one (rvm, chruby, `mise activate`) leaves the Ruby of the shell that started Claude Code, and a Claude Code started from the Dock or an IDE may see the system Ruby instead. An app that also has the gem in its Gemfile gets its bundled copy, as with any standalone install, a bundle kept under its own path such as `vendor/bundle` too. A copy from git is the exception: the installed copy serves and the app's boot loads the git copy over it, so point the Gemfile at a release or a `path:` checkout.
+
+In a folder of apps, each app's server starts as the `ruby` on `PATH` in that app's folder. Where rbenv's, asdf's or mise's shims are on `PATH`, the shim picks that Ruby by the app's own `.ruby-version` or `.tool-versions`, whatever folder the session started in or pinned: ahead of the first shims folder on `PATH`, the server leaves out each folder under the manager's own `versions/` or `installs/` (where its `exec` or `mise x` put the session's Ruby) and keeps every other folder, such as a system Ruby's `/usr/bin`. It also leaves out the variables that name the session's version. rvm, chruby and `mise activate` without shims pick a Ruby only through a shell hook, which a server's child never runs, so there every app runs the session's Ruby; where an app's version file names another Ruby, the first answer for that app says so. An app whose shim picks another Ruby than the server's gets none of the server's gems, so it needs the gem installed for its own Ruby. The server asks the shim which Ruby it runs once per app, and again at the app's next server start after a version file changes: the app's own or a parent folder's, or the manager's global one (rbenv's `version`, the home folder's `.tool-versions`, mise's global config).
+
+**When the rules load:** The hook skips them where Claude Code already loads the generator's rules for that session: from the app's `CLAUDE.md` or `.claude/rules/rails-mcp-tools.md`, or from its `AGENTS.md` where `CLAUDE.md` imports it or no `CLAUDE.md` is on the way up from the folder the session started in, or from a `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` on that way up that carries them, as an engine's above its test/dummy app does (your own `~/.claude/CLAUDE.md` does not count). It skips them too where `.rails-ai-context.yml` or a configure block in `config/application.rb`, the environment's file or an initializer sets `anti_hallucination_rules` to `false` or `nil`; a block's value wins over the file's, as when the app boots. It reads the app's settings without running them, with the installed gem's static reader, as the static tier does. Rule 3 leaves out the `rails_get_config` sections `skip_tools` turns off, in the YAML or a literal list, assigned or appended (`=`, `<<` chained or not, `+=`, `|=`, `push`, `append`, `concat`), a symbol appended in place included. Where the reader cannot follow a `skip_tools` line (a Set, or a value built at boot), rule 3 names no section, and where it cannot read the settings at all, the rules stay on. A session started above the app gets the rules from the hook, and once a file in the app is read, Claude Code also loads that app's `CLAUDE.md`, so such a session can hold them twice. So can a session resumed after the app's `CLAUDE.md` gained the rules (from `init`, `context` or a pull), until `/clear` or a compaction. A session gets no rules where the server has no tools for them to name, but for a folder of several apps on Windows: there the rules come with a last line naming the `rails-ai-context --app-path <app> tool <name>` commands to run instead.
+
+**What the install writes beside it:** Where the app's `.claude/settings.json` turns the plugin on, the install generator and `init` write no `.mcp.json` server and say why, and so does `init` in a folder holding one app, where that folder's own `.claude/settings.json` turns it on; it still writes the app's own `.mcp.json` for sessions started in the app, which do not read that folder's settings, and says so. In a folder of several apps whose own `.claude/settings.json` turns it on, `init` writes no Claude Code server either, since the plugin serves each app there, and names the per-app servers an earlier `init` left in `.mcp.json`, which would list every tool twice; `--prune` removes the ones it wrote, and names any you wrote or added a key to, for you to remove. Where only your own settings turn it on, they still write one for the team, and their next step says to turn it off for yourself with `/mcp`.
 
 ### Cursor
 
@@ -1749,7 +1616,7 @@ gem "listen", group: :development
 
 The standalone binary's `rails-ai-context watch` also finds a `listen` installed with `gem install listen`, the way it finds its own dependencies outside the app's bundle; a `listen` the app's bundle locks still wins.
 
-Watches for changes in: `app/`, `config/`, `db/`, `lib/`, `rakelib/`, `test/`, `spec/`, plus the app directories of packs, in-repo engines and `extra_app_paths`, and regenerates only the files that changed (diff-aware, skips unchanged files).
+Watches the folders listed under [`watch`](CLI.md#watch) and regenerates only the files that changed (diff-aware, skips unchanged files).
 
 ---
 
@@ -1765,7 +1632,7 @@ One save a reload can miss: Bootsnap's compile cache knows a Ruby file by its si
 
 ### How it works
 
-1. A background thread watches `app/`, `config/`, `db/`, `lib/`, `rakelib/`, `test/` and `spec/` (plus the app directories of packs, in-repo engines and `extra_app_paths`) for changes
+1. A background thread watches the folders Watch Mode watches ([the list](CLI.md#watch)) for changes
 2. On change (debounced 1.5s), it checks the file fingerprint to avoid false positives
 3. If files truly changed, it:
    - Sends `notifications/resources/list_changed` to the AI client
@@ -1807,7 +1674,7 @@ end
 | | Watch Mode (`rails ai:watch`) | Live Reload (`rails ai:serve`) |
 |---|---|---|
 | **Trigger** | File changes | File changes |
-| **Action** | Regenerates static context files (CLAUDE.md, etc.) | Invalidates MCP tool caches + notifies AI client |
+| **Action** | Regenerates static context files (CLAUDE.md, etc.) | Notifies AI client (each tool call checks the files itself) |
 | **Use case** | Keep committed files up to date | Keep live MCP sessions fresh |
 | **Transport** | N/A (writes to disk) | stdio and HTTP |
 
@@ -1832,8 +1699,8 @@ Works in:
 - Code search uses `Open3.capture3` with array arguments - **no shell injection**
 - File paths are validated against **path traversal** attacks
 - Credentials and secret values are **never exposed** - only key names are introspected
-- The gem makes **no outbound network requests**
-- File type validation prevents arbitrary file access in code search
+- **Offline except where named** - no network calls except optional `rails_search_docs` with `fetch: true`, and the standalone binary's daily version check against rubygems.org (`RAILS_AI_CONTEXT_NO_UPDATE_CHECK=1` turns it off)
+- Code search takes a `file_type` of letters and digits only, so it cannot inject options into the search command
 - Search output is capped at `max_search_results` lines (default 200) to prevent resource exhaustion
 
 ---
@@ -1849,10 +1716,14 @@ Works in:
 
 ### Context files are too large
 
+Compact mode is the default, so first check that nothing sets `context_mode` to `:full` (the initializer, `.rails-ai-context.yml` or `CONTEXT_MODE=full`). Then give the root file a smaller budget:
+
 ```ruby
-# Switch to compact mode (default in v0.7+)
-config.context_mode = :compact
+# Non-blank lines of the root file's gem-managed block (default 150)
+config.claude_max_lines = 100
 ```
+
+Or set `config.generate_root_files = false` to write the split rule files without a root file.
 
 ### MCP tool responses are too large
 

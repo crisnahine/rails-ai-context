@@ -285,7 +285,18 @@ RSpec.describe RailsAiContext::Tools::SafeCall do
         define_singleton_method(:call) { |server_context: nil| text_response("inner") }
       end
 
-      expect(inner.call.content.first[:text]).to eq("inner")
+      inner_answer = nil
+      outer = build_tool do
+        input_schema(properties: { detail: { type: "string", enum: RailsAiContext::DetailLevel::ALL } })
+        define_singleton_method(:call) do |detail: nil, server_context: nil|
+          inner_answer = inner.call
+          text_response("outer")
+        end
+      end
+
+      outer.call(detail: "bogus")
+
+      expect(inner_answer.content.first[:text]).to eq("inner")
     end
 
     it "shortens an absurd detail rather than echoing it past the truncation cap" do
@@ -303,7 +314,7 @@ RSpec.describe RailsAiContext::Tools::SafeCall do
     # append_note rebuilds the response, so anything it forgets to carry over
     # is silently dropped. No tool sets these today; nothing says one won't.
     it "keeps the rest of the response it rebuilds" do
-      # `meta` only exists on mcp 1.0+, and the gemspec supports >= 0.8.
+      # `meta` arrived in mcp 0.13, the gemspec floor; SafeCall.rebuilt still asks for it.
       supports_meta = MCP::Tool::Response.instance_methods.include?(:meta)
       extra = supports_meta ? { meta: { source: "spec" } } : {}
 
@@ -325,10 +336,11 @@ RSpec.describe RailsAiContext::Tools::SafeCall do
       expect(response.meta).to eq(source: "spec") if supports_meta
     end
 
-    # `meta` arrived in mcp 1.0; the gemspec supports >= 0.8. Reading or
-    # passing it unconditionally turns a good answer into "Tool X failed:
-    # NoMethodError" on the versions that lack it, and the lockfile resolves
-    # a version that has it, so nothing else would notice.
+    # `meta` arrived in mcp 0.13, the gemspec floor, and SafeCall.rebuilt still
+    # asks for it rather than assuming it. Reading or passing it unconditionally
+    # would turn a good answer into "Tool X failed: NoMethodError" on a response
+    # that lacks it, and the lockfile resolves a version that has it, so nothing
+    # else would notice.
     it "still appends the note on an SDK whose response has no meta" do
       metaless = Class.new do
         attr_reader :content, :structured_content
@@ -462,7 +474,7 @@ RSpec.describe RailsAiContext::Tools::SafeCall do
 
       response = tool.call
       text = response.content.first[:text]
-      gem_root = File.expand_path("../../../../..", __dir__)
+      gem_root = File.expand_path("../../../..", __dir__)
 
       expect(response.error?).to be(true)
       expect(text).to include("lib/rails_ai_context/tools/base_tool.rb:")
@@ -490,6 +502,127 @@ RSpec.describe RailsAiContext::Tools::SafeCall do
         expect(text).not_to include(dir)
       ensure
         Object.send(:remove_const, :OutsideProbe) if defined?(OutsideProbe)
+      end
+    end
+
+    # A SyntaxError message starts with the absolute path of the file that cannot load.
+    it "keeps the machine's paths out of the message it echoes" do
+      Dir.mktmpdir do |dir|
+        script = File.join(dir, "broken_probe.rb")
+        File.write(script, "class BrokenProbe\n  def a(\nend\n")
+        tool = build_tool do
+          input_schema(properties: {})
+          define_singleton_method(:call) { |server_context: nil| load script }
+        end
+
+        text = tool.call.content.first[:text]
+
+        expect(text).to start_with("Tool rails_spec_probe failed: SyntaxError: broken_probe.rb:3:")
+        expect(text).not_to include(dir)
+      end
+    end
+
+    context "with a home folder in the message" do
+      def message_line(error, root: nil)
+        tool = build_tool do
+          input_schema(properties: {})
+          define_singleton_method(:rails_app) { root && Struct.new(:root).new(Pathname.new(root)) }
+          define_singleton_method(:call) { |server_context: nil| raise error }
+        end
+        tool.call.content.first[:text].lines.first.chomp.delete_prefix("Tool rails_spec_probe failed: ")
+      end
+
+      {
+        "macOS" => "/Users/Jane Doe/shop/app/models/order.rb",
+        "Linux" => "/home/jane doe/shop/app/models/order.rb",
+        "Windows" => "C:/Users/Jane Doe/shop/app/models/order.rb",
+        "Windows, backslashes" => "C:\\Users\\Jane Doe\\shop\\app\\models\\order.rb"
+      }.each do |os, path|
+        it "names a #{os} file under a home with a space by its file alone" do
+          expect(message_line(Errno::ENOENT.new(path))).to eq("Errno::ENOENT: No such file or directory - order.rb")
+          expect(message_line(LoadError.new("cannot load such file -- #{path}"))).to eq("LoadError: cannot load such file -- order.rb")
+          expect(message_line(SyntaxError.new("#{path}:3: syntax errors found"))).to eq("SyntaxError: order.rb:3: syntax errors found")
+        end
+      end
+
+      {
+        "macOS" => "/Users/Jane Doe",
+        "Linux" => "/home/jane",
+        "Windows" => "C:\\Users\\Jane Doe\\"
+      }.each do |os, home|
+        it "names a #{os} home folder by ~" do
+          expect(message_line(Errno::EACCES.new(home))).to eq("Errno::EACCES: Permission denied - ~")
+        end
+      end
+
+      it "names a file under a quoted home by its file alone" do
+        line = message_line(RuntimeError.new("cannot read '/Users/Sean O'Brien/shop/config/app.yml' (closed)"))
+
+        expect(line).to eq("RuntimeError: cannot read 'app.yml' (closed)")
+      end
+
+      it "names each of two paths in one line by its file alone" do
+        line = message_line(RuntimeError.new("copy /home/jane doe/a.rb to C:\\Users\\Jane Doe\\b.rb failed"))
+
+        expect(line).to eq("RuntimeError: copy a.rb to b.rb failed")
+      end
+
+      it "names a path after a URI scheme by its file alone" do
+        allow(Dir).to receive(:home).and_return("/Users/Jane Doe")
+
+        expect(message_line(RuntimeError.new("bad file:///Users/Jane Doe/shop/x.rb"))).to eq("RuntimeError: bad file://x.rb")
+      end
+
+      {
+        "a home under another prefix" => "/System/Volumes/Data/Users/Jane Doe/shop/x.rb",
+        "a Linux home under another prefix" => "/var/home/jane doe/shop/x.rb",
+        "a path in escaped JSON" => "C:\\\\Users\\\\Jane Doe\\\\shop\\\\x.rb"
+      }.each do |shape, path|
+        it "names a file under #{shape} by its file alone" do
+          expect(message_line(Errno::ENOENT.new(path))).to eq("Errno::ENOENT: No such file or directory - x.rb")
+        end
+      end
+
+      it "names another user's home folder in a URL or after a colon by ~" do
+        expect(message_line(RuntimeError.new("bad file:///home/jane doe"))).to eq("RuntimeError: bad file://~")
+        expect(message_line(RuntimeError.new("not in /opt/bin:/Users/Jane Doe."))).to eq("RuntimeError: not in bin:~.")
+      end
+
+      it "keeps a web URL and a regex literal in the message whole" do
+        url = "GET https://api.example.com/users/someone/repos returned 404"
+        regex = "target of repeat operator is not specified: /\\d+\\s*\\w+/"
+
+        expect(message_line(RuntimeError.new(url))).to eq("RuntimeError: #{url}")
+        expect(message_line(RegexpError.new(regex))).to eq("RegexpError: #{regex}")
+      end
+
+      it "keeps the sentence after a bare home folder" do
+        line = message_line(RuntimeError.new("could not open /Users/jane while loading the config"))
+
+        expect(line).to eq("RuntimeError: could not open ~ while loading the config")
+      end
+
+      it "names a path in a message with bytes no encoding reads by its file alone" do
+        expect(message_line(RuntimeError.new("cannot open /home/j\xFFne/x.rb"))).to eq("RuntimeError: cannot open x.rb")
+      end
+
+      it "keeps the prose after a path whole" do
+        line = message_line(RuntimeError.new("cannot load such file -- /opt/gems/foo (required by lib/tasks/x.rake)"))
+
+        expect(line).to eq("RuntimeError: cannot load such file -- foo (required by lib/tasks/x.rake)")
+      end
+
+      it "names a home folder in the frame by ~" do
+        tool = build_tool { input_schema(properties: {}) }
+
+        expect(tool.send(:portable_origin, "/private/home/Jane Doe:3:in 'x'")).to eq("~:3:in 'x'")
+        expect(tool.send(:portable_origin, "/var/home/jane doe/x.rb:3:in 'x'")).to eq("x.rb:3:in 'x'")
+      end
+
+      it "names a file in an app whose root holds a space from that root" do
+        line = message_line(Errno::ENOENT.new("/Users/Jane Doe/shop/app/models/order.rb"), root: "/Users/Jane Doe/shop")
+
+        expect(line).to eq("Errno::ENOENT: No such file or directory - app/models/order.rb")
       end
     end
 

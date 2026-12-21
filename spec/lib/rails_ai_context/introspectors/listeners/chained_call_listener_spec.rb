@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::ChainedCallListener do
   it "detects method calls with receivers" do
@@ -59,6 +58,13 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::ChainedCallListener do
     RUBY
 
     expect(results.first[:location]).to eq(1)
+  end
+
+  it "detects a deeply nested method chain (a.b.c.variant(:thumb))" do
+    results = parse_and_dispatch("a.b.c.variant(:thumb)", :variant)
+    expect(results.size).to eq(1)
+    expect(results.first[:method]).to eq("variant")
+    expect(results.first[:args]).to eq([ :thumb ])
   end
 end
 

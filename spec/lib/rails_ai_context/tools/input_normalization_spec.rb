@@ -350,11 +350,11 @@ RSpec.describe "Tool input normalization" do
     end
 
     it "tries singular form for model test lookup" do
-      # find_test_file with plural "posts" should produce candidates including the singular form
+      # The plural "posts" has to be looked up under its singular too: the
+      # plural paths are always in the "Searched:" list, so they prove nothing.
       result = klass.call(model: "posts")
       text = result.content.first[:text]
-      # Should search for post_spec.rb / post_test.rb (singular) in addition to posts_spec.rb
-      expect(text).to include("post_spec.rb").or include("post_test.rb").or include("posts_spec.rb")
+      expect(text).to include("spec/models/post_spec.rb", "test/models/post_test.rb")
     end
   end
 end

@@ -10,6 +10,10 @@ module RailsAiContext
       # `collect_paths` returns whether it read the whole node, so a caller can tell a partly read write.
       module LiteralPaths
         APPENDING = %i[<< push append concat].to_set.freeze
+        # Calls that hand back the path they are called on; any other (`.parent`, `.glob`, `.sub`) builds a new one.
+        SAME_PATH = %i[to_s to_path freeze].to_set.freeze
+        # Calls on a list that hand back the paths it holds: `Dir[...].sort`, `.uniq`, `.map(&:to_s)`.
+        SAME_LIST = %i[sort uniq to_a compact flatten].to_set.freeze
 
         private
 
@@ -38,10 +42,20 @@ module RailsAiContext
         # the path relative to the app root.
         def collect_call_path(node)
           return collect_file_path(node) if @file && file_constant?(node.receiver)
-          return collect_paths(node.receiver) unless node.name == :join
+          return collect_paths(node.receiver) if same_list?(node)
+          return SAME_PATH.include?(node.name) && node.arguments.nil? ? collect_paths(node.receiver) : nil unless node.name == :join
 
           segments = app_root_join(node)
           push_path(File.join(*segments)) if segments
+        end
+
+        def same_list?(node)
+          return false unless node.receiver && node.arguments.nil?
+          # A literal list sorted holds its paths in another order; a glob's is the filesystem's anyway.
+          return node.block.nil? && !(node.name == :sort && node.receiver.is_a?(Prism::ArrayNode)) if SAME_LIST.include?(node.name)
+
+          symbol = node.block.expression if node.name == :map && node.block.is_a?(Prism::BlockArgumentNode)
+          symbol.is_a?(Prism::SymbolNode) && SAME_PATH.include?(symbol.unescaped.to_sym)
         end
 
         # `File.expand_path("x", __dir__)` and `File.join(__dir__, "x")`, read when the

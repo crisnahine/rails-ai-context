@@ -28,18 +28,15 @@ module RailsAiContext
       # app serves no MCP.
       def tool_ref(mcp_name, mcp_params = nil, cli_params = nil)
         if tool_mode == :cli
-          "`#{cli_cmd(RailsAiContext::CLI::ToolRunner.short_name(mcp_name), cli_params)}`"
+          "`#{tool_cli_cmd(mcp_name, cli_params)}`"
         else
           "`#{mcp_name}#{"(#{mcp_params})" if mcp_params}`"
         end
       end
 
-      # "`rails_get_schema` MCP tool", or the command in :cli mode. A
-      # parameter follows the name in prose, or goes into the command.
-      def tool_named(mcp_name, key = nil, value = nil)
-        return tool_ref(mcp_name, nil, ("#{key}=#{value}" if key)) if tool_mode == :cli
-
-        key ? "`#{mcp_name}` MCP tool with #{param_text(key, value)}" : "`#{mcp_name}` MCP tool"
+      # The command that runs an MCP tool, its name taken from the MCP name.
+      def tool_cli_cmd(mcp_name, cli_params = nil)
+        cli_cmd(RailsAiContext::CLI::ToolRunner.short_name(mcp_name), cli_params)
       end
 
       # The tools as a whole, in a sentence: in :cli mode, with how to run one.
@@ -91,11 +88,6 @@ module RailsAiContext
         return [] if served.empty?
 
         [ "", *served.map { |name, mcp_params, cli_params, purpose| "Use #{tool_ref(name, mcp_params, cli_params)} #{purpose}" } ]
-      end
-
-      # The named tools the server serves, each as tool_ref gives it.
-      def served_refs(*mcp_names)
-        mcp_names.select { |name| served?(name) }.map { |name| tool_ref(name) }
       end
 
       def tools_header
@@ -160,17 +152,18 @@ module RailsAiContext
         lines = []
         if served?("rails_onboard")
           lines.push("**New to this project?** Get a full walkthrough first:",
-                     tool_call("rails_onboard(detail:\"standard\")", cli_cmd("onboard", "detail=standard")), "")
+                     tool_call("rails_onboard(detail:\"standard\")", tool_cli_cmd("rails_onboard", "detail=standard")), "")
         end
         if served?("rails_get_context")
-          lines.push("**#{tool_ref("rails_get_context")} is your power tool** - bundles schema + model + controller + routes + views in one call:",
-                     tool_call("rails_get_context(controller:\"#{ex.controller}\", action:\"#{ex.action}\")", cli_cmd("context", "controller=#{ex.controller} action=#{ex.action}")),
-                     tool_call("rails_get_context(model:\"#{ex.model}\")", cli_cmd("context", "model=#{ex.model}")),
-                     tool_call("rails_get_context(feature:\"#{ex.feature}\")", cli_cmd("context", "feature=#{ex.feature}")), "")
+          lines.push("**#{tool_ref("rails_get_context")} is your power tool** - one call per mode, controller and action: source, model, routes and views; " \
+                     "model: details, schema and tests; feature: the feature analysis and schema tables:",
+                     tool_call("rails_get_context(controller:\"#{ex.controller}\", action:\"#{ex.action}\")", tool_cli_cmd("rails_get_context", "controller=#{ex.controller} action=#{ex.action}")),
+                     tool_call("rails_get_context(model:\"#{ex.model}\")", tool_cli_cmd("rails_get_context", "model=#{ex.model}")),
+                     tool_call("rails_get_context(feature:\"#{ex.feature}\")", tool_cli_cmd("rails_get_context", "feature=#{ex.feature}")), "")
         end
         if served?("rails_analyze_feature")
           lines.push("**#{tool_ref("rails_analyze_feature")} for broad discovery** - scans all layers (models, controllers, routes, services, jobs, views, tests):",
-                     tool_call("rails_analyze_feature(feature:\"authentication\")", cli_cmd("analyze_feature", "feature=authentication")), "")
+                     tool_call("rails_analyze_feature(feature:\"authentication\")", tool_cli_cmd("rails_analyze_feature", "feature=authentication")), "")
         end
         return [] if lines.empty?
 
@@ -180,10 +173,10 @@ module RailsAiContext
       end
 
       # The step, or nil when the server does not serve its tool.
-      def tool_step(mcp_name, mcp_params, cli_short, cli_params, note = nil)
+      def tool_step(mcp_name, mcp_params, cli_params, note = nil)
         return nil unless served?(mcp_name)
 
-        WorkflowStep.new([ tool_call_inline(mcp_name, mcp_params, cli_short, cli_params), note ].compact.join(" - "))
+        WorkflowStep.new([ tool_call_inline(mcp_name, mcp_params, cli_params), note ].compact.join(" - "))
       end
 
       # A titled workflow numbered over the steps left. One left with no tool
@@ -196,39 +189,39 @@ module RailsAiContext
       end
 
       # A one-call example under its title, or nothing when its tool is not served.
-      def tool_example(title, mcp_name, mcp_call, cli_short, cli_params)
-        served?(mcp_name) ? [ title, tool_call(mcp_call, cli_cmd(cli_short, cli_params)), "" ] : []
+      def tool_example(title, mcp_name, mcp_call, cli_params)
+        served?(mcp_name) ? [ title, tool_call(mcp_call, tool_cli_cmd(mcp_name, cli_params)), "" ] : []
       end
 
       def tools_workflow_section
         ex = guide_examples
         lines = workflow(
           "**Modify a model** (add field, change validation, add scope):",
-          tool_step("rails_get_context", "model:\"#{ex.model}\"", "context", "model=#{ex.model}", "schema + associations + validations in one call") ||
-            tool_step("rails_get_model_details", "model:\"#{ex.model}\"", "model_details", "model=#{ex.model}", "associations, validations, scopes and enums"),
+          tool_step("rails_get_context", "model:\"#{ex.model}\"", "model=#{ex.model}", "schema + associations + validations in one call") ||
+            tool_step("rails_get_model_details", "model:\"#{ex.model}\"", "model=#{ex.model}", "associations, validations, scopes and enums"),
           "Read the model file, make your edit",
-          tool_step("rails_migration_advisor", "action:\"add_column\", table:\"#{ex.table}\", column:\"rating\", type:\"integer\"", "migration_advisor",
+          tool_step("rails_migration_advisor", "action:\"add_column\", table:\"#{ex.table}\", column:\"rating\", type:\"integer\"",
                     "action=add_column table=#{ex.table} column=rating type=integer", "if schema change needed"),
-          tool_step("rails_validate", "files:[\"#{ex.model_file}\"], level:\"rails\"", "validate", "files=#{ex.model_file} level=rails"),
-          tool_step("rails_generate_test", "model:\"#{ex.model}\"", "generate_test", "model=#{ex.model}", "generate tests matching project patterns")
+          tool_step("rails_validate", "files:[\"#{ex.model_file}\"], level:\"rails\"", "files=#{ex.model_file} level=rails"),
+          tool_step("rails_generate_test", "model:\"#{ex.model}\"", "model=#{ex.model}", "generate tests matching project patterns")
         )
         lines += workflow(
           "**Fix a controller bug:**",
-          tool_step("rails_get_context", "controller:\"#{ex.controller}\", action:\"#{ex.action}\"", "context",
+          tool_step("rails_get_context", "controller:\"#{ex.controller}\", action:\"#{ex.action}\"",
                     "controller=#{ex.controller} action=#{ex.action}", "action source + routes + views + model") ||
-            tool_step("rails_get_controllers", "controller:\"#{ex.controller}\", action:\"#{ex.action}\"", "controllers",
+            tool_step("rails_get_controllers", "controller:\"#{ex.controller}\", action:\"#{ex.action}\"",
                       "controller=#{ex.controller} action=#{ex.action}", "action source + inherited filters + render map"),
           "Read the controller file, make your fix",
-          tool_step("rails_validate", "files:[\"#{ex.controller_file}\"], level:\"rails\"", "validate", "files=#{ex.controller_file} level=rails")
+          tool_step("rails_validate", "files:[\"#{ex.controller_file}\"], level:\"rails\"", "files=#{ex.controller_file} level=rails")
         )
         lines += api_only? ? api_endpoint_workflow_lines : view_workflow_lines
         lines += tool_example("**Trace a method:**", "rails_search_code",
-                              "rails_search_code(pattern:\"#{ex.method_name}\", match_type:\"trace\")", "search_code", "pattern=\"#{ex.method_name}\" match_type=trace")
+                              "rails_search_code(pattern:\"#{ex.method_name}\", match_type:\"trace\")", "pattern=\"#{ex.method_name}\" match_type=trace")
         # Single quotes, as Ruby 3.4 prints the name: a backtick would close the code span.
         lines += tool_example("**Debug an error (one call - gathers context + git + logs + fix):**", "rails_diagnose",
                               "rails_diagnose(error:\"NoMethodError: undefined method 'foo' for nil\", file:\"#{ex.model_file}\")",
-                              "diagnose", "error=\"NoMethodError: undefined method 'foo' for nil\" file=#{ex.model_file}")
-        lines += tool_example("**Review changes before merging:**", "rails_review_changes", "rails_review_changes(ref:\"main\")", "review_changes", "ref=main")
+                              "error=\"NoMethodError: undefined method 'foo' for nil\" file=#{ex.model_file}")
+        lines += tool_example("**Review changes before merging:**", "rails_review_changes", "rails_review_changes(ref:\"main\")", "ref=main")
         return [] if lines.empty?
 
         [ "### Step-by-step workflows (follow this order)", "", *lines ]
@@ -239,11 +232,11 @@ module RailsAiContext
         ex = guide_examples
         workflow(
           "**Build or modify a view:**",
-          tool_step("rails_get_view", "controller:\"#{ex.view_controller}\"", "view", "controller=#{ex.view_controller}", "existing templates, partials, Stimulus refs"),
-          tool_step("rails_get_partial_interface", "partial:\"#{ex.partial}\"", "partial_interface", "partial=#{ex.partial}", "partial locals contract"),
-          tool_step("rails_get_component_catalog", "component:\"#{ex.component}\"", "component_catalog", "component=#{ex.component}", "ViewComponent/Phlex props, slots, previews"),
+          tool_step("rails_get_view", "controller:\"#{ex.view_controller}\"", "controller=#{ex.view_controller}", "existing templates, partials, Stimulus refs"),
+          tool_step("rails_get_partial_interface", "partial:\"#{ex.partial}\"", "partial=#{ex.partial}", "partial locals contract"),
+          tool_step("rails_get_component_catalog", "component:\"#{ex.component}\"", "component=#{ex.component}", "ViewComponent/Phlex props, slots, previews"),
           "Read the view file, make your edit",
-          tool_step("rails_validate", "files:[\"#{ex.view_file}\"]", "validate", "files=#{ex.view_file}")
+          tool_step("rails_validate", "files:[\"#{ex.view_file}\"]", "files=#{ex.view_file}")
         )
       end
 
@@ -253,11 +246,11 @@ module RailsAiContext
         ex = guide_examples
         workflow(
           "**Modify a JSON endpoint** (add/change a serialized field, adjust status codes):",
-          tool_step("rails_get_controllers", "controller:\"#{ex.controller}\", action:\"#{ex.action}\"", "controllers",
+          tool_step("rails_get_controllers", "controller:\"#{ex.controller}\", action:\"#{ex.action}\"",
                     "controller=#{ex.controller} action=#{ex.action}", "action source + strong params + render map"),
-          tool_step("rails_get_model_details", "model:\"#{ex.model}\"", "model_details", "model=#{ex.model}", "schema + associations + validations backing the response"),
+          tool_step("rails_get_model_details", "model:\"#{ex.model}\"", "model=#{ex.model}", "schema + associations + validations backing the response"),
           "Read the controller file, make your edit",
-          tool_step("rails_validate", "files:[\"#{ex.controller_file}\"], level:\"rails\"", "validate", "files=#{ex.controller_file} level=rails")
+          tool_step("rails_validate", "files:[\"#{ex.controller_file}\"], level:\"rails\"", "files=#{ex.controller_file} level=rails")
         )
       end
 
@@ -296,7 +289,7 @@ module RailsAiContext
           row = rows[name]
           next unless row && served?(name)
 
-          call = tool_mode == :cli ? cli_cmd(RailsAiContext::CLI::ToolRunner.short_name(name), row.cli_args) : row.mcp
+          call = tool_mode == :cli ? tool_cli_cmd(name, row.cli_args) : row.mcp
           "\n   - #{question}: `#{call}`"
         end
         lines.any? ? lines.join : " the tools answer from the app itself."
@@ -325,18 +318,18 @@ module RailsAiContext
         lines.concat(tools_power_tool_section)
         lines.concat(tools_workflow_section)
         lines.concat(tools_rules_section)
-        lines.concat(tools_name_list) if tool_mode == :cli
+        lines.concat(tools_name_list)
         lines
       end
 
-      # The commands' names, wrapped to the width: in :cli mode nothing else lists them.
+      # The commands' names, wrapped to the width: in :cli mode nothing else
+      # lists them, and an MCP client lists the tools itself, so none there.
       def tools_name_list
-        cli = tool_mode == :cli
-        names = tool_rows.map do |tool, _row|
-          cli ? RailsAiContext::CLI::ToolRunner.short_name(tool.tool_name) : tool.tool_name
-        end
+        return [] unless tool_mode == :cli
+
+        names = tool_rows.map { |tool, _row| RailsAiContext::CLI::ToolRunner.short_name(tool.tool_name) }
         lines = [ "### All #{count_phrase(names.size, "tool")}" ]
-        lines << "Run one as `#{cli_cmd("NAME", "param=value")}`; `#{cli_cmd("NAME", "--help")}` gives its parameters. `NAME` is one of:" if cli
+        lines << "Run one as `#{cli_cmd("NAME", "param=value")}`; `#{cli_cmd("NAME", "--help")}` gives its parameters. `NAME` is one of:"
         lines.concat(Budget.wrap(names.map { |name| "`#{name}`" }))
         lines << ""
       end
@@ -361,16 +354,18 @@ module RailsAiContext
       # to db/structure.sql instead of db/schema.rb; guidance that names the
       # wrong file sends the AI hunting for a file that does not exist.
       #
-      # Rails 7.1 moved the accessor from ActiveRecord::Base to ActiveRecord,
-      # so both homes are asked before falling back to what is on disk - the
-      # fallback is for the static tier, where nothing is loaded.
+      # database.yml's schema_format for the primary comes first, as Rails
+      # 8.0.3+ reads it before the app's; then ActiveRecord.schema_format
+      # (there since Rails 7.0); then what is on disk - the fallback is for
+      # the static tier, where nothing is loaded.
       def schema_dump_path
-        sql_format = if defined?(ActiveRecord) && ActiveRecord.respond_to?(:schema_format)
-          ActiveRecord.schema_format == :sql
-        elsif defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:schema_format)
-          ActiveRecord::Base.schema_format == :sql
-        end
         root = defined?(Rails) && Rails.respond_to?(:root) && Rails.root ? Rails.root.to_s : Dir.pwd
+        declared = RailsAiContext::Introspectors::SchemaDumpPath.declared_format(root, RailsAiContext::DatabaseYml.primary(root) || {})
+        sql_format = if declared
+          declared == :sql
+        elsif defined?(ActiveRecord) && ActiveRecord.respond_to?(:schema_format)
+          ActiveRecord.schema_format == :sql
+        end
         candidates = RailsAiContext::Introspectors::SchemaDumpPath.candidates(root)
         _, path = if sql_format.nil?
           candidates.find { |_, candidate| File.exist?(candidate) } || candidates.first
@@ -401,9 +396,10 @@ module RailsAiContext
         @install_form ||= RailsAiContext::InstallMode.form
       end
 
-      # A workflow step's call, in the one form the tool mode uses.
-      def tool_call_inline(mcp_name, mcp_params, cli_short, cli_params)
-        tool_mode == :cli ? "`#{cli_cmd(cli_short, cli_params)}`" : "`#{mcp_name}(#{mcp_params})`"
+      # A workflow step's call, in the one form the tool mode uses: the
+      # command is the tool's short name, as tool_ref derives it.
+      def tool_call_inline(mcp_name, mcp_params, cli_params)
+        tool_mode == :cli ? "`#{tool_cli_cmd(mcp_name, cli_params)}`" : "`#{mcp_name}(#{mcp_params})`"
       end
     end
   end

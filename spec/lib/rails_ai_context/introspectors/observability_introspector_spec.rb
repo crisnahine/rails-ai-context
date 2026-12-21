@@ -17,6 +17,11 @@ RSpec.describe RailsAiContext::Introspectors::ObservabilityIntrospector do
       expect(result[:log_subscribers]).to be_an(Array)
     end
 
+    it "names the notification namespace each log subscriber attaches to" do
+      entry = result[:log_subscribers].find { |e| e[:class] == "ActiveRecord::LogSubscriber" }
+      expect(entry).to include(namespace: "active_record")
+    end
+
     it "returns notification_subscribers as array" do
       expect(result[:notification_subscribers]).to be_an(Array)
     end
@@ -109,6 +114,20 @@ RSpec.describe RailsAiContext::Introspectors::ObservabilityIntrospector do
         patterns = result[:notification_subscribers].map { |s| s[:pattern] }
         # The Regexp's source is captured via subscriber_raw_pattern.
         expect(patterns).to include(a_string_matching(/test\\\.regexp/))
+      end
+    end
+
+    context "with a catch-all subscription (no event name)" do
+      before do
+        @all_sub = ActiveSupport::Notifications.subscribe { |*| }
+      end
+
+      after { ActiveSupport::Notifications.unsubscribe(@all_sub) }
+
+      it "reports the catch-all as an empty pattern, not the Matcher class name" do
+        patterns = result[:notification_subscribers].map { |s| s[:pattern] }
+        expect(patterns).to include("")
+        expect(patterns).not_to include(a_string_matching(/AllMessages/))
       end
     end
   end

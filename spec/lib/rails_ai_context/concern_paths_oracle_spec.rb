@@ -87,11 +87,11 @@ RSpec.describe RailsAiContext::ConcernPaths, "constant lookup against Ruby" do
                     "/lib/shop/order.rb" => "module Shop\n  include Z\n  #{LOOKUP_PROBE % "X"}\n  class Order\n  end\nend\n"),
     LIB_FIRST.merge(roots: %w[lib_static app/models app/models/concerns], "/config/application.rb" => application('config.autoload_paths << "#{root}/lib_static"'),
                     "/lib_static/shop/order.rb" => "module Shop\n  include Z\n  class Order\n  end\nend\n"),
-    # One config.eager_load_paths adds comes before app/* from Rails 7.1 on, after it in Rails 7.0; one paths.add adds, after it.
+    # One config.eager_load_paths adds comes before app/* from Rails 7.1.2 on, after it before; one paths.add adds, after it.
     LIB_FIRST.merge(roots: %w[extras app/models app/models/concerns], "/config/application.rb" => application('config.eager_load_paths << Rails.root.join("extras")'),
                     "/extras/shop/order.rb" => "module Shop\n  include Z\n  class Order\n  end\nend\n"),
     LIB_FIRST.merge(roots: %w[app/models app/models/concerns extras], "/config/application.rb" => application('config.eager_load_paths << Rails.root.join("extras")'),
-                    "/Gemfile" => "gem \"rails\"\n", "/Gemfile.lock" => "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (7.0.10)\n\nDEPENDENCIES\n  rails\n",
+                    "/Gemfile" => "gem \"rails\"\n", "/Gemfile.lock" => RAILS_7_0_LOCK,
                     "/extras/shop/order.rb" => "module Shop\n  include Z\n  class Order\n  end\nend\n"),
     LIB_FIRST.merge(roots: %w[app/models app/models/concerns extras], "/config/application.rb" => application('config.paths.add "extras", eager_load: true'),
                     "/extras/shop/order.rb" => "module Shop\n  include Z\n  class Order\n  end\nend\n"),
@@ -111,7 +111,7 @@ RSpec.describe RailsAiContext::ConcernPaths, "constant lookup against Ruby" do
     LIB_FIRST.merge(roots: %w[app/models app/models/concerns once_a], "/Gemfile" => "gem \"rails\"\n", "/Gemfile.lock" => RAILS_7_0_LOCK,
                     "/config/application.rb" => application('config.autoload_once_paths << "#{root}/once_a"', 'config.paths.add "once_b", autoload_once: true'),
                     "/once_a/w.rb" => "module W\nend\n", "/once_b/shop.rb" => "module Shop\n  module X; end\nend\n"),
-    # config.autoload_paths = [...] replaces the list: in 7.0 the paths.add roots copied into it go too, from 7.1 on they stay.
+    # config.autoload_paths = [...] replaces the list: before 7.1.2 the paths.add roots copied into it go too, from 7.1.2 on they stay.
     LIB_FIRST.merge(roots: %w[lib_static app/models app/models/concerns], "/Gemfile" => "gem \"rails\"\n", "/Gemfile.lock" => RAILS_7_0_LOCK,
                     "/config/application.rb" => application('config.paths.add "extras", autoload: true', 'config.autoload_paths = ["#{root}/lib_static"]'),
                     "/lib_static/w.rb" => "module W\nend\n", "/extras/shop.rb" => "module Shop\n  module X; end\nend\n"),

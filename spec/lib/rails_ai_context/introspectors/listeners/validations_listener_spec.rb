@@ -118,6 +118,21 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::ValidationsListener do
     expect(results.first[:options]).to eq(on: :create)
   end
 
+  # Rails' validates_with runs `args.each do |klass|`: every class it names is a validator.
+  it "records each validator one validates_with call names" do
+    results = parse_and_dispatch("validates_with EmailValidator, PhoneValidator, on: :create")
+
+    expect(results.map { |r| r[:validator] }).to eq(%w[EmailValidator PhoneValidator])
+    expect(results.map { |r| r[:options] }).to all(eq(on: :create))
+  end
+
+  # extract_options! takes a trailing hash, braced or not, as the options.
+  it "reads a trailing braced hash on validates_with as its options, not a validator" do
+    results = parse_and_dispatch("validates_with AValidator, { on: :update, attributes: [:name] }")
+
+    expect(results.map { |r| [ r[:validator], r[:options], r[:attributes] ] }).to eq([ [ "AValidator", { on: :update }, %w[name] ] ])
+  end
+
   # A gem's macro (validates_timeliness's `validates_date`) is a validation the
   # model declares; it is listed as that macro, with its options.
   it "records a plugin validates_ macro under its own name" do

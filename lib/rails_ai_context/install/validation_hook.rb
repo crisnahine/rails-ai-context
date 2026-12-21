@@ -268,12 +268,17 @@ module RailsAiContext
       # goes when it covers that app alone, loses the app when it covers
       # others too, and is left when it was changed by hand.
       #
-      # @return [Array(Symbol, String, String), nil] :removed, :trimmed or
-      #   :hand_changed, the hook's path and the app as the hook names it;
-      #   nil when no hook of this gem covers the app
+      # @return [Array(Symbol, String, String), nil] :removed, :trimmed,
+      #   :hand_changed or :linked, the hook's path and the app as the hook
+      #   names it; nil when no hook of this gem covers the app
       def uninstall(app_root)
-        out, _err, status = Open3.capture3("git", "rev-parse", "--git-path", "hooks", "--show-toplevel", "--git-common-dir",
-                                           "--show-prefix", chdir: app_root.to_s)
+        out, _err, status = begin
+          Open3.capture3("git", "rev-parse", "--git-path", "hooks", "--show-toplevel", "--git-common-dir",
+                         "--show-prefix", chdir: app_root.to_s)
+        rescue SystemCallError
+          # No git to ask, so no repository whose hook the install could have written.
+          return nil
+        end
         return nil unless status.success?
 
         lines = out.lines.map(&:chomp)
@@ -301,6 +306,9 @@ module RailsAiContext
           return [ :hand_changed, path, app ]
         end
         return nil unless found.apps.include?(app)
+        # The install never writes through a link (a hook manager's, say): a
+        # write or delete here would land where it leads, wherever that is.
+        return [ :linked, path, app ] if File.symlink?(path)
 
         if found.apps == [ app ]
           File.delete(path)

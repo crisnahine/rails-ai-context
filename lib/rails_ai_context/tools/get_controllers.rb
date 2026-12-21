@@ -46,7 +46,6 @@ module RailsAiContext
           # Every read of the shared cache deep-copies the whole payload, so
           # the listing reads it once and hands the copy down.
           ctx = cached_context
-          app_controller_names = Payload.app_controllers(ctx).keys.sort
 
           # Specific controller - always full detail (searches ALL controllers including framework)
           if controller
@@ -63,19 +62,20 @@ module RailsAiContext
               return gem_answer if gem_answer
 
               recovery = "Call rails_get_controllers(detail:\"summary\") to see all controllers"
-              return not_found_response("Controller", controller, app_controller_names,
+              return not_found_response("Controller", controller, Payload.app_controllers(ctx).keys.sort,
                 recovery_tool: data[:unread_engine] ? "#{unread_engine_line(data)} #{recovery}" : recovery, note: static_gem_note(constant, kind: "controller"))
             end
-            return text_response("Error inspecting #{key}: #{info[:error]}") if info[:error]
+            return error_response("Error inspecting #{key}: #{info[:error]}") if info[:error]
 
             chosen = resolution_note(controller, key)
             # Specific action - return source code
             if action
               answer = format_action_source(key, info, action)
-              return chosen ? text_response("#{chosen}\n\n#{answer.content.first[:text]}") : answer
+              return chosen ? marked_response("#{chosen}\n\n#{response_text(answer)}", response_meta(answer)) : answer
             end
 
-            return text_response([ chosen, format_controller(key, info, ctx) ].compact.join("\n\n"))
+            text, hydration = format_controller(key, info, ctx)
+            return hinted_response([ chosen, text ].compact.join("\n\n"), hydration)
           end
 
           app_controllers = Payload.app_controllers(ctx)
@@ -125,31 +125,36 @@ module RailsAiContext
               if parent && parent != "ApplicationController"
                 actions_sig = info[:actions]&.sort&.join(",")
                 # The group renders one member's filter line for all of them,
-                # so a skip and its constraints have to tell the fingerprints
-                # apart: the constraint is what decides the rendered tail.
+                # so whatever that line prints has to tell the fingerprints
+                # apart: a filter's own condition, and a skip's constraints.
                 filters_sig = info[:filters]&.map { |f|
-                  "#{f[:kind]}:#{f[:name]}#{skip_sig(f)}"
+                  "#{f[:kind]}:#{f[:name]}#{filter_sig(f)}"
                 }&.sort&.join(",")
                 params_sig = Serializers::SectionFacts.strong_param_names(info).sort.join(",")
-                "#{parent}|#{actions_sig}|#{filters_sig}|#{params_sig}"
+                # The rescue, rate limit and Turbo Stream lines are one
+                # member's too, so a member with its own must not fold in.
+                extras_sig = (Serializers::SectionFacts.rescue_handler_lines(info) + listing_extra_lines(info)).join(",")
+                "#{parent}|#{actions_sig}|#{filters_sig}|#{params_sig}|#{extras_sig}"
               else
                 name # unique key = no grouping
               end
             end
 
             grouped.each do |_key, names|
-              if names.size > 2 &&
-                  resolved_parent(names.first, app_controllers[names.first], ctx) != "ApplicationController"
+              # Only a parent other than ApplicationController gives a key
+              # members share, so every group of three or more has one.
+              if names.size > 2
                 # Compress group: show once with all names
                 info = app_controllers[names.first]
-                parent = resolved_parent(names.first, info, ctx) || "ApplicationController"
+                parent = resolved_parent(names.first, info, ctx)
                 lines << "## #{group_heading(names)}"
                 lines << "- Members: #{names.join(', ')}"
                 lines << "- Inherits: #{parent}"
                 lines.concat(actions_lines(info))
                 lines.concat(Serializers::SectionFacts.controller_summary_lines(
-                  info, ctx: ctx, name: names.first, root: rails_app&.root&.to_s
+                  info, rescue_handlers: true, ctx: ctx, name: names.first, root: rails_app&.root&.to_s
                 ))
+                lines.concat(listing_extra_lines(info))
                 lines << ""
               else
                 names.each do |name|
@@ -160,10 +165,7 @@ module RailsAiContext
                     info, rescue_handlers: true,
                     ctx: ctx, name: name, root: rails_app&.root&.to_s
                   ))
-                  # An inherited limit is named with its base in the controller's own detail.
-                  own_limits = Array(info[:rate_limits]).reject { |limit| limit[:from] }
-                  lines << "- Rate limit: #{own_limits.map { |limit| limit[:text] }.join('; ')}" if own_limits.any?
-                  lines << "- Turbo Stream actions: #{info[:turbo_stream_actions].join(', ')}" if info[:turbo_stream_actions]&.any?
+                  lines.concat(listing_extra_lines(info))
                   lines << ""
                 end
               end
@@ -183,6 +185,16 @@ module RailsAiContext
         Introspectors::ActionResolver.resolve_entry_name(
           Payload.controllers(ctx), info[:parent_class], name
         )
+      end
+
+      # The full listing's lines after the summary, for a lone controller and a group alike.
+      # An inherited limit is named with its base in the controller's own detail.
+      private_class_method def self.listing_extra_lines(info)
+        lines = []
+        own_limits = Array(info[:rate_limits]).reject { |limit| limit[:from] }
+        lines << "- Rate limit: #{own_limits.map { |limit| limit[:text] }.join('; ')}" if own_limits.any?
+        lines << "- Turbo Stream actions: #{info[:turbo_stream_actions].join(', ')}" if info[:turbo_stream_actions]&.any?
+        lines
       end
 
       private_class_method def self.listing_header(page, data, action = nil)
@@ -311,12 +323,14 @@ module RailsAiContext
         [ "- Actions: #{Serializers::SectionFacts.actions_phrase(info)}" ]
       end
 
-      # Only a skip's constraints reach the group's filter line: `only:` and
+      # The group's filter line prints an active filter's `if:`, `unless:`
+      # and condition, and a skip's constraints decide its tail. `only:` and
       # `except:` on an active filter are never rendered there.
-      private_class_method def self.skip_sig(filter)
-        return "" unless filter[:skipped]
+      private_class_method def self.filter_sig(filter)
+        own = ":#{filter[:if]}:#{filter[:unless]}:#{filter[:condition]}"
+        return own unless filter[:skipped]
 
-        ":skipped:#{filter[:if]}:#{filter[:unless]}:#{filter[:only]}:#{filter[:except]}"
+        "#{own}:skipped:#{filter[:only]}:#{filter[:except]}"
       end
 
       # A compressed group is headed by the namespace every member is really
@@ -415,6 +429,14 @@ module RailsAiContext
           applicable[:skipped].each { |name| lines << "- ~~#{name}~~ _(skipped)_" }
         end
 
+        # Each snippet is parsed once, for the params its filters reach and for the schema hints.
+        snippet_trees = Hash.new { |memo, code| memo[code] = RailsAiContext::AstCache.parse_uncached(code) }
+        filter_codes = applicable[:chain].filter_map { |f|
+          extract_method_with_lines(source_path, f[:name].to_s, source: source, owner: controller_name)&.dig(:code)
+        }.uniq
+        # The code this action runs besides its own, for its schema hints at the end.
+        reached = source ? filter_codes.dup : []
+
         if source_with_lines
           span = "lines #{source_with_lines[:start_line]}-#{source_with_lines[:end_line]}"
           lines << "" << "## Source (#{elsewhere ? "`#{elsewhere}`, #{span}" : span})"
@@ -426,6 +448,7 @@ module RailsAiContext
           lines << "" << "## Instance Variables" << ivars.map { |v| "- `@#{v}`" }.join("\n") if ivars.any?
 
           called_methods = detect_called_private_methods(tree, source_path, source: source, owner: controller_name)
+          reached.concat(called_methods.map { |pm| pm[:code] })
           if called_methods.any?
             lines << "" << "## Private Methods Called"
             called_methods.each do |pm|
@@ -435,7 +458,7 @@ module RailsAiContext
           end
 
           # Render map: redirects, renders, and side effects
-          render_map = extract_render_map(source_with_lines[:code], tree)
+          render_map = extract_render_map(source_with_lines[:code], tree, context: source)
           if render_map[:redirects].any? || render_map[:renders].any?
             lines << "" << "## Render Map"
             render_map[:redirects].each { |r| lines << "- **Redirect:** #{redacted(r, carried)}" }
@@ -460,7 +483,7 @@ module RailsAiContext
         # controller, so `create_params`' permit list read as the fields
         # `deactivate` accepts.
         action_params = params_methods_for_action(info[:strong_params], source_with_lines, applicable,
-          source_path, source, owner: controller_name, tree: tree)
+          tree: tree, filter_trees: filter_codes.lazy.map { |code| snippet_trees[code] })
 
         if action_params.any?
           lines << "" << "## Strong Params"
@@ -483,10 +506,12 @@ module RailsAiContext
                 sp[:computed]&.each { |key, source| lines << "- nested, computed: `#{key}: #{source}`" }
               end
               body = extract_method_with_lines(source_path, sp[:name], source: source, owner: controller_name)
+              reached << body[:code] if body
               lines << "```ruby" << redacted(body[:code], carried) << "```" if body
             else
               body = extract_method_with_lines(source_path, sp, source: source, owner: controller_name)
               if body
+                reached << body[:code]
                 lines << "```ruby" << redacted(body[:code], carried) << "```"
               else
                 lines << "- `#{sp}`"
@@ -495,14 +520,18 @@ module RailsAiContext
           end
         end
 
-        # Hydrate with schema hints for models referenced in this action
+        # Hydrate with schema hints for models referenced in this action: its
+        # source, the filters and private methods it runs, its strong params.
+        # The whole file named models only other actions touch, and those
+        # could push the action's own past hydration_max_hints.
         if RailsAiContext.configuration.hydration_enabled
-          hydration = Hydrators::ControllerHydrator.call(source_path.to_s, context: cached_context)
-          hydration_text = Hydrators::HydrationFormatter.format(hydration)
+          trees = [ tree, *reached.uniq.map { |code| snippet_trees[code] } ]
+          hydration = Hydrators::ControllerHydrator.call_trees(trees, context: cached_context)
+          hydration_text = hints_block(hydration)
           lines << "" << hydration_text unless hydration_text.empty?
         end
 
-        text_response(lines.join("\n"))
+        hinted_response(lines.join("\n"), hydration)
       end
 
       # Detect private methods called within an action's source
@@ -530,17 +559,12 @@ module RailsAiContext
       # The params methods this action can reach: the ones its own body names,
       # plus the ones the filters that run before it name. With no source to
       # read, every method stays - a shorter list would be a guess.
-      private_class_method def self.params_methods_for_action(strong_params, action_source, applicable, source_path, source,
-        owner: nil, tree: nil)
+      private_class_method def self.params_methods_for_action(strong_params, action_source, applicable, tree: nil, filter_trees: [])
         entries = Array(strong_params)
         return entries if entries.empty? || action_source.nil?
 
         filter_names = (applicable[:own] + applicable[:inherited]).filter_map { |f| f[:name].to_s }
-        trees = [ tree || RailsAiContext::AstCache.parse_uncached(action_source[:code].to_s) ]
-        filter_names.each do |name|
-          body = extract_method_with_lines(source_path, name, source: source, owner: owner)
-          trees << RailsAiContext::AstCache.parse_uncached(body[:code]) if body
-        end
+        trees = [ tree || RailsAiContext::AstCache.parse_uncached(action_source[:code].to_s), *filter_trees ]
         reachable = filter_names.to_set
         trees.each do |parsed|
           Introspectors::AstWalk.each(parsed.value) do |node|
@@ -598,9 +622,13 @@ module RailsAiContext
       end
 
       # Extract render map from action source: redirects, renders, and side effects
-      private_class_method def self.extract_render_map(code, tree = RailsAiContext::AstCache.parse_uncached(code))
+      # context is the controller's whole source, whose before_actions name the records an action's ivars hold.
+      private_class_method def self.extract_render_map(code, tree = RailsAiContext::AstCache.parse_uncached(code), context: nil)
         redirects, renders = render_and_redirect_calls(tree)
         side_effects = []
+        # The job and service tools' own test of a database write, so the three tools agree on one line.
+        writes = Introspectors::SideEffects.write_calls(tree.value, side_effect_scope,
+          context: context && RailsAiContext::AstCache.parse_string(context).value).to_set.compare_by_identity
         enqueues = Introspectors::SourceCalls.enqueue_calls(code, enqueue_helpers, tree: tree).group_by { |hit| hit[:line] }
         calls = Introspectors::AstWalk.each(tree.value)
           .select { |node| node.is_a?(Prism::CallNode) && node.receiver }
@@ -608,7 +636,7 @@ module RailsAiContext
 
         (calls.keys | enqueues.keys).sort.each do |number|
           Array(calls[number]).each do |call|
-            effect = side_effect_text(call)
+            effect = side_effect_text(call, writes)
             side_effects << effect if effect
           end
           Array(enqueues[number]).each { |hit| side_effects << "#{hit[:receiver]}.#{hit[:name]}" }
@@ -619,17 +647,24 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, { redirects: [], renders: [], side_effects: [] }, label: "extract_render_map")
       end
 
-      # `@post.save`, `user.increment_logins!`, `Mailer.welcome(u).deliver_later`, or nil for any other call.
-      private_class_method def self.side_effect_text(call)
+      # `@post.save`, `Post.where(...).update_all`, `user.increment_logins!`, `Mailer.welcome(u).deliver_later`, or nil
+      # for any other call. writes holds the calls SideEffects reads as a database write.
+      private_class_method def self.side_effect_text(call, writes)
         name = call.name.to_s
         verb = case name
-        when "save", "save!" then "save"
-        when "update", "update!" then "update"
-        when "destroy", "destroy!" then "destroy"
         when /\Aincrement_\w+!?\z/ then name
         when /\Adeliver(_later|_now)?!?\z/ then "deliver#{Regexp.last_match(1)}"
+        else name.delete_suffix("!") if writes.include?(call) || unproven_record_write?(call)
         end
         "#{call.receiver.slice.squish}.#{verb}" if verb
+      end
+
+      # current_user, or an @post a parent controller's filter sets, is a record this file cannot prove.
+      # Hash, Array and params answer delete too often to count it there.
+      UNPROVEN_RECORD_WRITES = (Introspectors::SideEffects::NEEDS_RECORD - %w[delete delete!]).freeze
+
+      private_class_method def self.unproven_record_write?(call)
+        UNPROVEN_RECORD_WRITES.include?(call.name.to_s) && !Introspectors::SideEffects.non_record?(call.receiver)
       end
 
       # Each render and redirect_to call as the source writes its arguments.
@@ -641,28 +676,38 @@ module RailsAiContext
         renders = []
         tree = parsed.value
         action = tree.statements.body.first.then { |node| node.name if node.is_a?(Prism::DefNode) }
-        visit = lambda do |node|
+        # format_var is the parameter of the respond_to block the node sits in, nil outside one.
+        visit = lambda do |node, format_var|
           if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.arguments
             case node.name
             when :redirect_to then redirects << redirect_text(node.arguments.arguments)
             when :render then renders << "render #{node.arguments.slice.squish}"
             end
-          elsif action && implicit_format_render?(node)
+          elsif action && implicit_format_render?(node, format_var)
             # `format.turbo_stream` with no block renders the action's own
             # template for that format, a render no `render` call names.
-            renders << "render :#{action}, formats: :#{node.name} (implicit, from `format.#{node.name}`)"
+            renders << "render :#{action}, formats: :#{node.name} (implicit, from `#{format_var}.#{node.name}`)"
           end
-          node.compact_child_nodes.each(&visit)
+          format_var = respond_to_parameter(node) || format_var
+          node.compact_child_nodes.each { |child| visit.call(child, format_var) }
         end
-        visit.call(tree)
+        visit.call(tree, nil)
         [ redirects, renders ]
       end
 
       RESPONSE_FORMATS = %i[html json xml js turbo_stream csv text].freeze
 
-      private_class_method def self.implicit_format_render?(node)
-        node.is_a?(Prism::CallNode) && node.receiver.is_a?(Prism::LocalVariableReadNode) &&
+      # `response.json` on an HTTP response is no format line: only the respond_to block's own parameter is.
+      private_class_method def self.implicit_format_render?(node, format_var)
+        node.is_a?(Prism::CallNode) && RailsAiContext::RespondToBlock.collector?(node.receiver, format_var) &&
           RESPONSE_FORMATS.include?(node.name) && node.arguments.nil? && node.block.nil?
+      end
+
+      # The name a `respond_to` block gives its format collector, or nil for any other node.
+      private_class_method def self.respond_to_parameter(node)
+        return unless node.is_a?(Prism::CallNode) && node.name == :respond_to && node.receiver.nil? && node.block.is_a?(Prism::BlockNode)
+
+        RailsAiContext::RespondToBlock.collector(node.block)
       end
 
       # `redirect_to target (notice: ..., alert: ...)`: the flash it sets, and
@@ -696,6 +741,7 @@ module RailsAiContext
 
       STATIC_FILTERS = "_Static tier: only the filters the source declares; a filter a gem or an on_load hook adds is read only with the app booted._"
 
+      # @return [Array(String, HydrationResult, nil)] the document and its schema hints
       private_class_method def self.format_controller(name, info, ctx)
         lines = [ "# #{name}", "" ]
         lines << "**Alias of:** `#{info[:alias_of]}`, the same class under a second name" if info[:alias_of]
@@ -788,7 +834,7 @@ module RailsAiContext
         carried = RailsAiContext::Payload.controller_file(ctx, name)
         if RailsAiContext.configuration.hydration_enabled && carried
           hydration = Hydrators::ControllerHydrator.call(rails_app.root.join(carried).to_s, context: ctx)
-          hydration_text = Hydrators::HydrationFormatter.format(hydration)
+          hydration_text = hints_block(hydration)
           lines << "" << hydration_text unless hydration_text.empty?
         end
 
@@ -806,7 +852,7 @@ module RailsAiContext
                       (pointer("rails_get_model_details", %(model:"#{model_name}"), "for model") if model_name),
                       pointer("rails_get_view", %(controller:"#{ctrl_path}"), "for views"), lines: true)
 
-        lines.join("\n")
+        [ lines.join("\n"), hydration ]
       end
     end
   end

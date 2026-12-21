@@ -14,7 +14,7 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
     RailsAiContext.configuration.skip_tools = saved
   end
 
-  def skip(*names)
+  def turn_off(*names)
     RailsAiContext.configuration.skip_tools = names
   end
 
@@ -28,7 +28,7 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
   end
 
   it "rails_get_context leaves out the model section without running rails_get_model_details" do
-    skip("rails_get_model_details")
+    turn_off("rails_get_model_details")
     expect(RailsAiContext::Tools::GetModelDetails).not_to receive(:call)
 
     answer = text(RailsAiContext::Tools::GetContext.call(model: "Post"))
@@ -40,14 +40,14 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
   end
 
   it "rails_get_context opens with the first section it has, for a controller and for a feature too" do
-    skip("rails_get_controllers", "rails_analyze_feature")
+    turn_off("rails_get_controllers", "rails_analyze_feature")
 
     expect(text(RailsAiContext::Tools::GetContext.call(controller: "PostsController"))).to start_with("# Routes")
     expect(text(RailsAiContext::Tools::GetContext.call(feature: "post"))).to start_with("## Table: posts")
   end
 
   it "rails_get_context answers with the line alone when every section is turned off" do
-    skip("rails_get_controllers", "rails_get_routes", "rails_get_view")
+    turn_off("rails_get_controllers", "rails_get_routes", "rails_get_view")
     [ RailsAiContext::Tools::GetControllers, RailsAiContext::Tools::GetRoutes, RailsAiContext::Tools::GetView ].each do |tool|
       expect(tool).not_to receive(:call)
     end
@@ -58,7 +58,7 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
   end
 
   it "rails_diagnose leaves out the controller section without running rails_get_controllers" do
-    skip("rails_get_controllers")
+    turn_off("rails_get_controllers")
     expect(RailsAiContext::Tools::GetControllers).not_to receive(:call)
 
     answer = text(RailsAiContext::Tools::Diagnose.call(error: "ActiveRecord::RecordNotFound: Couldn't find Post", action: "posts#show"))
@@ -76,18 +76,18 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
       expect(custom).not_to receive(:call)
 
       allow(custom).to receive(:tool_name).and_return("rails_get_model_details")
-      skip("rails_get_model_details")
+      turn_off("rails_get_model_details")
       expect(text(RailsAiContext::Tools::GetContext.call(model: "Post"))).to include(left_out("rails_get_model_details"))
 
       allow(custom).to receive(:tool_name).and_return("rails_security_scan")
-      skip("rails_security_scan")
+      turn_off("rails_security_scan")
       expect(text(RailsAiContext::Tools::GetContext.call(model: "Post", include: %w[security])))
         .to include(RailsAiContext::Server.skipped_tool_message("rails_security_scan"))
     end
 
     it "still gets the model's schema and tests from rails_get_context" do
       allow(custom).to receive(:tool_name).and_return("rails_get_model_details")
-      skip("rails_get_model_details")
+      turn_off("rails_get_model_details")
 
       answer = text(RailsAiContext::Tools::GetContext.call(model: "Post"))
 
@@ -99,7 +99,7 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
       allow(custom).to receive(:tool_name).and_return("rails_get_schema")
       expect(RailsAiContext::Tools::BaseTool.pointer("rails_get_schema", 'table:"posts"')).to eq('`rails_get_schema(table:"posts")`')
 
-      skip("rails_get_schema")
+      turn_off("rails_get_schema")
       expect(RailsAiContext::Server.served_tool("rails_get_schema")).not_to be_nil
       expect(RailsAiContext::Tools::BaseTool.pointer("rails_get_schema", 'table:"posts"')).to be_nil
     end
@@ -118,7 +118,7 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
       end
     end
     stub_const("RailsAiContext::Tools::NestInner", inner)
-    skip("rails_get_routes", "rails_get_schema")
+    turn_off("rails_get_routes", "rails_get_schema")
 
     expect(text(outer.call)).to eq("outer[inner\n\n#{left_out('rails_get_routes')}]\n\n#{left_out('rails_get_schema')}")
   ensure
@@ -153,7 +153,7 @@ RSpec.describe "Composite tools in an app whose skip_tools turns tools off" do
     end
 
     it "leaves out a controller's routes without running rails_get_routes" do
-      skip("rails_get_routes")
+      turn_off("rails_get_routes")
       expect(RailsAiContext::Tools::GetRoutes).not_to receive(:call)
 
       answer = text(RailsAiContext::Tools::ReviewChanges.call(ref: "HEAD"))

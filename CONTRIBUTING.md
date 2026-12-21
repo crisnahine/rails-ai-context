@@ -23,7 +23,7 @@ lib/rails_ai_context/
 ├── tools/             # 35 MCP tools with detail levels and pagination
 ├── serializers/       # Per-assistant formatters + shared ToolGuideHelper
 ├── server.rb          # MCP server setup (stdio + HTTP)
-├── live_reload.rb     # MCP live reload (file watcher + cache invalidation)
+├── live_reload.rb     # MCP live reload (file watcher + client notification)
 ├── engine.rb          # Rails Engine for auto-integration
 └── configuration.rb   # User-facing config (presets, context_mode, tool_mode, limits)
 ```
@@ -73,6 +73,7 @@ The `ToolRunner` (`lib/rails_ai_context/cli/tool_runner.rb`) handles CLI executi
 - Support Rails 7.0 through 8.1. Guard Rails 7.1+ APIs with `respond_to?`/`defined?` so introspectors degrade cleanly on 7.0
 - Every introspector returns a Hash. Let a failure raise: the loop in `Introspector#call` records it as `{ error: msg }` and warns, so no introspector wraps its own errors
 - Read Ruby source with Prism or a listener. A regex kept over Ruby runs on `RubySource.code_only` or `RubySource.without_comments` text, so a comment, a string or a heredoc cannot match (the AST-vs-regex rule in `docs/INTROSPECTORS.md`)
+- Mark a known limit with a `# shortcut:` comment: what the code does not cover, then when to widen it (`grep -rn 'shortcut:' lib` lists them all)
 - MCP tools return `MCP::Tool::Response` objects
 - All tools must be prefixed with `rails_` and annotated as read-only
 
@@ -90,6 +91,9 @@ The suite runs on SQLite. `spec/lib/rails_ai_context/database_family/database_se
 runs the PostgreSQL, MySQL and MariaDB families against real database servers, one group
 per URL that is set. `spec/lib/rails_ai_context/tools/query_postgresql_spec.rb` and
 `query_mysql_spec.rb` beside it run `rails_query` end to end on the same URLs.
+`spec/lib/rails_ai_context/introspectors/schema_introspector_postgresql_spec.rb` and
+`schema_introspector_mysql_spec.rb` beside it check the booted schema reads on
+`RAC_TEST_PG_URL`, `RAC_TEST_MYSQL_URL` and `RAC_TEST_MARIADB_URL`.
 `spec/lib/rails_ai_context/app_databases_servers_spec.rb` leases a MySQL and a MariaDB
 database by name, and runs with `RAC_TEST_MYSQL_URL` and `RAC_TEST_MARIADB_URL`:
 

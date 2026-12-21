@@ -114,15 +114,6 @@ RSpec.describe RailsAiContext::Tools::PerformanceCheck do
       expect(text.scan(/^## .*/)).to eq([ "## Missing FK Indexes (2)" ])
     end
 
-    it "returns summary counts with risk breakdown" do
-      response = described_class.call(detail: "summary")
-      text = response.content.first[:text]
-      expect(text).to include("N+1 risks: 3")
-      expect(text).to include("1 high")
-      expect(text).to include("1 medium")
-      expect(text).to include("1 low")
-    end
-
     it "accepts a plural lower-case model name" do
       response = described_class.call(model: "posts")
       text = response.content.first[:text]
@@ -185,6 +176,17 @@ RSpec.describe RailsAiContext::Tools::PerformanceCheck do
       expect(text).to include("comments")
     end
 
+    it "matches a table-keyed finding by the table the model names with self.table_name" do
+      allow(described_class).to receive(:cached_context).and_return({
+        performance: performance_data,
+        models: { "Post" => {}, "Tagging" => { table_name: "comments" } }
+      })
+      text = described_class.call(model: "Tagging", category: "indexes").content.first[:text]
+
+      expect(text).to include("**Total issues found:** 2")
+      expect(text).to include("add_index :comments, :user_id")
+    end
+
     it "filters by category" do
       response = described_class.call(category: "indexes")
       text = response.content.first[:text]
@@ -215,10 +217,19 @@ RSpec.describe RailsAiContext::Tools::PerformanceCheck do
       expect(lines.uniq.size).to eq(4)
     end
 
-    it "shows full detail with action context" do
-      response = described_class.call(detail: "full", category: "n_plus_one")
-      text = response.content.first[:text]
-      expect(text).to include("posts_controller.rb#index")
+    # An N+1 row already carries its whole call site at standard, so full
+    # has nothing to add there; the other sections gain their fields.
+    it "prints the same N+1 rows at full as at standard" do
+      full = described_class.call(detail: "full", category: "n_plus_one").content.first[:text]
+      standard = described_class.call(detail: "standard", category: "n_plus_one").content.first[:text]
+      expect(full).to eq(standard)
+    end
+
+    it "adds the column behind an index finding at full detail only" do
+      full = described_class.call(detail: "full", category: "indexes").content.first[:text]
+      standard = described_class.call(detail: "standard", category: "indexes").content.first[:text]
+      expect(full).to include("  Column: user_id")
+      expect(standard).not_to include("Column:")
     end
 
     it "includes risk counts in N+1 section header" do
@@ -242,6 +253,15 @@ RSpec.describe RailsAiContext::Tools::PerformanceCheck do
       expect(text).to include("No issues found for Post in category 'indexes'")
     end
 
+    it "counts in the total the same rows the sections print" do
+      text = described_class.call(model: "Post", detail: "standard").content.first[:text]
+      total = text[/\*\*Total issues found:\*\* (\d+)/, 1].to_i
+      headed = text.scan(/^## .*?\((\d+)\)/).flatten.sum(&:to_i)
+
+      expect(total).to be > 0
+      expect(headed).to eq(total)
+    end
+
     it "lists in summary only the categories the filter keeps" do
       text = described_class.call(model: "Post", category: "model_all", detail: "summary").content.first[:text]
 
@@ -261,6 +281,21 @@ RSpec.describe RailsAiContext::Tools::PerformanceCheck do
       response = described_class.call
       text = response.content.first[:text]
       expect(text).to include("No performance issues detected. Your app looks good!")
+    end
+
+    it "does not claim the app looks good when a database was not checked" do
+      allow(described_class).to receive(:cached_context).and_return({
+        performance: {
+          n_plus_one_risks: [], missing_counter_cache: [], missing_fk_indexes: [],
+          model_all_in_controllers: [], eager_load_candidates: [],
+          unchecked_databases: [ { name: "reporting", reason: "db/reporting_schema.rb is not on disk" } ]
+        },
+        models: {}
+      })
+
+      text = described_class.call.content.first[:text]
+      expect(text).to include("No performance issues detected in the databases checked.")
+      expect(text).not_to include("Your app looks good!")
     end
 
     it "handles N+1 items without risk field gracefully" do

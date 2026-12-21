@@ -6,7 +6,6 @@ module RailsAiContext
     # `auth_introspector` (Devise/Pundit/etc). Captures the framework-level
     # controls: CSRF, force_ssl, HSTS, host_authorization, PermissionsPolicy,
     # ContentSecurityPolicy directives, cookie config, browser-version gates.
-    # Covers RAILS_NERVOUS_SYSTEM.md §32 (Security layer).
     class SecurityIntrospector < Base
       extend StaticTier
       static_tier :runtime_only
@@ -56,59 +55,85 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, { hosts: [] }, label: "extract_host_authorization")
       end
 
+      # The config files Rails loads for the environment, last loaded first: an initializer's policy
+      # replaces one config/application.rb or the environment file set. Rails loads only
+      # config/environments/<env>.rb, so another environment's policy is not this app's.
+      def self.config_files(root)
+        env = RailsAiContext.environment_name
+        PathResolver.initializer_paths(root).reverse +
+          PathResolver.environment_paths(root).select { |path| File.basename(path, ".rb") == env } +
+          [ File.join(root, "config/application.rb") ].select { |path| File.file?(path) }
+      end
+
+      # The `config.<name> do |policy| ... end` calls that may set the policy Rails holds, last run first: each
+      # replaces the one before, so the list ends at the first whose conditions hold, after any it cannot read.
+      # The generator's initializer ships with every line commented out, and a comment sets nothing.
+      def self.policy_sources(root, name)
+        found = []
+        config_files(root).each do |path|
+          # A prefilter: most config files never name the policy, and the parse decides on the rest.
+          next unless SafeFile.read(path)&.include?(name.to_s)
+
+          blocks = SourceIntrospector.walk(path, { policy: -> { Listeners::PolicyBlockListener.new(names: [ name ]) } })[:policy]
+          blocks.reverse_each do |block|
+            next if block[:holds] == false
+
+            found << block.merge(path: path)
+            return found if block[:holds]
+          end
+        end
+        found
+      end
+
       def extract_csp
-        init_path = File.join(root, "config/initializers/content_security_policy.rb")
-        return { configured: false } unless File.exist?(init_path)
+        # Rails' own answer: nil until a config file, an initializer or a gem sets a policy.
+        return { configured: false } if app.config.content_security_policy.nil?
 
-        parse_result = AstCache.parse(init_path)
-        directives = []
-        policy_directives(parse_result.value, directives, :directive, :value)
+        # Rails reads report_only from config at each request, whichever file assigned it.
+        report_only = app.config.respond_to?(:content_security_policy_report_only) && !!app.config.content_security_policy_report_only
+        sources = self.class.policy_sources(root, :content_security_policy)
+        return { configured: true, report_only: report_only } if sources.empty?
 
-        # report_only is an assignment: config.content_security_policy_report_only = true
-        report_only_check = SourceIntrospector.walk(init_path, {
-          report: -> { Listeners::ChainedCallListener.new(:content_security_policy_report_only=) }
-        })
-        report_only = report_only_check[:report].any?
-
-        {
-          configured: true,
-          file: "config/initializers/content_security_policy.rb",
-          report_only: report_only,
-          directives: directives.first(30)
-        }
+        { configured: true, report_only: report_only }.merge(policy_entry(sources, :directive, :value, 30))
       rescue => e
         RailsAiContext.debug_fail(e, { configured: false }, label: "extract_csp")
       end
 
       def extract_permissions_policy
-        init_path = File.join(root, "config/initializers/permissions_policy.rb")
-        return { configured: false } unless File.exist?(init_path)
+        return { configured: false } unless app.config.respond_to?(:permissions_policy) && !app.config.permissions_policy.nil?
 
-        parse_result = AstCache.parse(init_path)
-        directives = []
-        policy_directives(parse_result.value, directives, :feature, :allowlist)
+        sources = self.class.policy_sources(root, :permissions_policy)
+        return { configured: true } if sources.empty?
 
-        { configured: true, file: "config/initializers/permissions_policy.rb", directives: directives }
+        { configured: true }.merge(policy_entry(sources, :feature, :allowlist))
       rescue => e
         RailsAiContext.debug_fail(e, { configured: false }, label: "extract_permissions_policy")
       end
 
-      # Collects `policy.<name> <args>` calls, where the receiver is a local
-      # variable or block parameter named "policy".
-      def policy_directives(node, directives, name_key, value_key)
-        if node.is_a?(Prism::CallNode) && policy_receiver?(node.receiver)
-          args = node.arguments&.arguments || []
-          value = args.map { |a| format_policy_arg(a) }.join(", ")
-          directives << { name_key => node.name.to_s, value_key => value } unless value.empty?
-        end
-        node.child_nodes.compact.each { |child| policy_directives(child, directives, name_key, value_key) }
+      # The block read first, and when its condition cannot be read, the one Rails runs otherwise.
+      def policy_entry(sources, name_key, value_key, limit = nil)
+        source, *rest = sources
+        directives = policy_directives(source[:call], name_key, value_key)
+        entry = { file: source[:path].sub("#{root}/", ""), directives: limit ? directives.first(limit) : directives }
+        return entry unless source[:condition]
+
+        entry.merge(condition: source[:condition], condition_unread: true, otherwise: (policy_entry(rest, name_key, value_key, limit) unless rest.empty?)).compact
       end
 
-      def policy_receiver?(node)
-        case node
-        when Prism::LocalVariableReadNode then node.name == :policy
-        when Prism::CallNode then node.name == :policy && node.receiver.nil?
-        else false
+      # The `<param>.<name> <args>` calls in the policy's own block, where param is what the block
+      # names the policy Rails yields to it. A block passed as `&block` is not read.
+      def policy_directives(call, name_key, value_key)
+        block = call.block
+        return [] unless block.is_a?(Prism::BlockNode)
+
+        param = RespondToBlock.collector(block, unnamed: nil)
+        return [] unless param
+
+        AstWalk.each(block).filter_map do |node|
+          next unless node.is_a?(Prism::CallNode) && RespondToBlock.collector?(node.receiver, param)
+
+          value = (node.arguments&.arguments || []).map { |a| format_policy_arg(a) }.join(", ")
+          { name_key => node.name.to_s, value_key => value } unless value.empty?
         end
       end
 
@@ -121,13 +146,18 @@ module RailsAiContext
         end
       end
 
+      SKIP_CONDITIONS = %i[only except if unless].freeze
+
       def extract_csrf
         app_controller = File.join(root, "app/controllers/application_controller.rb")
         hits = File.exist?(app_controller) ? SourceIntrospector.walk(app_controller, {
           csrf: -> { Listeners::GenericMacroListener.new(:protect_from_forgery, :skip_forgery_protection, :skip_before_action) }
         })[:csrf] : []
         protect = hits.find { |h| h[:macro] == :protect_from_forgery }
-        skip = hits.find { |h| h[:macro] == :skip_forgery_protection || (h[:macro] == :skip_before_action && h[:args].include?(:verify_authenticity_token)) }
+        skips = hits.select { |h| h[:macro] == :skip_forgery_protection || (h[:macro] == :skip_before_action && h[:args].include?(:verify_authenticity_token)) }
+        # A skip limited by only:/except:/if:/unless: leaves the check on for every other action.
+        whole_skips, partial_skips = skips.partition { |h| (h[:options].keys & SKIP_CONDITIONS).empty? }
+        skip = whole_skips.first
 
         protection = forgery_protection(protect, skip)
         return { default: "not included (ActionController::API)" } if protection == :not_included
@@ -146,6 +176,9 @@ module RailsAiContext
         if skip && (protect.nil? || protection == :off)
           label = skip[:macro] == :skip_forgery_protection ? "skip_forgery_protection" : "skip_before_action :verify_authenticity_token"
           result[:default] = "skipped (#{label} present)"
+        end
+        if partial_skips.any? && !skip && protection == :enabled
+          result[:skipped_for] = partial_skips.map { |h| h[:options].slice(*SKIP_CONDITIONS).map { |k, v| "#{k}: #{v.inspect}" }.join(", ") }.join("; ")
         end
 
         per_request_token = app.config.action_controller.respond_to?(:per_form_csrf_tokens) ? app.config.action_controller.per_form_csrf_tokens : nil

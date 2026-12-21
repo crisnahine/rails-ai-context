@@ -22,8 +22,10 @@ RSpec.describe RailsAiContext::InitializerSettings do
     File.write(path, source)
   end
 
+  # Raises on the first line the reader refuses, so a spec can name it.
   def apply
-    described_class.apply!(@root)
+    refusal = described_class.apply(@root, RailsAiContext.configuration).first
+    raise RailsAiContext::ConfigurationError, refusal.message if refusal
   end
 
   it "adds every literal a configure block writes to a security setting, in each write form" do
@@ -57,9 +59,10 @@ RSpec.describe RailsAiContext::InitializerSettings do
     write("config/initializers/b.rb", "RailsAiContext.configure { _1.sensitive_patterns << 'two.yml' }\n")
     write("config/initializers/c.rb", "::RailsAiContext.configuration.sensitive_patterns += %w[three.yml]\n")
     write("config/initializers/nested/d.rb", "RailsAiContext.configure do |config|\n  config.skip_tools << :rails_get_env\nend\n")
+    write("config/initializers/e.rb", "RailsAiContext.configure { it.sensitive_patterns << 'four.yml' }\n")
     apply
 
-    expect(config.sensitive_patterns).to include("one.yml", "two.yml", "three.yml")
+    expect(config.sensitive_patterns).to include("one.yml", "two.yml", "three.yml", "four.yml")
     expect(config.skip_tools).to include("rails_get_env")
   end
 
@@ -325,12 +328,24 @@ RSpec.describe RailsAiContext::InitializerSettings do
   it "reads deep nesting with many reads in time that grows with them", :cpu_timed do
     blocks = (1..200).map { |i| "config.sensitive_patterns.each { |p#{i}|" }.join("\n")
     write("config/initializers/rails_ai_context.rb", "RailsAiContext.configure do |config|\n#{blocks}\nzz = 1\n#{"zz\n" * 100_000}#{'}' * 200}\nend\n")
-    expect(cpu_seconds { apply rescue RailsAiContext::ConfigurationError }).to be < 5
+    # Only a refusal may end the read early: a crash must fail the example, not finish it fast.
+    seconds = cpu_seconds do
+      apply
+    rescue RailsAiContext::ConfigurationError
+      nil
+    end
+    expect(seconds).to be < 5
   end
 
   it "reads a long run of calls on a pattern in time that grows with it", :cpu_timed do
     write("config/initializers/rails_ai_context.rb", "RailsAiContext.configure do |config|\n  config.sensitive_patterns.each do |p|\n#{"    p#{'.to_s' * 900}\n" * 100}  end\nend\n")
-    expect(cpu_seconds { apply rescue RailsAiContext::ConfigurationError }).to be < 3
+    # Only a refusal may end the read early: a crash must fail the example, not finish it fast.
+    seconds = cpu_seconds do
+      apply
+    rescue RailsAiContext::ConfigurationError
+      nil
+    end
+    expect(seconds).to be < 3
   end
 
   it "refuses a chain or a nesting too deep to read, quickly", :cpu_timed do
@@ -555,5 +570,52 @@ RSpec.describe RailsAiContext::InitializerSettings do
     write("config/initializers/loose.rb", "RailsAiContext::Configuration::LOOSE_LIST.first << 'b'\n")
 
     expect { apply }.to raise_error(RailsAiContext::ConfigurationError, %r{loose\.rb:1})
+  end
+
+  it "counts a write as certain under the gem's own guard only, as the selection reader does" do
+    write_under = lambda do |guard|
+      write("config/initializers/a.rb", "RailsAiContext.configure { |c| c.skip_tools = %w[rails_query] } if #{guard}\n")
+      described_class.definite(@root, :skip_tools)
+    end
+
+    [ "defined?(RailsAiContext)", "defined?(::RailsAiContext)", "defined?(Object::RailsAiContext)",
+      "defined?(RailsAiContext) && RailsAiContext.respond_to?(:configure)", "RailsAiContext.respond_to?(:configure)" ].each do |guard|
+      expect(write_under.call(guard)).to eq(%w[rails_query]), guard
+    end
+    [ "defined?(Rails::Console)", "defined?(RailsAiContext::Engine)", "defined?(RailsAiContext) && defined?(Rails::Console)",
+      "ENV.respond_to?(:fetch)" ].each do |guard|
+      expect(write_under.call(guard)).to eq([]), guard
+    end
+  end
+
+  it "counts a write after a return or next a condition may take as uncertain, as the selection reader does" do
+    write_after = lambda do |source|
+      write("config/initializers/a.rb", source)
+      described_class.definite(@root, :skip_tools)
+    end
+    configure = "RailsAiContext.configure { |c| c.skip_tools = %w[rails_query] }\n"
+
+    [ "return unless ENV[\"LEAN\"]\n#{configure}", "return if Rails.env.test?\n#{configure}", "ENV[\"LEAN\"] or return\n#{configure}",
+      "return if defined?(RailsAiContext)\n#{configure}", "raise \"no\" unless ENV[\"LEAN\"]\n#{configure}",
+      "case ENV[\"LEAN\"]\nwhen \"1\" then return\nend\n#{configure}", "begin\n  return if ENV[\"LEAN\"]\nend\n#{configure}",
+      "RailsAiContext.configure do |c|\n  next unless ENV[\"LEAN\"]\n  c.skip_tools = %w[rails_query]\nend\n" ].each do |source|
+      expect(write_after.call(source)).to eq([]), source
+    end
+    [ "begin\n  raise \"no\" unless ENV[\"LEAN\"]\nrescue ArgumentError\nend\n#{configure}",
+      "begin\n  raise Shop::Missing unless ENV[\"LEAN\"]\nrescue => e\nend\n#{configure}",
+      "begin\n  exit unless ENV[\"LEAN\"]\nrescue => e\nend\n#{configure}",
+      "begin\n  raise \"no\" unless ENV[\"LEAN\"]\nrescue => e\n  raise e\nend\n#{configure}",
+      "begin\n  nil\nrescue\n  nil\nelse\n  raise \"no\" unless ENV[\"LEAN\"]\nend\n#{configure}" ].each do |source|
+      expect(write_after.call(source)).to eq([]), source
+    end
+    [ "return unless defined?(RailsAiContext)\n#{configure}", "return if !defined?(RailsAiContext)\n#{configure}",
+      "#{configure}return unless ENV[\"LEAN\"]\n",
+      "begin\n  raise \"no\" unless ENV[\"LEAN\"]\nrescue => e\n  warn e.message\nend\n#{configure}",
+      "begin\n  fail(KeyError.new(\"no\")) unless ENV[\"LEAN\"]\nrescue ArgumentError, ::IndexError\nend\n#{configure}",
+      "begin\n  exit unless ENV[\"LEAN\"]\nrescue Exception\nend\n#{configure}",
+      "(raise \"no\" unless ENV[\"LEAN\"]) rescue nil\n#{configure}",
+      "begin\n  begin\n    raise ArgumentError unless ENV[\"LEAN\"]\n  ensure\n    nil\n  end\nrescue\nend\n#{configure}" ].each do |source|
+      expect(write_after.call(source)).to eq(%w[rails_query]), source
+    end
   end
 end

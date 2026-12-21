@@ -37,6 +37,25 @@ RSpec.describe RailsAiContext::Tools::ArgumentSchema do
       .to raise_error(MCP::Tool::InputSchema::ValidationError, /\AInvalid arguments: .*summary/)
   end
 
+  # I18n evals a Ruby locale, so one that does not parse raises a SyntaxError, which is no StandardError.
+  it "reports an invalid argument as one when a Ruby locale file does not parse" do
+    needs_json_schemer!
+    Dir.mktmpdir do |dir|
+      broken = File.join(dir, "broken.rb")
+      File.write(broken, "{ en: { a: ")
+      kept = I18n.load_path.dup
+      begin
+        I18n.load_path += [ broken ]
+        I18n.reload!
+        expect { schema.validate_arguments(detail: "bogus") }
+          .to raise_error(MCP::Tool::InputSchema::ValidationError, /\AInvalid arguments: .*summary/)
+      ensure
+        I18n.load_path = kept
+        I18n.reload!
+      end
+    end
+  end
+
   it "leaves json_schemer's translations on for an error that is not a locale's" do
     needs_json_schemer!
     allow_any_instance_of(JSONSchemer::Schema).to receive(:validate).and_raise(Encoding::UndefinedConversionError, "\xFF")

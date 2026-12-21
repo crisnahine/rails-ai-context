@@ -237,6 +237,12 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
       expect(result).to eq("API Keys & Secrets")
     end
 
+    it "categorizes the New Relic and Datadog agent prefixes as Monitoring" do
+      %w[NEW_RELIC_LICENSE_KEY NEW_RELIC_APP_NAME DD_ENV DD_SERVICE].each do |name|
+        expect(described_class.send(:categorize_env_var, name)).to eq("Monitoring"), name
+      end
+    end
+
     it "categorizes APPSIGNAL variables" do
       result = described_class.send(:categorize_env_var, "APPSIGNAL_PUSH_KEY")
       # Monitoring pattern (APPSIGNAL) takes precedence over Push (PUSH)
@@ -302,7 +308,8 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
         result = described_class.call(detail: "summary")
         text = result.content.first[:text]
 
-        expect(text).to include("**Environment variables:**")
+        # 13 distinct names across the scanned files above.
+        expect(text).to include("**Environment variables:** 13\n")
       end
     end
 
@@ -612,6 +619,19 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
       File.write(File.join(tmpdir, ".env"), %(SECRET=<%= ENV["NOT_READ"] %>\n))
       FileUtils.mkdir_p(File.join(tmpdir, "config"))
       File.write(File.join(tmpdir, "config", "master.key"), %(<%= ENV["ALSO_NOT_READ"] %>\n))
+
+      names = described_class.send(:scan_env_vars, tmpdir).values.flatten.map { |v| v[:name] }
+
+      expect(names).to be_empty
+    end
+
+    # .env and master.key sit outside the scan's globs, so the test above never
+    # reaches the sensitive check. A Ruby file under config/ is globbed.
+    it "never opens a sensitive file the scan's globs reach" do
+      FileUtils.mkdir_p(File.join(tmpdir, "config", "initializers"))
+      File.write(File.join(tmpdir, "config", "initializers", "secret_token.rb"), %(TOKEN = ENV.fetch("SECRET_NOT_READ", "x")\n))
+      allow(RailsAiContext.configuration).to receive(:sensitive_patterns)
+        .and_return(RailsAiContext.configuration.sensitive_patterns + [ "config/initializers/secret_token.rb" ])
 
       names = described_class.send(:scan_env_vars, tmpdir).values.flatten.map { |v| v[:name] }
 
@@ -1038,6 +1058,17 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
       end
     end
 
+    it "lists the keys as the example file reader does" do
+      Dir.mktmpdir do |dir|
+        allow(Rails.application).to receive(:credentials).and_return(credentials_in(dir, "stripe: {}\nsecret_key_base: x\n"))
+
+        text = described_class.call(detail: "standard").content.first[:text]
+        listed = text[text.index("## Credentials Keys (values hidden)")..].scan(/^- `([^`]+)`$/).flatten
+
+        expect(listed).to eq(%w[secret_key_base stripe])
+      end
+    end
+
     it "still says it cannot read them when the key is missing" do
       Dir.mktmpdir do |dir|
         credentials_in(dir, "a: 1\n")
@@ -1047,6 +1078,35 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
         text = described_class.call(detail: "standard").content.first[:text]
 
         expect(text).to include("needs a booted app with its master key")
+      end
+    end
+  end
+
+  describe "an app that reads no ENV" do
+    let(:env_vars) { {} }
+
+    it "still names its encrypted columns and the credentials file it cannot open" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "models"))
+        FileUtils.mkdir_p(File.join(dir, "config"))
+        File.write(File.join(dir, "config", "credentials.yml.enc"), "x")
+        File.write(File.join(dir, "app", "models", "keypair.rb"), <<~RUBY)
+          class Keypair < ApplicationRecord
+            encrypts :private_key
+          end
+        RUBY
+
+        app = RailsAiContext::StaticApp.new(dir)
+        models = RailsAiContext::Introspectors::ModelIntrospector.new(app).static_call
+        allow(described_class).to receive(:detect_encrypted_columns).and_call_original
+        allow(described_class).to receive(:credentials_file_present?).and_call_original
+        allow(described_class).to receive(:cached_context).and_return({ models: models })
+        allow(described_class).to receive(:rails_app).and_return(app)
+
+        text = described_class.call(detail: "standard").content.first[:text]
+
+        expect(text).not_to include("No environment variables")
+        expect(text).to include("needs a booted app with its master key", "**Keypair:** private_key")
       end
     end
   end
@@ -1062,6 +1122,26 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
 
         text = described_class.call(detail: "standard").content.first[:text]
         text[text.index("## Credentials Keys (values hidden)")..].scan(/^- `([^`]+)`$/).flatten
+      end
+    end
+
+    # Rails raises no MissingKeyError here: without require_master_key it answers {}.
+    it "lists the example's keys when the booted app has no master key" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config"))
+        File.write(File.join(dir, "config", "credentials.yml.example"), "stripe:\n  secret_key: x\n")
+        File.write(File.join(dir, "config", "credentials.yml.enc"), "x")
+        creds = ActiveSupport::EncryptedConfiguration.new(
+          config_path: File.join(dir, "config", "credentials.yml.enc"), key_path: File.join(dir, "config", "master.key"),
+          env_key: "RAC_SPEC_NO_KEY", raise_if_missing_key: false
+        )
+        allow(described_class).to receive(:rails_app).and_return(double("app", root: Pathname.new(dir)))
+        allow(described_class).to receive(:detect_credentials_keys).and_call_original
+        allow(Rails.application).to receive(:credentials).and_return(creds)
+
+        text = described_class.call(detail: "standard").content.first[:text]
+
+        expect(text).to include("- `stripe.secret_key`")
       end
     end
 
@@ -1334,24 +1414,18 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
       allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(@root)))
     end
 
-    def write(rel, body)
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     it "lists the setting keys each file gives and each config class's attributes with their env names, never a value" do
-      write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    config (5.5.1)\n\nDEPENDENCIES\n  config\n")
-      write("config/settings.yml", "payments:\n  provider: stripe\n  timeout: 30\n")
-      write("config/settings/production.yml", "payments:\n  timeout: 10\n")
-      write("config/settings.local.yml", "payments:\n  secret: shh\n")
-      write("config/configs/payment_config.rb", <<~RUBY)
+      write_file(@root, "Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    config (5.5.1)\n\nDEPENDENCIES\n  config\n")
+      write_file(@root, "config/settings.yml", "payments:\n  provider: stripe\n  timeout: 30\n")
+      write_file(@root, "config/settings/production.yml", "payments:\n  timeout: 10\n")
+      write_file(@root, "config/settings.local.yml", "payments:\n  secret: shh\n")
+      write_file(@root, "config/configs/payment_config.rb", <<~RUBY)
         class PaymentConfig < Anyway::Config
           attr_config :api_key, timeout: 30
           required :api_key
         end
       RUBY
-      write("app/configs/geo_config.rb", <<~RUBY)
+      write_file(@root, "app/configs/geo_config.rb", <<~RUBY)
         class GeoConfig < ApplicationConfig
           env_prefix :maps
           attr_config :token
@@ -1372,8 +1446,8 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
     end
 
     it "lists no settings when the bundle has no config gem, since no Settings constant exists" do
-      write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (8.1.0)\n\nDEPENDENCIES\n  rails\n")
-      write("config/settings.yml", "payments:\n  provider: stripe\n")
+      write_file(@root, "Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (8.1.0)\n\nDEPENDENCIES\n  rails\n")
+      write_file(@root, "config/settings.yml", "payments:\n  provider: stripe\n")
 
       %w[standard full].each do |detail|
         expect(described_class.call(detail: detail).content.first[:text]).not_to include("Settings")
@@ -1381,10 +1455,10 @@ RSpec.describe RailsAiContext::Tools::GetEnv do
     end
 
     it "adds nothing for a settings file that is not YAML or a config file that does not parse" do
-      write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    config (5.5.1)\n\nDEPENDENCIES\n  config\n")
-      write("config/settings.yml", "payments: [unclosed\n")
-      write("config/settings/production.yml", "payments:\n  timeout: 10\n")
-      write("config/configs/bad_config.rb", "class BadConfig < Anyway::Config\n  attr_config (((\n")
+      write_file(@root, "Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    config (5.5.1)\n\nDEPENDENCIES\n  config\n")
+      write_file(@root, "config/settings.yml", "payments: [unclosed\n")
+      write_file(@root, "config/settings/production.yml", "payments:\n  timeout: 10\n")
+      write_file(@root, "config/configs/bad_config.rb", "class BadConfig < Anyway::Config\n  attr_config (((\n")
 
       %w[standard full].each do |detail|
         text = described_class.call(detail: detail).content.first[:text]

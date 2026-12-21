@@ -9,9 +9,12 @@ RSpec.describe RailsAiContext::Introspectors::ConfigIntrospector do
   describe "#call" do
     subject(:result) { introspector.call }
 
-    it "returns cache store as a known value" do
-      expect(result[:cache_store]).to be_a(String)
-      expect(result[:cache_store]).not_to be_empty
+    # Each detector falls back to "unknown" or nil when it raises, so a check of the shape alone
+    # passes on a detector that is broken: these name the value the app configures.
+    it "reads the cache store and its options the app configures" do
+      allow(Rails.application.config).to receive(:cache_store).and_return([ :redis_cache_store, { url: "redis://localhost:6379/0" } ])
+      expect(result[:cache_store]).to eq("redis_cache_store")
+      expect(result[:cache_store_options]).to eq(%w[url])
     end
 
     it "returns session store" do
@@ -45,12 +48,13 @@ RSpec.describe RailsAiContext::Introspectors::ConfigIntrospector do
       expect(result[:current_attributes]).to be_an(Array)
     end
 
-    it "returns queue adapter" do
-      expect(result[:queue_adapter]).to be_a(String)
+    it "reads the queue adapter the app configures" do
+      allow(Rails.application.config.active_job).to receive(:queue_adapter).and_return(:sidekiq)
+      expect(result[:queue_adapter]).to eq("sidekiq")
     end
 
-    it "returns mailer settings or nil" do
-      expect(result[:mailer]).to be_nil.or(be_a(Hash))
+    it "reads the mailer settings Combustion configures" do
+      expect(result[:mailer]).to eq(delivery_method: "test", default_url_host: "www.example.com")
     end
 
     it "does not return an error" do
@@ -118,6 +122,24 @@ RSpec.describe RailsAiContext::Introspectors::ConfigIntrospector do
           "api_token" => '"[FILTERED]"', "password" => '"[FILTERED]"', "locale" => '"[FILTERED]"',
           "session_token" => "[FILTERED]", "refresh_token" => "nil", "region" => '-> { ENV["REGION"] }'
         )
+      end
+    end
+
+    context "with a class under a base Rails does not define" do
+      let(:fixture_model) { File.join(Rails.root, "app/models/session_current.rb") }
+
+      before do
+        File.write(fixture_model, <<~RUBY)
+          class SessionCurrent < Rails::CurrentAttributes
+            attribute :user
+          end
+        RUBY
+      end
+
+      after { FileUtils.rm_f(fixture_model) }
+
+      it "does not report it as a CurrentAttributes class" do
+        expect(result[:current_attributes]).not_to include("SessionCurrent")
       end
     end
 

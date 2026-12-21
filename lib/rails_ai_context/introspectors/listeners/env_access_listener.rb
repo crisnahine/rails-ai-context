@@ -6,6 +6,9 @@ module RailsAiContext
       # Detects ENV variable access patterns via Prism AST:
       # ENV["KEY"], ENV.fetch("KEY"), ENV.fetch("KEY", "default"), ENV["KEY"] ||= "value"
       class EnvAccessListener < BaseListener
+        # Calls that end a fetch block without a value, so the block is no default.
+        RAISES = %i[raise fail abort exit exit!].freeze
+
         def on_call_node_enter(node)
           return extract_creds(node) if creds_receiver?(node.receiver)
           return unless EnvReferences.env_constant?(node.receiver)
@@ -84,7 +87,7 @@ module RailsAiContext
           @results << {
             method:      "fetch",
             key:         key,
-            has_default: args.size > 1 || !node.block.nil?,
+            has_default: args.size > 1 || (!node.block.nil? && !raising_block?(node.block)),
             # nil unless the fallback is a value that can be printed as one.
             # `ENV.fetch("PORT", defaults[:port])` has a default, but naming
             # it `defaults[:port]` puts a Ruby expression where a reader
@@ -92,6 +95,18 @@ module RailsAiContext
             default:     args.size > 1 ? literal_value(args[1]) : block_value(node.block),
             location:    node.location.start_line
           }
+        end
+
+        # `ENV.fetch("SECRET_KEY_BASE") { raise "missing" }` guards the variable
+        # rather than defaulting it: the site still stops when it is unset.
+        def raising_block?(block)
+          statements = block.body if block.is_a?(Prism::BlockNode)
+          last = statements.body.last if statements.is_a?(Prism::StatementsNode)
+          last.is_a?(Prism::CallNode) && RAISES.include?(last.name) && (last.receiver.nil? || kernel?(last.receiver))
+        end
+
+        def kernel?(node)
+          (node.is_a?(Prism::ConstantReadNode) || node.is_a?(Prism::ConstantPathNode)) && constant_path_string(node).delete_prefix("::") == "Kernel"
         end
 
         # `ENV.fetch("REDIS_URL") { "redis://localhost:6379/1" }`: a block whose

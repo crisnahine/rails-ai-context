@@ -29,43 +29,8 @@ RSpec.describe "Standalone pre-boot load" do
     expect(files).to include("install/ai_tool", "install/selection_record", "gem_lock")
   end
 
-  # Whether a constant happens to be there depends on what the host already
-  # loaded - psych pulls in `date` on one Ruby and not the next, which is how
-  # SelectionRecord's `Date` passed every local run and died on 3.3. Read from
-  # the source, so the answer does not depend on the Ruby running it.
-  STDLIB_CONSTANTS = {
-    "Date" => "date", "DateTime" => "date", "Set" => "set", "JSON" => "json",
-    "YAML" => "yaml", "URI" => "uri", "Pathname" => "pathname",
-    "FileUtils" => "fileutils", "Digest" => "digest", "Base64" => "base64",
-    "SecureRandom" => "securerandom", "StringIO" => "stringio",
-    "Tempfile" => "tempfile", "Shellwords" => "shellwords", "ERB" => "erb"
-  }.freeze
-
-  it "requires every stdlib constant it names" do
-    missing = files.flat_map { |file|
-      source = File.read(File.join(root, "lib/rails_ai_context", "#{file}.rb"))
-      # From the AST, not a text match: prose in a written string ("JSON
-      # cache" in a gitignore comment) is not a constant reference, and an
-      # interpolated `"#{JSON.dump(x)}"` is - exactly the distinction the
-      # parser makes and a regex over quotes does not.
-      named = constant_reads(Prism.parse(source).value)
-
-      STDLIB_CONSTANTS.filter_map { |constant, feature|
-        next unless named.include?(constant)
-        # Indented too: a require sitting with the one branch that uses the
-        # constant is the file requiring what it names, just later.
-        next if source.match?(/^\s*require "#{feature}"$/)
-        # An autoload names the file as surely, and loads it on first use:
-        # how a file keeps a gem an app pins from loading before the boot.
-        next if source.match?(/^\s*autoload :#{constant}, "#{feature}"$/)
-
-        "#{file}.rb names #{constant} without require \"#{feature}\""
-      }
-    }
-
-    expect(missing).to be_empty,
-      "#{missing.size} file(s) lean on someone else having required stdlib:\n#{missing.join("\n")}"
-  end
+  # Whether each file requires the stdlib it names is checked once, from the
+  # source, by the install-path example in stdlib_requires_spec.rb.
 
   it "loads every one of them with no framework in the process" do
     script = files.map { |file| "require_relative #{File.join(root, 'lib/rails_ai_context', file).inspect}" }
@@ -133,11 +98,5 @@ RSpec.describe "Standalone pre-boot load" do
   # shell, reads none of the quoting a POSIX one does.
   def unbundled_ruby(script)
     Bundler.with_unbundled_env { Open3.capture2e(RbConfig.ruby, "-e", script).first }
-  end
-
-  def constant_reads(node, names = [])
-    names << node.name.to_s if node.is_a?(Prism::ConstantReadNode)
-    node.child_nodes.compact.each { |child| constant_reads(child, names) }
-    names
   end
 end

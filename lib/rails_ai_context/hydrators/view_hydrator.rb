@@ -9,38 +9,29 @@ module RailsAiContext
       # ivar_names: array of instance variable names (without @) used in a view.
       # Returns a HydrationResult with hints for resolved models.
       def self.call(ivar_names, context:)
-        return HydrationResult.new if ivar_names.nil? || ivar_names.empty?
+        names = model_names(ivar_names)
+        return HydrationResult.new if names.empty?
 
-        model_names = ivar_names.filter_map { |ivar| ivar_to_model_name(ivar) }.uniq
-        return HydrationResult.new if model_names.empty?
-
-        ModelHints.resolve(model_names, context: context)
+        ModelHints.resolve(names, context: context)
       rescue => e
         RailsAiContext.debug_fail(e, HydrationResult.new, label: "ViewHydrator")
       end
 
-      # Convert an instance variable name to a model name by convention.
-      # @post → "Post", @posts → "Post", @order_items → "OrderItem"
-      def self.ivar_to_model_name(ivar_name)
-        name = ivar_name.to_s
-        # Skip framework/common non-model ivars
-        return nil if SKIP_IVARS.include?(name)
+      # The model names the ivars point to by convention; ModelHints drops those no model has.
+      def self.model_names(ivar_names)
+        Array(ivar_names).filter_map { |ivar| ivar_to_model_name(ivar) }.uniq
+      end
 
-        name.singularize.camelize
+      # Convert an instance variable name to a model name by convention.
+      # @post → "Post", @posts → "Post", @order_items → "OrderItem". A name
+      # that is no model (@page, @flash) ModelHints drops, so @order is the
+      # app's Order whenever the app has one, as @orders is.
+      def self.ivar_to_model_name(ivar_name)
+        ivar_name.to_s.singularize.camelize
       rescue StandardError
         nil
       end
       private_class_method :ivar_to_model_name
-
-      SKIP_IVARS = %w[
-        page per_page total_count total_pages
-        query search filter sort order
-        flash notice alert errors
-        breadcrumbs tabs menu
-        title description meta
-        current_page pagy
-        output_buffer virtual_path _request
-      ].to_set.freeze
     end
   end
 end

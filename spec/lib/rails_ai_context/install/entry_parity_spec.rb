@@ -47,7 +47,8 @@ RSpec.describe "Install entry parity" do
     write_initializer(%i[claude])
     RailsAiContext::Install::SelectionRecord.write(%i[claude cursor], root: root)
 
-    expect(generator_read).to eq(cli_read)
+    expect(generator_read).to eq(%i[claude cursor])
+    expect(cli_read).to eq(%i[claude cursor])
   end
 
   # The write half. Whichever entry recorded the selection, the record has to
@@ -68,7 +69,8 @@ RSpec.describe "Install entry parity" do
   it "leaves no entry able to write a record another entry would misread" do
     RailsAiContext::Install::SelectionRecord.write(%i[cursor], root: root)
 
-    expect(generator_read).to eq(cli_read)
+    expect(generator_read).to eq([ :cursor ])
+    expect(cli_read).to eq([ :cursor ])
   end
 
   it "keeps a hand-edited initializer authoritative for both entries" do

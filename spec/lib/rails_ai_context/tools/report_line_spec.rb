@@ -40,6 +40,36 @@ RSpec.describe "The report line on every tool answer" do
     expect(data["_report"]).to eq(line)
   end
 
+  it "keeps a JSON answer parsing when it carries a note" do
+    data = JSON.parse(text(RailsAiContext::Tools::GetSchema.call(detail: "bogus", format: "json")))
+
+    expect(data["_notes"]).to eq([ "\"bogus\" is not a valid `detail`; showing standard. Valid: summary, standard, full." ])
+    expect(data["_report"]).to eq(line)
+  end
+
+  context "with a JSON answer cut to the size cap" do
+    around do |example|
+      before = RailsAiContext.configuration.max_tool_response_chars
+      RailsAiContext.configuration.max_tool_response_chars = 1200
+      example.run
+    ensure
+      RailsAiContext.configuration.max_tool_response_chars = before
+    end
+
+    it "keeps the note and the report of what the cap cut" do
+      plain = JSON.parse(text(RailsAiContext::Tools::GetSchema.call(detail: "standard", format: "json")))
+      noted_text = text(RailsAiContext::Tools::GetSchema.call(detail: "bogus", format: "json"))
+      noted = JSON.parse(noted_text)
+      table_clip = plain.dig("_truncated", "clipped").find { |clip| clip["path"] == "tables" }
+
+      expect(table_clip).not_to be_nil
+      expect(noted["_notes"]).to eq([ "\"bogus\" is not a valid `detail`; showing standard. Valid: summary, standard, full." ])
+      expect(noted.dig("_truncated", "original_chars")).to eq(plain.dig("_truncated", "original_chars"))
+      expect(noted.dig("_truncated", "clipped").find { |clip| clip["path"] == "tables" }).to include("total" => table_clip["total"])
+      expect(noted_text.length).to be <= 1200
+    end
+  end
+
   describe "a retired name, answered from its config section" do
     let(:mcp_server) { RailsAiContext::Server.new(Rails.application, transport: :stdio).build }
 

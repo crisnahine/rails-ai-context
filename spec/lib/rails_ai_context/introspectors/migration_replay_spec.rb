@@ -6,6 +6,18 @@ require "digest"
 require "fileutils"
 
 RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
+  # A scratch app holding files, a path relative to its root mapped to the body.
+  def app_with(files)
+    Dir.mktmpdir do |dir|
+      files.each do |rel, body|
+        path = File.join(dir, rel)
+        FileUtils.mkdir_p(File.dirname(path))
+        File.write(path, body)
+      end
+      return yield(dir)
+    end
+  end
+
   # rails: the version a Gemfile.lock in the folder names, read as the static tier reads it. server: :mysql or :mariadb, as a connection says.
   def replay(migrations, pk_type: "bigint", adapter: nil, rails: nil, server: nil)
     Dir.mktmpdir do |dir|
@@ -16,9 +28,14 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       return described_class.tables(dir, pk_type: pk_type, adapter: adapter, **known) unless rails
 
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
-      File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n")
+      write_gemfile_lock(dir, rails)
       return described_class.tables(dir, pk_type: pk_type, adapter: adapter, root: dir, **known)
     end
+  end
+
+  # A Gemfile.lock in dir that names this Rails version.
+  def write_gemfile_lock(dir, rails)
+    File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n")
   end
 
   it "seeds a replayed create_table with the implicit primary key" do
@@ -596,6 +613,24 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       expect(tables["posts"][:indexes]).to be_empty
     end
 
+    # Each step above touches its own column, so any order gives the same table.
+    # A chain of renames only comes back to the start when undone last first.
+    it "undoes a chain of renames last first, back to the first name" do
+      tables = replay([ create_posts, <<~RUBY ])
+        class UndoRenames < ActiveRecord::Migration[8.1]
+          def change
+            rename_column :posts, :title, :subject
+            revert do
+              rename_column :posts, :title, :headline
+              rename_column :posts, :headline, :subject
+            end
+          end
+        end
+      RUBY
+
+      expect(tables["posts"][:columns].map { |c| c[:name] }).to eq(%w[id title slug])
+    end
+
     it "runs a revert nested in a revert forward, as Rails flips it back" do
       tables = replay([ create_posts, <<~RUBY ])
         class Twice < ActiveRecord::Migration[8.1]
@@ -700,17 +735,6 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
   # db/migrate/1000016_aggregated_migrations.rb. Reading db/migrate/*.rb alone
   # found 37 tables and answered "Table 'work_packages' not found".
   describe "a migration that requires other files under db/" do
-    def app_with(files)
-      Dir.mktmpdir do |dir|
-        files.each do |rel, body|
-          path = File.join(dir, rel)
-          FileUtils.mkdir_p(File.dirname(path))
-          File.write(path, body)
-        end
-        return yield(dir)
-      end
-    end
-
     it "follows a Dir glob the migration requires" do
       tables = app_with(
         "db/migrate/100_aggregated.rb" => <<~RUBY,
@@ -727,6 +751,21 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
 
       expect(tables.keys).to include("widgets")
       expect(tables["widgets"][:columns].map { |c| c[:name] }).to eq(%w[id name])
+    end
+
+    it "follows a ::Dir glob or ::Dir.glob the migration requires" do
+      tables = app_with(
+        "db/migrate/100_aggregated.rb" => <<~RUBY,
+          ::Dir[Rails.root.join("db/migrate/tables/*.rb").to_s].each { |file| require file }
+          ::Dir.glob(Rails.root.join("db/migrate/more/*.rb").to_s).each { |file| require file }
+          class Aggregated < ActiveRecord::Migration[7.1]
+          end
+        RUBY
+        "db/migrate/tables/widgets.rb" => "create_table \"widgets\" do |t|\n  t.string :name\nend\n",
+        "db/migrate/more/sprockets.rb" => "create_table \"sprockets\" do |t|\n  t.string :size\nend\n"
+      ) { |dir| described_class.tables(File.join(dir, "db/migrate"), pk_type: "bigint", root: dir) }
+
+      expect(tables.keys).to include("widgets", "sprockets")
     end
 
     it "follows require_relative from the requiring file's own directory" do
@@ -886,17 +925,6 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
   # makes categories_web_hooks, and reading it as create_table would redefine
   # web_hooks with nothing but an id.
   describe "a table helper the replayed files define" do
-    def app_with(files)
-      Dir.mktmpdir do |dir|
-        files.each do |rel, body|
-          path = File.join(dir, rel)
-          FileUtils.mkdir_p(File.dirname(path))
-          File.write(path, body)
-        end
-        return yield(dir)
-      end
-    end
-
     let(:base) do
       <<~RUBY
         class Tables::Base
@@ -1486,7 +1514,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       key_columns = lambda do |rails|
         Dir.mktmpdir do |dir|
-          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n")
+          write_gemfile_lock(dir, rails)
           File.write(File.join(dir, "20240101000000_create.rb"), <<~RUBY)
             create_table :users
             create_table :posts do |t|
@@ -1510,7 +1538,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       keys = lambda do |rails|
         Dir.mktmpdir do |dir|
-          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n") if rails
+          write_gemfile_lock(dir, rails) if rails
           File.write(File.join(dir, "20240101000000_create.rb"), <<~RUBY)
             create_table :users
             create_table :posts do |t|
@@ -1812,7 +1840,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       left = lambda do |rails, adapter|
         Dir.mktmpdir do |dir|
-          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n") if rails
+          write_gemfile_lock(dir, rails) if rails
           File.write(File.join(dir, "20240101000000_create.rb"), <<~RUBY)
             create_table :users
             create_table :posts do |t|
@@ -2606,6 +2634,29 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       expect(names).to eq(%w[index_posts_on_uri])
     end
 
+    it "skips a method only reversible's dir.down calls" do
+      names = posts_indexes(<<~RUBY)
+        def change
+          reversible do |dir|
+            dir.up { add_index_to_table }
+            dir.down { remove_index_from_table }
+          end
+        end
+
+        private
+
+        def add_index_to_table
+          add_index :posts, :uri
+        end
+
+        def remove_index_from_table
+          remove_index :posts, :uri
+        end
+      RUBY
+
+      expect(names).to eq(%w[index_posts_on_uri])
+    end
+
     it "leaves a file with no up or change replayed in source order" do
       expect(posts_indexes("def helper\n  add_index :posts, :uri\nend\n")).to eq(%w[index_posts_on_uri])
     end
@@ -2655,7 +2706,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
   describe "declared sizes" do
     def sizes(adapter, rails: nil)
       Dir.mktmpdir do |dir|
-        File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n") if rails
+        write_gemfile_lock(dir, rails) if rails
         File.write(File.join(dir, "20240101000000_create.rb"), <<~RUBY)
           create_table :widgets do |t|
             t.integer :tiny, limit: 1
@@ -2728,7 +2779,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
   describe "native type names" do
     def native(adapter, types, sql: nil)
       Dir.mktmpdir do |dir|
-        File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (8.1.0)\n\nDEPENDENCIES\n  rails\n")
+        write_gemfile_lock(dir, "8.1.0")
         columns = types.each_with_index.map { |type, i| "    t.column :c#{i}, #{type.inspect}" }.join("\n")
         File.write(File.join(dir, "20240101000000_create.rb"), <<~RUBY)
           create_table :widgets do |t|
@@ -3141,12 +3192,12 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       )
     end
 
-    # Rails 8.0 writes NULLS NOT DISTINCT for nulls_not_distinct: and dumps it; 7.1 and 7.2 ignore the option.
-    it "keeps a PostgreSQL unique constraint's nulls_not_distinct from Rails 8.0" do
+    # Rails 8.0.0.rc2 on writes NULLS NOT DISTINCT for nulls_not_distinct: and dumps it; 7.1 to 8.0.0.rc1 ignore the option.
+    it "keeps a PostgreSQL unique constraint's nulls_not_distinct from Rails 8.0.0.rc2" do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       constraints = lambda do |rails|
         Dir.mktmpdir do |dir|
-          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n")
+          write_gemfile_lock(dir, rails)
           File.write(File.join(dir, "20240101000000_create.rb"), <<~RUBY)
             create_table :kn do |t|
               t.integer :a
@@ -3161,6 +3212,8 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
 
       expect(constraints.("8.0.5")).to eq([ { columns: %w[a], nulls_not_distinct: true }, { columns: %w[b], deferrable: "deferred", nulls_not_distinct: true } ])
       expect(constraints.("7.2.3")).to eq([ { columns: %w[a] }, { columns: %w[b], deferrable: "deferred" } ])
+      expect(constraints.("8.0.0.rc2")).to eq(constraints.("8.0.5"))
+      expect(constraints.("8.0.0.rc1")).to eq(constraints.("7.2.3"))
     end
 
     # create_table's options: string ends the CREATE TABLE, so INHERITS there gives the table its parents' columns first,
@@ -3366,7 +3419,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       long = "c" * 58
       keys = lambda do |rails|
         Dir.mktmpdir do |dir|
-          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n")
+          write_gemfile_lock(dir, rails)
           File.write(File.join(dir, "20240101000000_create.rb"), <<~RUBY)
             create_table :short_t
             rename_table :short_t, :#{long}
@@ -3995,6 +4048,18 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     end
   end
 
+  it "runs a short version before a timestamp, by number as Rails does" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "5_create_users.rb"), "create_table :users do |t|\n  t.string :name\nend\n")
+      File.write(File.join(dir, "300_add_age.rb"), "add_column :users, :age, :integer\n")
+      File.write(File.join(dir, "20240101000000_add_email_to_users.rb"), "add_column :users, :email, :string\n")
+
+      expect(described_class.migration_files([ dir ]).map { |path| File.basename(path) })
+        .to eq(%w[5_create_users.rb 300_add_age.rb 20240101000000_add_email_to_users.rb])
+      expect(described_class.tables(dir, pk_type: "bigint")["users"][:columns].map { |c| c[:name] }).to eq(%w[id name age email])
+    end
+  end
+
   it "does not read a migration file symlinked from outside the app" do
     Dir.mktmpdir do |dir|
       app = File.join(dir, "app")
@@ -4177,6 +4242,14 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
 
   # Each table as PostgreSQL 16's, MySQL 8.4's and SQLite's dumps (SQLite's booted columns where the dump cannot write one) give it.
   describe "a table made from a query" do
+    # One CREATE TABLE eN AS SELECT per item, so table eN holds the columns item N names. A block gives a clause after FROM.
+    def select_tables(items, from: "src")
+      items.each_with_index.map do |item, i|
+        tail = yield(item) if block_given?
+        %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM #{[ from, tail ].compact.join(" ")}~\n)
+      end.join
+    end
+
     let(:source) do
       <<~RUBY
         create_table :c1src do |t|
@@ -4351,7 +4424,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
         "k IS NULL" => "?column?", "k BETWEEN 1 AND 2" => "?column?", "k IN (1, 2)" => "?column?", "NOT (k > 1)" => "?column?", "k ISNULL" => "?column?",
         "NULL" => "?column?", "E'a'" => "?column?", "upper(name) || 'x'" => "?column?", "CASE WHEN k > 1 THEN 1 END + 1" => "?column?"
       }
-      sql = names.keys.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src s~\n) }.join
+      sql = select_tables(names.keys, from: "src s")
       result = Dir.mktmpdir do |dir|
         File.write(File.join(dir, "20240101000000_step.rb"), "create_table :src do |t|\n  t.integer :k\n  t.string :name\nend\n#{sql}")
         described_class.replayed(dir, pk_type: "bigint", adapter: "postgresql")
@@ -4364,7 +4437,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     # a table the replay does not follow, so that column stays unnamed and counted.
     it "names a PostgreSQL scalar subquery written with no space after SELECT, and leaves one that selects a star unnamed" do
       items = [ "(SELECT(1))", "(SELECT * FROM (SELECT 1 z) q)", "(SELECT*FROM (SELECT 1 z) q)" ]
-      sql = items.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src~\n) }.join
+      sql = select_tables(items)
       result = Dir.mktmpdir do |dir|
         File.write(File.join(dir, "20240101000000_step.rb"), "create_table :src do |t|\n  t.integer :k\nend\n#{sql}")
         described_class.replayed(dir, pk_type: "bigint", adapter: "postgresql")
@@ -4385,7 +4458,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
         "name IS NORMALIZED" => "is_normalized", "name IS NFKD NORMALIZED" => "is_normalized", "name || 'x' IS NORMALIZED" => "is_normalized",
         "name IS NOT NORMALIZED" => "?column?", "k = 1 AND name IS NORMALIZED" => "?column?"
       }
-      sql = names.keys.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src~\n) }.join
+      sql = select_tables(names.keys)
       result = Dir.mktmpdir do |dir|
         File.write(File.join(dir, "20240101000000_step.rb"), "create_table :src do |t|\n  t.integer :k\n  t.string :name\nend\n#{sql}")
         described_class.replayed(dir, pk_type: "bigint", adapter: "postgresql")
@@ -4454,8 +4527,8 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
         end
       RUBY
       names = lambda do |adapter, items|
-        sql = items.each_with_index.map { |(item, suffix), i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src s #{suffix}~\n) }.join
-        tables = replay([ source + sql ], adapter: adapter)
+        suffixes = items.to_h
+        tables = replay([ source + select_tables(suffixes.keys, from: "src s") { |item| suffixes[item] } ], adapter: adapter)
         items.each_with_index.to_h { |(item, _), i| [ item, tables["e#{i}"][:columns].map { |c| c[:name] } ] }
       end
       window = "WINDOW w AS (ORDER BY k)"
@@ -4491,8 +4564,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     it "reads a select item's constants and types as the database tokenizes them" do
       source = "create_table :src do |t|\n  t.integer :k\n  t.datetime :created_at\nend\n"
       names = lambda do |adapter, items|
-        sql = items.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src~\n) }.join
-        tables = replay([ source + sql ], adapter: adapter)
+        tables = replay([ source + select_tables(items) ], adapter: adapter)
         items.each_with_index.to_h { |item, i| [ item, tables["e#{i}"][:columns].map { |c| c[:name] } ] }
       end
       postgres = {
@@ -4515,8 +4587,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     it "names an e-notation number as the database does, never by the part after its point" do
       source = "create_table :src do |t|\n  t.integer :k\nend\n"
       names = lambda do |adapter, items|
-        sql = items.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src~\n) }.join
-        tables = replay([ source + sql ], adapter: adapter)
+        tables = replay([ source + select_tables(items) ], adapter: adapter)
         items.each_with_index.to_h { |item, i| [ item, tables["e#{i}"][:columns].map { |c| c[:name] } ] }
       end
 
@@ -4529,8 +4600,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     it "reads an alias after a type's first word as the alias" do
       source = "create_table :src do |t|\n  t.datetime :time\n  t.integer :bit\n  t.integer :double\n  t.string :character\nend\n"
       names = lambda do |adapter, items|
-        sql = items.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src s~\n) }.join
-        tables = replay([ source + sql ], adapter: adapter)
+        tables = replay([ source + select_tables(items, from: "src s") ], adapter: adapter)
         items.each_with_index.to_h { |item, i| [ item, tables["e#{i}"][:columns].map { |c| c[:name] } ] }
       end
       every = { "time w" => [ "w" ], "s.time w" => [ "w" ], "time wi" => [ "wi" ], "bit v" => [ "v" ], "double p" => [ "p" ], "character v" => [ "v" ] }
@@ -4543,8 +4613,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     # PostgreSQL 16, MySQL 8.4, MariaDB 11.4 and SQLite take a keyword with nothing after it as the alias, CASE with no END too.
     it "reads a keyword that ends a select item as its alias" do
       names = lambda do |adapter, words|
-        sql = words.each_with_index.map { |word, i| %(execute %q~CREATE TABLE e#{i} AS SELECT k #{word} FROM src~\n) }.join
-        tables = replay([ "create_table :src do |t|\n  t.integer :k\nend\n" + sql ], adapter: adapter)
+        tables = replay([ "create_table :src do |t|\n  t.integer :k\nend\n" + select_tables(words.map { |word| "k #{word}" }) ], adapter: adapter)
         words.each_with_index.to_h { |word, i| [ word, tables["e#{i}"][:columns].map { |c| c[:name] } ] }
       end
       postgres = %w[member operator match escape glob div mod xor regexp collate between like in is and or not ilike similar case]
@@ -4559,7 +4628,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     # MySQL 8.4 and MariaDB 11.4 read N, X or B as a literal's prefix only when the quote touches it; apart, it is a column.
     it "reads a MySQL string after a column named n, x or b as the alias" do
       items = [ "n 'a1'", "b 'a2'", "x 'a3'", "N'a' n1", "b'1' b1", "x'1F' x1" ]
-      sql = items.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src~\n) }.join
+      sql = select_tables(items)
       tables = replay([ "create_table :src do |t|\n  t.string :n\n  t.integer :b\n  t.integer :x\nend\n" + sql ], adapter: "trilogy")
       expect(items.each_index.map { |i| tables["e#{i}"][:columns].map { |c| c[:name] } }).to eq([ [ "a1" ], [ "a2" ], [ "a3" ], [ "n1" ], [ "b1" ], [ "x1" ] ])
     end
@@ -4567,8 +4636,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     # PostgreSQL 16, MySQL 8.4 and SQLite read a string and a quoted name that touch as two tokens; MySQL's "q" is a string.
     it "reads a string and a quoted name that touch as the database splits them" do
       names = lambda do |adapter, items|
-        sql = items.each_with_index.map { |item, i| %(execute %q~CREATE TABLE e#{i} AS SELECT #{item} FROM src~\n) }.join
-        tables = replay([ "create_table :src\n" + sql ], adapter: adapter)
+        tables = replay([ "create_table :src\n" + select_tables(items) ], adapter: adapter)
         items.each_index.map { |i| tables["e#{i}"][:columns].map { |c| c[:name] } }
       end
 
@@ -4630,7 +4698,6 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       )
     end
 
-    # MySQL 8.4's dump keeps the PRIMARY KEY, UNIQUE KEY and KEY a column list declares, on its own or a selected column.
     # MySQL 8.4: the declared columns the query does not select, then the selected ones in SELECT order.
     it "orders a MySQL column list's columns as MySQL does" do
       tables = replay([ <<~RUBY ], adapter: "trilogy")
@@ -4647,6 +4714,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
       )
     end
 
+    # MySQL 8.4's dump keeps the PRIMARY KEY, UNIQUE KEY and KEY a column list declares, on its own or a selected column.
     it "keeps the keys a MySQL column list declares" do
       tables = replay([ <<~RUBY ], adapter: "trilogy")
         create_table :src do |t|
@@ -4685,7 +4753,6 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     end
   end
 
-  # PostgreSQL 16 stores a nextval default by the sequence, so it reads back under the name a rename gives the sequence.
   # numeric is decimal's alias, and the dump writes a decimal's default as its type reads it back: rounded to the scale,
   # a whole number where the scale is 0 (DecimalWithoutScale), which is MySQL's decimal(10,0) when none is given.
   # Expected values are PostgreSQL 16, MySQL 8.4 and SQLite dumps.
@@ -5068,6 +5135,7 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay do
     )
   end
 
+  # PostgreSQL 16 stores a nextval default by the sequence, so it reads back under the name a rename gives the sequence.
   describe "a nextval default naming another table's key sequence" do
     it "reads as PostgreSQL writes it, and follows the sequence when rename_table renames it" do
       tables = replay([ <<~RUBY ], adapter: "postgresql")

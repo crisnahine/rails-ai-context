@@ -35,6 +35,18 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::BaseListener do
     expect(read(%(probe [:a, "b", c, :"d\\te"]))[:many]).to eq([ "a", "b", "d\te" ])
   end
 
+  # extract_first_symbol reads a call's first argument the way extract_key reads a hash key.
+  it "reads a call's first symbol or string as extract_key does, and marks anything else inferred" do
+    listener = Class.new(described_class) do
+      def on_call_node_enter(node)
+        @results << extract_first_symbol(node) if node.name == :probe
+      end
+    end.new
+    RailsAiContext::Introspectors::ListenerRegistration.dispatcher_for(listener)
+      .dispatch(Prism.parse(%(probe :a\nprobe "b"\nprobe NAME\nprobe)).value)
+    expect(listener.results).to eq([ :a, :b, RailsAiContext::Confidence::INFERRED, RailsAiContext::Confidence::INFERRED ])
+  end
+
   it "wraps a single literal in an array" do
     expect(read(%(probe :only))[:many]).to eq([ "only" ])
   end
@@ -133,6 +145,42 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::BaseListener do
       source = %(class Bar\n  module M\n    X = "bar"\n  end\nend\nclass Foo < Bar\nend\nprobe Foo::M::X\n)
 
       expect(probe(source)).to eq([ %("bar") ])
+    end
+  end
+
+  describe "a node's one-line source" do
+    let(:folding_listener) do
+      Class.new(described_class) do
+        def on_call_node_enter(node)
+          @results << one_line_source(node) if node.name == :probe
+        end
+      end
+    end
+
+    # Counts each comment's location reads, so a scan of every comment shows up.
+    def counted_comments(comments)
+      reads = Hash.new(0)
+      wrapped = comments.map do |comment|
+        Object.new.tap do |proxy|
+          proxy.define_singleton_method(:location) do
+            reads[comment] += 1
+            comment.location
+          end
+        end
+      end
+      [ wrapped, reads ]
+    end
+
+    it "cuts only the comments inside the node, reading few of the file's others" do
+      source = (1..500).map { |i| "# note #{i}\n" }.join + "probe(a, # inner\n  b)\n" + (1..500).map { |i| "# tail #{i}\n" }.join
+      parsed = Prism.parse(source)
+      comments, reads = counted_comments(parsed.comments)
+      listener = folding_listener.new
+      listener.comments = comments
+      RailsAiContext::Introspectors::ListenerRegistration.dispatcher_for(listener).dispatch(parsed.value)
+
+      expect(listener.results).to eq([ "probe(a, b)" ])
+      expect(reads.size).to be < 50
     end
   end
 end

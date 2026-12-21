@@ -24,15 +24,17 @@ RSpec.describe "Tool inventory drift" do
     expect(orders.sort).to eq((1..orders.size).to_a)
   end
 
-  it "names a CLI command the CLI can actually resolve" do
+  # Asks the CLI itself: two tools sharing a short name (rails_foo and
+  # rails_get_foo) both pass a name check, but `tool foo` runs only one.
+  it "names a CLI command the CLI resolves to that same tool" do
     unresolvable = registered.filter_map { |tool|
       cli_name = RailsAiContext::CLI::ToolRunner.short_name(tool.tool_name)
-      tool.tool_name unless registered.any? { |t|
-        t.tool_name == cli_name ||
-          t.tool_name == "rails_#{cli_name}" ||
-          t.tool_name == "rails_get_#{cli_name}" ||
-          RailsAiContext::CLI::ToolRunner.short_name(t.tool_name) == cli_name
-      }
+      resolved = begin
+        RailsAiContext::CLI::ToolRunner.new(cli_name, []).tool_class
+      rescue RailsAiContext::CLI::ToolRunner::ToolNotFoundError
+        nil
+      end
+      "#{tool.tool_name} (tool #{cli_name} runs #{resolved&.tool_name || 'nothing'})" unless resolved.equal?(tool)
     }
 
     expect(unresolvable).to be_empty
@@ -44,6 +46,18 @@ RSpec.describe "Tool inventory drift" do
 
     expect(documented - names).to be_empty, "Documented but not registered: #{(documented - names).join(', ')}"
     expect(names - documented).to be_empty, "Registered but not documented: #{(names - documented).join(', ')}"
+  end
+
+  # A second parameter table drifts from the first, so the guide links to the docs page instead.
+  it "keeps tool parameters on the docs page alone" do
+    guide = File.read(File.join(repo_root, "docs", "GUIDE.md"))
+    documented = File.read(File.join(repo_root, "docs", "TOOLS.md")).scan(/^### `(rails_\w+)`/).flatten
+    entries = guide.split(/^(?=### )/).filter_map { |section| [ $1, section ] if section =~ /\A### (rails_\w+)\s*$/ }
+    unlinked = entries.reject { |name, section| documented.include?(name) && section.include?("](TOOLS.md##{name})") }.map(&:first)
+
+    expect(guide).not_to match(/^\| Param \| Type \|/), "GUIDE.md holds a parameter table; link to TOOLS.md instead"
+    expect(entries).not_to be_empty
+    expect(unlinked).to be_empty, "GUIDE.md entries with no link to their TOOLS.md section: #{unlinked.join(', ')}"
   end
 
   # "the 24 tools below" counts a deliberate subset, so only totals are
@@ -97,5 +111,20 @@ RSpec.describe "Tool inventory drift" do
     stated = File.read(File.join(repo_root, "docs", "ARCHITECTURE.md")).scan(/(\d+) [Ll]isteners/).flatten.map(&:to_i)
 
     expect(stated).to eq([ listeners.size ])
+  end
+
+  # The page names each count in its own words: the diagram's labels, the
+  # cache sequence and the section intros. Every "N modules" must be one of
+  # those, so a new phrasing cannot slip past unchecked.
+  it "states the introspector and serializer counts on the architecture page as the code holds them" do
+    page = File.read(File.join(repo_root, "docs", "ARCHITECTURE.md"))
+    introspectors = RailsAiContext::Introspector::INTROSPECTOR_MAP.size
+    serializers = Dir.glob(File.join(repo_root, "lib/rails_ai_context/serializers/*.rb")).size
+    stated_introspectors = page.scan(/(\d+) introspectors\b|Introspectors\\n(\d+) modules|introspect \((\d+) modules\)|^(\d+) modules that extract/).flatten.compact
+    stated_serializers = page.scan(/Serializers\\n(\d+) modules|^(\d+) modules that format/).flatten.compact
+
+    expect(stated_introspectors.map(&:to_i)).to eq([ introspectors ] * 4)
+    expect(stated_serializers.map(&:to_i)).to eq([ serializers ] * 2)
+    expect(page.scan(/\d+ modules/).size).to eq(5), "a module count on the page this example does not check"
   end
 end

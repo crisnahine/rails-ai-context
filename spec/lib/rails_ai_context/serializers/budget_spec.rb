@@ -39,6 +39,14 @@ RSpec.describe RailsAiContext::Serializers::Budget do
       expect(lines.all? { |line| line.size <= described_class::LINE_WIDTH }).to be(true)
       expect(lines.join(" ").scan(/tool_number_\d+/).size).to eq(80)
     end
+
+    # The comma a line ends with counts toward the width.
+    it "keeps a line the next item would fill to the width within it once the comma is on" do
+      lines = described_class.wrap([ "a" * 118, "b" * 120, "c" ])
+
+      expect(lines.map(&:size).max).to be <= described_class::LINE_WIDTH
+      expect(lines.join).to include("a" * 118, "b" * 120, "c")
+    end
   end
 
   # The order the root file's data sections stand in is the order a cut takes them.

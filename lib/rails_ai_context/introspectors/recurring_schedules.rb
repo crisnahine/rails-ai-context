@@ -137,8 +137,6 @@ module RailsAiContext
           computed: computed, schedule: schedule.to_s, env: computed?(env.to_s) ? "computed" : env&.to_s, file: file }.compact
       end
 
-      ERB_OUTPUT = ConfigYaml::ERB_OUTPUT
-
       def computed?(value)
         value == RailsAiContext::Confidence::INFERRED || ConfigYaml.marked?(value) ||
           (value.is_a?(Array) && value.any? { |part| computed?(part) }) ||
@@ -159,7 +157,7 @@ module RailsAiContext
       end
 
       def yaml(root, file)
-        ConfigYaml.read(root, file, label: "schedule", marker: ERB_OUTPUT)
+        ConfigYaml.read(root, file, label: "schedule", marker: ConfigYaml::ERB_OUTPUT)
       end
 
       def read_file(root, file)

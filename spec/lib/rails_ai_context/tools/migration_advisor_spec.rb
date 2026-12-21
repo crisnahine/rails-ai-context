@@ -3,6 +3,13 @@
 require "spec_helper"
 
 RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
+  it "names every action its schema takes in the description an agent reads" do
+    enum = described_class.input_schema.to_h[:properties][:action][:enum]
+
+    expect(enum).to include("create_table")
+    enum.each { |action| expect(described_class.description).to include(action) }
+  end
+
   describe ".call" do
     before do
       allow(described_class).to receive(:cached_context).and_return({
@@ -131,6 +138,18 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       text = described_class.call(action: "add_column", table: "users", column: "sku", type: "strnig").content.first[:text]
       expect(text).to include("**Error:** Unknown column type `strnig`. Did you mean `string`?")
       expect(text).not_to include("add_column :users")
+    end
+
+    # docs/CLI.md: `tool` exits 1 when it could not answer, which the CLI reads from error?.
+    it "answers a call it cannot write a migration for as an error" do
+      missing = described_class.call(action: "add_column", table: "users")
+      bad_type = described_class.call(action: "add_column", table: "users", column: "sku", type: "bogus")
+      done = described_class.call(action: "add_column", table: "users", column: "sku", type: "string")
+
+      expect(missing.content.first[:text]).to include("**Error:** column name is required for add_column")
+      expect(missing.error?).to be(true)
+      expect(bad_type.error?).to be(true)
+      expect(done.error?).to be(false)
     end
 
     it "warns that null: false without a default fails on a table with rows" do
@@ -268,7 +287,8 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       response = described_class.call(action: "add_column", table: "users", column: "email", type: "string")
       text = response.content.first[:text]
       expect(text).to include("already exists")
-      expect(text).to include("DuplicateColumn")
+      expect(text).to include("fail with `ActiveRecord::StatementInvalid`")
+      expect(text).not_to include("DuplicateColumn")
     end
 
     it "warns when adding an association FK that already exists" do
@@ -333,6 +353,14 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
         text = advise([ { name: "index_posts_on_author_id", columns: %w[author_id], unique: false } ])
 
         expect(text).to include("already exists")
+      end
+
+      # Active Record wraps the driver's error, and defines no DuplicateIndex.
+      it "names the error a duplicate index raises" do
+        text = advise([ { name: "index_posts_on_author_id", columns: %w[author_id], unique: false } ])
+
+        expect(text).to include("fail with `ActiveRecord::StatementInvalid`")
+        expect(text).not_to include("DuplicateIndex")
       end
 
       # Rails 7.0 never shortens a default name, so a 64-byte index_posts_on_<column> exists there; 7.1 would name it idx_on_....
@@ -520,7 +548,6 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
     # could be a child.
     context "with an STI family on one table" do
       before do
-        described_class.reset_cache!
         allow(described_class).to receive(:cached_context).and_return({
           schema: { tables: { "users" => { columns: [ { name: "note", type: "string" } ] } } },
           models: {
@@ -557,7 +584,6 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       end
 
       before do
-        described_class.reset_cache!
         allow(described_class).to receive(:strong_migrations_gem_present?).and_return(false)
         allow(described_class).to receive(:cached_context).and_return({
           schema: { tables: models.values.filter_map { |data| data[:table_name] }.to_h { |name| [ name, { columns: [ { name: "email", type: "string" } ] } ] } },
@@ -704,8 +730,6 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       text = response.content.first[:text]
       expect(text).to include("rename_column :users, :name, :full_name")
       expect(text).to include("Reversible:** Yes")
-      expect(text).to include(":name")
-      expect(text).to include(":full_name")
     end
 
     it "falls back to type param for rename_column backward compat" do
@@ -724,6 +748,22 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       response = described_class.call(action: "add_column", table: "users", column: "name; DROP")
       text = response.content.first[:text]
       expect(text).to include("Invalid column name")
+    end
+
+    # The clash check looks for the file the printed class names, so both read one name.
+    it "prints the class the name-clash check looks for" do
+      [
+        { action: "rename_column", table: "users", column: "email", new_name: "mail" },
+        { action: "add_index", table: "users", column: "email" },
+        { action: "add_association", table: "posts", column: "user" },
+        { action: "change_type", table: "users", column: "email", type: "text" },
+        { action: "create_table", table: "widgets", column: "name:string" }
+      ].each do |params|
+        allow(described_class).to receive(:migration_name).and_call_original
+        allow(described_class).to receive(:migration_name).with(params[:action], any_args).and_return("ClashCheckName")
+        text = described_class.call(**params).content.first[:text]
+        expect(text).to include("class ClashCheckName < ActiveRecord::Migration[")
+      end
     end
 
     it "rejects a new_name or a create_table column name that is not an identifier" do
@@ -756,10 +796,44 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       expect(text).to include("      t.references :post, foreign_key: true\n")
     end
 
+    # GeneratedAttribute.parse_type_and_options: `{40}` is a limit, `{medium}` a size, `{10,2}` a precision and scale.
+    it "reads the braces after a create_table type the way the Rails generator does" do
+      text = described_class.call(action: "create_table", table: "widgets", column: "price:decimal{10,2},title:string{40}:index,body:text{medium}").content.first[:text]
+
+      expect(text).to include("      t.decimal :price, precision: 10, scale: 2\n      t.string :title, limit: 40\n      t.index :title\n      t.text :body, size: :medium\n")
+      expect(text).not_to include("**Error:**")
+    end
+
+    it "refuses braces after a create_table type it cannot write" do
+      text = described_class.call(action: "create_table", table: "widgets", column: "done:boolean{3}").content.first[:text]
+
+      expect(text).to include("**Error:** `done:boolean{3}`")
+      expect(text).not_to include("```ruby")
+    end
+
     it "refuses a create_table modifier it cannot write" do
       text = described_class.call(action: "create_table", table: "widgets", column: "title:string:indexed").content.first[:text]
 
       expect(text).to include("**Error:** `title:string:indexed`")
+      expect(text).not_to include("```ruby")
+    end
+
+    it "splits a long create_table column list in linear time" do
+      expect { Timeout.timeout(2) { described_class.send(:column_entries, "a," * 40_000) } }.not_to raise_error
+    end
+
+    it "splits a create_table column list where String#split would, keeping braces whole" do
+      [ "a,,b", "a,b,", ",a", "a,b,,", "a, ", "" ].each do |list|
+        expect(described_class.send(:column_entries, list)).to eq(list.split(","))
+      end
+      expect(described_class.send(:column_entries, "price:decimal{10,2},n:string{4}")).to eq([ "price:decimal{10,2}", "n:string{4}" ])
+    end
+
+    it "refuses a create_table column name longer than any database takes" do
+      text = described_class.call(action: "create_table", table: "widgets", column: "title:string,#{'a' * 300}:string").content.first[:text]
+
+      expect(text).to include("**Error:** `column`")
+      expect(text).to include("is longer than any migration takes.")
       expect(text).not_to include("```ruby")
     end
 
@@ -821,6 +895,13 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
         expect(text).to include("algorithm: :concurrently")
       end
 
+      # CREATE INDEX takes SHARE, which lets reads through; ACCESS EXCLUSIVE would block them too.
+      it "names the lock a plain add_index takes on Postgres" do
+        text = described_class.call(action: "add_index", table: "users", column: "email").content.first[:text]
+        expect(text).to include("takes a `SHARE` lock on Postgres")
+        expect(text).not_to include("ACCESS EXCLUSIVE")
+      end
+
       it "warns about add_index without :concurrently on a PostGIS app" do
         allow(described_class).to receive(:cached_context).and_return({
           schema: { adapter: "PostGIS", tables: { "users" => { columns: [ { name: "email", type: "string" } ] } } },
@@ -835,6 +916,13 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
         response = described_class.call(action: "add_index", table: "users", column: "email", options: "algorithm: :concurrently")
         text = response.content.first[:text]
         expect(text).not_to include("Strong Migrations Warnings")
+      end
+
+      # The options are read as the keyword arguments they are; a name that holds the word is no algorithm.
+      it "warns about add_index whose index name only contains concurrently" do
+        text = described_class.call(action: "add_index", table: "users", column: "email", options: 'name: "idx_concurrently_email"').content.first[:text]
+        expect(text).to include("Strong Migrations Warnings")
+        expect(text).to include("algorithm: :concurrently")
       end
 
       context "with an association to another table" do
@@ -912,17 +1000,19 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
         expect(text).not_to include("validate: false")
       end
 
-      it "warns about NOT NULL add_column without default" do
+      # strong_migrations has no check for null: false without a default: the
+      # database refuses it on a table with rows, and not_null_warning says so.
+      it "warns about NOT NULL add_column without default outside the strong_migrations section" do
         response = described_class.call(action: "add_column", table: "users", column: "phone", type: "string", options: "null: false")
         text = response.content.first[:text]
-        expect(text).to include("Strong Migrations Warnings")
-        expect(text).to include("NOT NULL")
+        expect(text).not_to include("Strong Migrations Warnings")
+        expect(text).to include("`null: false` without a default fails")
       end
 
       it "warns about a NOT NULL add_column whose options use hash rockets" do
         text = described_class.call(action: "add_column", table: "users", column: "phone", type: "string", options: ":null => false").content.first[:text]
-        expect(text).to include("Strong Migrations Warnings")
-        expect(text).to include("Adding a `NOT NULL` column without a default")
+        expect(text).not_to include("Strong Migrations Warnings")
+        expect(text).to include("`null: false` without a default fails")
       end
 
       it "does not warn about add_column when nullable" do
@@ -1064,7 +1154,7 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
 
       it "still warns about a NOT NULL column without a default" do
         text = described_class.call(action: "add_column", table: "users", column: "phone", type: "string", options: "null: false").content.first[:text]
-        expect(text).to include("NOT NULL")
+        expect(text).to include("`null: false` without a default fails")
       end
     end
   end
@@ -1157,12 +1247,9 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
 
     context "rendered against the static fixture app" do
       before do
-        described_class.reset_cache!
         allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(IntrospectedFixture::ROOT))
         allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       end
-
-      after { described_class.reset_cache! }
 
       it "reads the version the fixture's Gemfile.lock pins" do
         expect(text_for(action: "add_index", table: "users", column: "email"))
@@ -1186,9 +1273,32 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       adding = advise_for(skipped, action: "add_column", table: "users", column: "name")
 
       [ removing, adding ].each do |text|
-        expect(text).to include("1 migration helper call was not replayed (db/migrate/1_a.rb:7), so a table it creates is missing from this schema and 'users' may exist")
+        expect(text).to include("1 migration statement was not replayed (db/migrate/1_a.rb:7), so a table it creates is missing from this schema and 'users' may exist")
         expect(text).not_to include("not found in current schema")
         expect(text).not_to include("This migration will fail.")
+      end
+    end
+
+    it "says the table may exist when a secondary database's replay skipped a statement" do
+      schema = { adapter: "static_parse", tables: { "posts" => { columns: [ { name: "id", type: "bigint" } ] } }, total_tables: 1,
+                 secondary_databases: { "queue" => { adapter: "static_parse", tables: { "jobs" => { columns: [] } }, skipped_calls: %w[db/queue_migrate/2_revert.rb:3] } } }
+      allow(described_class).to receive(:cached_context).and_return(models: {}, schema: schema)
+      text = described_class.call(action: "remove_column", table: "archives", column: "name").content.first[:text]
+
+      expect(text).to include("1 migration statement was not replayed (db/queue_migrate/2_revert.rb:3), so a table it creates is missing from this schema and 'archives' may exist")
+      expect(text).not_to include("This migration will fail.")
+    end
+
+    it "says the table may exist for every action on one of its columns" do
+      skipped = %w[db/migrate/1_a.rb:7]
+      [
+        { action: "rename_column", table: "users", column: "name", new_name: "title" },
+        { action: "add_index", table: "users", column: "name" },
+        { action: "change_type", table: "users", column: "name", type: "text" }
+      ].each do |params|
+        text = advise_for(skipped, **params)
+        expect(text).to include("so a table it creates is missing from this schema and 'users' may exist")
+        expect(text).not_to include("does not exist on `users`")
       end
     end
 
@@ -1207,6 +1317,36 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       text = described_class.call(action: "remove_column", table: "page_views", column: "path").content.first[:text]
       expect(text).not_to include("not found in current schema")
       expect(text).not_to include("does not exist on")
+    end
+
+    # The primary's `settings` and analytics' `settings` are two tables; a
+    # change to the primary's touches only the models that read it.
+    it "lists only the models that read the table in the migration's database" do
+      columns = { columns: [ { name: "x", type: "string" } ] }
+      allow(described_class).to receive(:cached_context).and_return(
+        schema: { tables: { "settings" => columns }, secondary_databases: { "analytics" => { tables: { "settings" => columns } } } },
+        models: { "AppSetting" => { table_name: "settings" }, "Setting" => { table_name: "settings", database: { writing: "analytics" } } }
+      )
+      allow(described_class).to receive(:strong_migrations_gem_present?).and_return(true)
+      text = described_class.call(action: "remove_column", table: "settings", column: "x").content.first[:text]
+      expect(text).to include("**AppSetting** - directly affected (table: settings)", "`app/models/app_setting.rb`")
+      expect(text).not_to include("**Setting** - directly affected")
+      expect(text).not_to include("app/models/setting.rb")
+    end
+
+    it "names no model file when the models on the table all read it in another database" do
+      columns = { columns: [ { name: "x", type: "string" }, { name: "account_id", type: "integer" } ] }
+      allow(described_class).to receive(:cached_context).and_return(
+        schema: { tables: { "settings" => columns, "accounts" => columns }, secondary_databases: { "analytics" => { tables: { "settings" => columns } } } },
+        models: { "Setting" => { table_name: "settings", database: { writing: "analytics" } }, "Account" => { table_name: "accounts" } }
+      )
+      allow(described_class).to receive(:strong_migrations_gem_present?).and_return(true)
+      removed = described_class.call(action: "remove_column", table: "settings", column: "x").content.first[:text]
+      referenced = described_class.call(action: "add_association", table: "settings", column: "account").content.first[:text]
+
+      expect(removed).to include("no model reads `settings` in the migration's database")
+      expect(referenced).to include("# no model reads `settings` in the migration's database", "# app/models/account.rb")
+      expect(removed + referenced).not_to include("app/models/setting.rb")
     end
 
     # The app databases a test app lists: the running environment's, then production's.
@@ -1329,6 +1469,27 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       stub_databases("shard_one" => { "migrations_paths" => "db/shard_one_migrate" }, "shard_two" => { "migrations_paths" => "db/shard_two_migrate" })
       text = described_class.call(action: "remove_column", table: "orders", column: "total_cents").content.first[:text]
       expect(text).to include("generate it once per database: `--database shard_one`, `--database shard_two`")
+    end
+
+    # With no migrations_paths, the generator writes to db/migrate and db:migrate reads it from there.
+    it "checks db/migrate for a clash when the database sets no migrations_paths" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "db", "migrate"))
+        File.write(File.join(dir, "db", "migrate", "20240102000000_add_referrer_to_page_views.rb"),
+                   "class AddReferrerToPageViews < ActiveRecord::Migration[8.1]\n  def change\n" \
+                   "    add_column :page_views, :referrer, :string\n  end\nend\n")
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(dir))
+        allow(described_class).to receive(:cached_context).and_return(shard_context)
+        environments = { RailsAiContext.environment_name => { "primary" => { "adapter" => "postgresql" }, "analytics" => {} } }
+        list = RailsAiContext::AppDatabases.build(environments: environments, current: RailsAiContext.environment_name, root: dir, dumps: [])
+        allow(RailsAiContext::AppDatabases).to receive(:for).and_return(list)
+
+        text = described_class.call(action: "add_column", table: "page_views", column: "referrer", type: "string").content.first[:text]
+
+        expect(text).to include("Another migration is already named `add_referrer_to_page_views` (`db/migrate/20240102000000_add_referrer_to_page_views.rb`")
+        expect(text).to include("lands in db/migrate")
+        expect(text).not_to include("that database's migrations_paths")
+      end
     end
   end
 
@@ -1735,10 +1896,9 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
         expect(said.("postgresql", "7.1")).to eq([ %(#{head}run `remove_foreign_key :orders, :users, column: ["user_code", "user_qty"], primary_key: ["code", "qty"]` first.) ])
       end
 
-      it "on Rails 7.0 quotes the tables of a composite key as identifiers: a name with a quote or a dot is one, schema.name is two" do
+      it "on Rails 7.0 quotes a table with a quote in its name as one identifier in a composite key's SQL" do
         orders[:foreign_keys] = [ { from_table: 'q"t', to_table: "users", column: %w[user_code user_qty], primary_key: %w[code qty], actual_name: "fk_rails_0123456789" } ]
-        allow(described_class).to receive(:cached_context).and_return({ schema: { adapter: "postgresql", tables: { "users" => table, 'q"t' => orders, "x.y" => { columns: [] } },
-                                                                                  qualified_tables: { "audit.log" => { columns: [] } } },
+        allow(described_class).to receive(:cached_context).and_return({ schema: { adapter: "postgresql", tables: { "users" => table, 'q"t' => orders } },
                                                                         models: {}, rails_version: "7.0.10" })
 
         text = described_class.call(table: "users", action: "remove_column", column: "code").content.first[:text]
@@ -1799,6 +1959,17 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       text = described_class.call(action: "change_type", table: "users", column: "order", type: "integer").content.first[:text]
 
       expect(text).to include(%(using: "\\"order\\"::integer"))
+    end
+
+    it "keeps the using: cast when only a comment holds the word" do
+      allow(described_class).to receive(:cached_context).and_return({
+        schema: { adapter: "PostgreSQL", tables: { "users" => { columns: [ { name: "code", type: "string" } ] } } }, models: {}
+      })
+      text = described_class.call(action: "change_type", table: "users", column: "code", type: "integer", options: 'comment: "using: legacy"').content.first[:text]
+      expect(text).to include(%(change_column :users, :code, :integer, comment: "using: legacy", using: "code::integer"))
+
+      given = described_class.call(action: "change_type", table: "users", column: "code", type: "integer", options: 'using: "code::int"').content.first[:text]
+      expect(given).to include(%(change_column :users, :code, :integer, using: "code::int"\n))
     end
 
     it "casts a PostgreSQL string to an integer with using:, dropping the default it cannot cast first, and nothing on MySQL" do

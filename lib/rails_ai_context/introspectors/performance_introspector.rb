@@ -130,7 +130,11 @@ module RailsAiContext
         found = declarations(record, ast.merge(declared_classes: classes), class_name)
         # A name declared again is the last declaration, as Rails replaces the reflection.
         associations = Array(found.declarations[:associations]).reverse.uniq { |a| a[:name].to_s }.reverse
-        of_type = ->(type) { associations.select { |a| a[:type] == type }.map { |a| { name: a[:name].to_s, options: a[:options] || {} } } }
+        # computed_name stays, so association_model can refuse a name it cannot read.
+        of_type = lambda do |type|
+          associations.select { |a| a[:type] == type }
+                      .map { |a| { name: a[:name].to_s, options: a[:options] || {}, computed_name: a[:computed_name] }.compact }
+        end
         {
           name: class_name,
           file: record.file,
@@ -149,7 +153,7 @@ module RailsAiContext
       # paper_trail adds `has_many :versions, as: :item` when the app boots.
       VERSIONS_MACRO = :has_paper_trail
       # Gem macros that declare a column.
-      # ponytail: a fixed list; a gem outside it declares columns the static walk cannot see.
+      # shortcut: a fixed list; a gem outside it declares columns the static walk cannot see.
       COLUMN_MACROS = [ *TREE_MACROS.keys, VERSIONS_MACRO ].freeze
       COLUMN_MACRO_LISTENER = -> { Listeners::GenericMacroListener.new(*COLUMN_MACROS) }
       CONCERN_LISTENERS = { associations: Listeners::AssociationsListener, column_macros: COLUMN_MACRO_LISTENER,
@@ -191,7 +195,7 @@ module RailsAiContext
       # The scan reads the run models section, so an association a concern or a
       # base declares is one it can follow.
       def detect_n_plus_one
-        NPlusOneScan.new(root, resolved_models, booted: booted?).call
+        NPlusOneScan.new(root, resolved_models, booted: booted?, locales: -> { I18nIntrospector.available_locales(app) }).call
       rescue StandardError => e
         RailsAiContext.debug_fail(e, [], label: "detect_n_plus_one")
       end
@@ -511,8 +515,6 @@ module RailsAiContext
               suggestion: "#{model_name}.all loads all records into memory. Consider pagination or scoping."
             }
           end
-        rescue StandardError
-          next
         end
 
         findings

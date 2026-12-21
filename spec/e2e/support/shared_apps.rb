@@ -10,13 +10,14 @@ module E2E
   # memoizes one built app per (install_path, scaffold) key per rspec
   # process.
   #
-  # Exceptions that MUST keep their own dedicated app:
+  # Exception that MUST keep its own dedicated app:
   #   - in_gemfile_install_spec - its idempotency test re-runs the generator
   #     with different stdin ("a\nn\n1\nn\n" vs build's "a\n1\nn\n") and
   #     would mutate the shared fixture (rspec runs in random order, so we
   #     can't guarantee it runs last).
-  #   - empty_app_spec - deliberately built with `scaffold_sample_model!`
-  #     stubbed out, so it has no Post model / controller / routes.
+  #
+  # `scaffold: false` builds the app without the scaffold step, so it has no
+  # Post model / controller / routes (empty_app_spec).
   #
   # Everything else that reads from an in-Gemfile install can call
   # `E2E.shared_app(install_path: :in_gemfile)`, and a standalone one

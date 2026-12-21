@@ -145,7 +145,7 @@ module RailsAiContext
         (loaded || defaults).uniq
       end
 
-      # ponytail: packs-specification's default pack_paths; a packs.yml that
+      # shortcut: packs-specification's default pack_paths; a packs.yml that
       # sets its own pack_paths is not read.
       def pack_factory_paths
         PathResolver.glob(suite_root, "packs/{*,*/*}/package.yml").sort.flat_map do |manifest|
@@ -232,8 +232,9 @@ module RailsAiContext
       DEFAULT_FIXTURE_DIRS = %w[spec/fixtures test/fixtures].freeze
 
       # The first default directory that holds a set (an app with both reports
-      # one, as for factories), then each directory a test helper adds to
-      # fixture_paths that holds one and stays inside the app.
+      # one, where factories report every path factory_bot loads), then each
+      # directory a test helper adds to fixture_paths that holds one and stays
+      # inside the app.
       def fixture_dirs
         @fixture_dirs ||= begin
           real_root = File.realpath(suite_root)
@@ -293,7 +294,7 @@ module RailsAiContext
       HELPER_DIRS = %w[spec/support test/support test/test_helpers].freeze
 
       def detect_test_helpers
-        HELPER_DIRS.flat_map { |rel| PathResolver.glob(File.join(suite_root, rel), "**/*.rb") }.map { |f| f.sub("#{suite_root}/", "") }.sort
+        support_files.map { |f| f.delete_prefix("#{suite_root}/") }.sort
       end
 
       def detect_factory_names
@@ -434,24 +435,18 @@ module RailsAiContext
 
       def detect_factory_traits
         factory_definitions[:traits]
-      rescue => e
-        RailsAiContext.debug_fail(e, nil, label: "detect_factory_traits")
       end
 
       def detect_shared_examples
         shared = []
-        %w[spec test].each do |base|
-          support_dir = File.join(suite_root, base, "support")
-          next unless Dir.exist?(support_dir)
-          PathResolver.glob(support_dir, "**/*.rb").each do |path|
-            ast_data = SourceIntrospector.walk(path, {
-              shared: -> { Listeners::GenericMacroListener.new(:shared_examples, :shared_context, :shared_examples_for) }
-            })
-            ast_data[:shared].each do |entry|
-              name = entry[:args].first&.to_s
-              next unless name && !name.empty?
-              shared << { name: name, file: path.sub("#{suite_root}/", "") }
-            end
+        support_files.each do |path|
+          ast_data = SourceIntrospector.walk(path, {
+            shared: -> { Listeners::GenericMacroListener.new(:shared_examples, :shared_context, :shared_examples_for) }
+          })
+          ast_data[:shared].each do |entry|
+            name = entry[:args].first&.to_s
+            next unless name && !name.empty?
+            shared << { name: name, file: path.delete_prefix("#{suite_root}/") }
           end
         end
         shared.sort_by.with_index { |s, i| [ s[:name], i ] }
@@ -464,8 +459,9 @@ module RailsAiContext
         # complete signal; the unsuffixed name is the pre-2.0 single gem.
         if RailsAiContext::GemLock.for(root).any?("database_cleaner", "database_cleaner-core")
           strategy = nil
-          HELPER_FILES.each do |helper|
-            ast = helper_walk(File.join(suite_root, helper)) or next
+          # Apps often set it in a support file (spec/support/database_cleaner.rb).
+          helper_paths.each do |path|
+            ast = helper_walk(path) or next
             hit = ast[:cleaner].find { |h| h[:assignment] && h[:path] == [ :strategy ] }
             strategy = hit[:value].to_s if hit
           end

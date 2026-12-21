@@ -449,7 +449,8 @@ module RailsAiContext
           @out_of_type[key] = raw if key
           nil
         when "array"
-          raw.is_a?(Array) ? raw : raw.to_s.split(",").map(&:strip)
+          # The same list SafeCall#listify_arrays makes of a string an MCP client sends.
+          raw.is_a?(Array) ? raw : raw.to_s.split(",").map(&:strip).reject(&:empty?)
         else
           raw.to_s
         end

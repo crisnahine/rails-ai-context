@@ -3,8 +3,8 @@
 require "spec_helper"
 require "tmpdir"
 
-# The four compact files render one pipeline, so their sections arrive in one order.
-RSpec.describe "Compact context file section order" do
+# The root file is one set of bytes at every AI tool's path, so its compact sections arrive in one order.
+RSpec.describe "Compact root file section order" do
   let(:context) do
     serializer_context(
       gems: { notable_gems: [ { name: "devise", category: :auth } ] },

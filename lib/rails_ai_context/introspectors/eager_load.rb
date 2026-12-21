@@ -109,11 +109,12 @@ module RailsAiContext
         left_out.transform_keys { |file| real(file) }
       end
 
+      # The file-by-file walk follows either way and records what raised, so a failure here loses nothing.
       def load_whole(path)
         loader = Rails.autoloaders.main
         loader.eager_load_dir(path) if loader.respond_to?(:eager_load_dir)
       rescue StandardError, ScriptError => e
-        RailsAiContext.debug_fail(e, label: "eager_load_dir #{path}")
+        RailsAiContext.debug_fail(e, label: "eager_load_dir #{path}", missing: false)
       end
 
       # The loader names the constant, not `camelize`: an app inflection

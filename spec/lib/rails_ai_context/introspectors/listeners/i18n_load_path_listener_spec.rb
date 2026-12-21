@@ -8,12 +8,25 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::I18nLoadPathListener do
   end
 
   it "reads every literal form a locale file is added to the load path in" do
-    expect(paths(<<~RUBY)).to eq(%w[my/locales/*.{rb,yml} lib/locales/*.yml extra/de.yml vendor/x/*.yml])
+    expect(paths(<<~RUBY)).to eq(%w[my/locales/*.{rb,yml} lib/locales/*.yml extra/de.yml vendor/x/*.yml top/*.yml])
       config.i18n.load_path += Dir[Rails.root.join("my/locales/*.{rb,yml}")]
       config.i18n.load_path << "\#{Rails.root}/lib/locales/*.yml"
       I18n.load_path += [Rails.root.join("extra", "de.yml").to_s]
       Rails.application.config.i18n.load_path.concat(Dir.glob(Rails.root.join("vendor/x/*.yml")))
+      config.i18n.load_path += ::Dir[Rails.root.join("top/*.yml")]
     RUBY
+  end
+
+  it "reads a glob sorted, de-duplicated or mapped to strings as the glob it lists" do
+    expect(paths(<<~RUBY)).to eq(%w[config/locales/**/*.yml lib/locales/*.yml vendor/x/*.yml])
+      config.i18n.load_path += Dir[Rails.root.join("config/locales/**/*.yml")].sort
+      config.i18n.load_path += Dir[Rails.root.join("lib/locales/*.yml")].map(&:to_s)
+      config.i18n.load_path += Dir.glob(Rails.root.join("vendor/x/*.yml")).uniq.to_a
+    RUBY
+  end
+
+  it "leaves a glob a block filters unread" do
+    expect(paths(%(config.i18n.load_path += Dir[Rails.root.join("x/*.yml")].reject { |p| p.include?("y") }))).to eq([])
   end
 
   it "reads a load path replaced with =" do

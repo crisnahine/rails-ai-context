@@ -8,24 +8,26 @@ require "spec_helper"
 # of String". A string is a one-element list, and the CLI's documented
 # `a.rb,b.rb` form is a list, whichever way the call comes in.
 RSpec.describe "a string given for an array parameter" do
-  # Every tool whose schema declares an array param, and that param.
-  ARRAY_PARAMS = {
-    RailsAiContext::Tools::GetContext => :include,
-    RailsAiContext::Tools::ReviewChanges => :files,
-    RailsAiContext::Tools::SecurityScan => :files,
-    RailsAiContext::Tools::Validate => :files
+  # Every tool whose schema declares an array param, that param, and a call
+  # that gives it a string.
+  string_cases = {
+    [ RailsAiContext::Tools::GetContext, :include ] => { include: "services", model: "Post" },
+    [ RailsAiContext::Tools::ReviewChanges, :files ] => { files: "app/models/post.rb" },
+    [ RailsAiContext::Tools::SecurityScan, :files ] => { files: "app/models/post.rb" },
+    [ RailsAiContext::Tools::SecurityScan, :checks ] => { checks: "CheckSQL,CheckXSS" },
+    [ RailsAiContext::Tools::Validate, :files ] => { files: "app/models/post.rb" }
   }.freeze
 
   it "names every tool whose schema declares an array param" do
-    declared = RailsAiContext::Server::TOOLS.flat_map do |tool|
+    declared = RailsAiContext::Server.builtin_tools.flat_map do |tool|
       (tool.input_schema.to_h[:properties] || {}).select { |_, prop| prop[:type] == "array" }.keys.map { |key| [ tool, key.to_sym ] }
     end
-    expect(declared).to contain_exactly(*ARRAY_PARAMS.to_a, [ RailsAiContext::Tools::SecurityScan, :checks ])
+    expect(declared).to contain_exactly(*string_cases.keys)
   end
 
   # The list reaches the tool body: SafeCall turns the string into it before
   # the tool runs, so a spy on the body's own work sees the array.
-  it "reaches each tool's body as a list" do
+  it "reaches review_changes' body as a list, through the SafeCall every tool shares" do
     seen = []
     allow(RailsAiContext::Tools::ReviewChanges).to receive(:refuse_unsafe_paths).and_wrap_original do |original, files|
       seen << files
@@ -37,13 +39,7 @@ RSpec.describe "a string given for an array parameter" do
     expect(seen).to eq([ %w[app/models/post.rb] ])
   end
 
-  {
-    [ RailsAiContext::Tools::GetContext, :include ] => { include: "services", model: "Post" },
-    [ RailsAiContext::Tools::ReviewChanges, :files ] => { files: "app/models/post.rb" },
-    [ RailsAiContext::Tools::SecurityScan, :files ] => { files: "app/models/post.rb" },
-    [ RailsAiContext::Tools::SecurityScan, :checks ] => { checks: "CheckSQL,CheckXSS" },
-    [ RailsAiContext::Tools::Validate, :files ] => { files: "app/models/post.rb" }
-  }.each do |(tool, param), args|
+  string_cases.each do |(tool, param), args|
     it "answers #{tool.tool_name} #{param} given as a string without failing" do
       result = tool.call(**args)
       text = result.content.first[:text]
@@ -51,12 +47,6 @@ RSpec.describe "a string given for an array parameter" do
       expect(text).not_to include("undefined method")
       expect(text).not_to match(/Tool #{tool.tool_name} failed/)
     end
-  end
-
-  it "answers review_changes instead of failing on the string" do
-    text = RailsAiContext::Tools::ReviewChanges.call(files: "app/models/post.rb").content.first[:text]
-
-    expect(text).not_to include("undefined method")
   end
 
   it "validates both files of a comma list given as one string" do

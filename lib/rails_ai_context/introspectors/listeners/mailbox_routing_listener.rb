@@ -41,8 +41,14 @@ module RailsAiContext
           end
         end
 
+        # ActionMailbox::Callbacks passes the block and every argument to
+        # set_callback, which runs the block first. A block or a lambda has no
+        # name, so it carries the marker the model callbacks use.
         def extract_callback(node)
-          methods = extract_symbol_args(node)
+          positional = (node.arguments&.arguments || []).reject { |a| a.is_a?(Prism::KeywordHashNode) }
+          methods = (node.block ? [ CallbacksListener::INLINE_BLOCK ] : []) + positional.filter_map do |arg|
+            proc_argument?(arg) ? CallbacksListener::INLINE_BLOCK : literal_string(arg)
+          end
           methods.each do |method|
             @results << {
               type:          :callback,

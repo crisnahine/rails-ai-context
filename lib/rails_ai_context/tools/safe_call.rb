@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "json"
+
 module RailsAiContext
   module Tools
     # Last-resort rescue for tool execution, prepended to every registered
@@ -13,6 +15,9 @@ module RailsAiContext
     # model's context instead, with enough detail to retry or route around
     # the failure.
     module SafeCall
+      # Key a note rides under in a JSON answer, kept first when the answer is cut to the cap.
+      NOTES_KEY = RailsAiContext::JsonBudget::NOTES_KEY
+
       # The content with the note ending its first text block, or the content
       # itself when there is no note or no text to end.
       # The report line stays last.
@@ -21,12 +26,31 @@ module RailsAiContext
         return content unless note && first.is_a?(Hash) && first[:type] == "text"
 
         body = first[:text].to_s
+        json = json_noted(body, note)
+        return [ first.merge(text: json) ] + content[1..].to_a if json
+
         report = RailsAiContext::Tools::BaseTool.report_banner
         text = if body.strip.empty? then note.lstrip
         elsif body.end_with?(report) then "#{body.delete_suffix(report)}#{note}#{report}"
         else "#{body}#{note}"
         end
         [ first.merge(text: text) ] + content[1..].to_a
+      end
+
+      # A JSON answer has to parse, so a note rides under a reserved key the
+      # way json_response's own notes do. Nil when the body is no JSON object.
+      def self.json_noted(body, note)
+        return nil unless body.start_with?("{") && body.end_with?("}")
+
+        data = JSON.parse(body)
+        return nil unless data.is_a?(Hash)
+
+        text = note.strip.delete_prefix("---").strip
+        text = text[1...-1] if text.length > 1 && text.start_with?("_") && text.end_with?("_")
+        data[NOTES_KEY] = Array(data[NOTES_KEY]) + [ text ]
+        RailsAiContext::JsonBudget.generate(data, RailsAiContext.configuration.max_tool_response_chars)
+      rescue JSON::ParserError
+        nil
       end
 
       # The answer ending with the report line, once; a JSON answer carries it
@@ -90,6 +114,11 @@ module RailsAiContext
         ensure
           Thread.current[:rails_ai_context_call] = nil
         end
+      end
+
+      # What a call with these arguments records in the session, so a mark made for it can join it.
+      def session_params_for(kwargs)
+        session_params(listify_arrays(normalize_detail(kwargs)))
       end
 
       def unknown_param_response(unknown, known = SafeCall.published_params(self))
@@ -185,7 +214,8 @@ module RailsAiContext
         section = RailsAiContext::Tools::GetConfig.retired_section(label)
         label = "rails_get_config (section #{section.name})" if section && section.renderer.equal?(self)
         origin = portable_origin(Array(error.backtrace).first.to_s)
-        text = +"Tool #{label} failed: #{error.class}: #{error.message.to_s.lines.first&.strip}\n"
+        message = portable_message(error.message.to_s.lines.first)
+        text = +"Tool #{label} failed: #{error.class}: #{message}\n"
         text << "At: #{origin}\n" unless origin.empty?
         text << "Recovery: retry with a narrower query (a single table, model, or " \
                 "controller), or run `#{RailsAiContext.doctor_command}` to check app health."
@@ -208,21 +238,35 @@ module RailsAiContext
         # A relative path (`(eval)`, `-e`) names nothing on this machine.
         return frame unless RailsAiContext::SafePath.absolute?(path)
 
-        # This runs inside the rescue that answers a tool failure, so a raise
-        # here would leave the net and reach the client as a protocol error.
-        # No app, or no root, still strips the gem prefix.
-        root = begin
-          rails_app.root.to_s
-        rescue StandardError
-          ""
-        end
-        relative = begin
-          RailsAiContext::PortablePath.relativize(path, root)
-        rescue StandardError
-          path
-        end
-        relative = File.basename(relative) if RailsAiContext::SafePath.absolute?(relative)
-        [ relative, rest ].compact.join(":")
+        [ portable_file(path), rest ].compact.join(":")
+      end
+
+      def portable_file(path)
+        RailsAiContext::PortablePath.portable_file(path, app_root)
+      rescue StandardError
+        WITHHELD
+      end
+
+      # Left in place of text the scrubber could not read, so no path in it leaves the machine.
+      WITHHELD = "(left out)"
+
+      # The message names files too: a SyntaxError starts with the file that
+      # cannot load, and Errno and LoadError messages end with one. Stripped
+      # once read as UTF-8, since strip raises on a byte no encoding reads.
+      def portable_message(message)
+        return message if message.nil?
+
+        RailsAiContext::PortablePath.portable_text(message, app_root).strip
+      rescue StandardError
+        WITHHELD
+      end
+
+      # This runs inside the rescue that answers a tool failure, so a raise
+      # here would leave the net and reach the client as a protocol error.
+      def app_root
+        rails_app.root.to_s
+      rescue StandardError
+        ""
       end
 
       # The value the caller sent, when this tool takes a DetailLevel detail

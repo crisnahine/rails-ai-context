@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require "set"
-
 module RailsAiContext
   module Introspectors
     # One answer to "which classes and modules mix module M in".

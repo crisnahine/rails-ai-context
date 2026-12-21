@@ -68,15 +68,6 @@ module RailsAiContext
       def initialize(root)
         @root = File.realpath(root.to_s)
         @contexts = {}
-        @entered = {}
-      end
-
-      def ignored?(path, dir: false)
-        parts = path.split("/")
-        (1...parts.size).each do |depth|
-          return true if dir_ignored?(File.join(@root, *parts.first(depth)))
-        end
-        verdict(File.join(@root, path), dir) == :ignore
       end
 
       # Files ripgrep would search under `start`, in its order, with root-relative
@@ -124,10 +115,6 @@ module RailsAiContext
       end
 
       private
-
-      def dir_ignored?(path)
-        @entered.fetch(path) { @entered[path] = verdict(path, true) == :ignore }
-      end
 
       def verdict(path, dir)
         context(File.dirname(path)).ordered.each do |source|

@@ -5,21 +5,12 @@ module RailsAiContext
     class GetApi < BaseTool
       tool_name "rails_get_api"
       section_renderer!
-      description "Returns the app's API layer: api_only mode, serialization strategy (Jbuilder templates, " \
-        "serializer classes), GraphQL schema size, API versioning, rate limiting, CORS origins, pagination gems, " \
-        "and OpenAPI specs. " \
-        "Use when: building or changing JSON endpoints, choosing a serialization approach, or checking how the " \
-        "app handles versioning, CORS, rate limiting, or pagination. " \
-        "Key params: detail (summary for one-liner, standard for per-area breakdown, full adds OpenAPI spec " \
-        "files, API client codegen, and GraphQL internals)."
 
       input_schema(
         properties: {
-          detail: RailsAiContext::DetailLevel.schema("Level of detail: summary (one-liner), standard (per-area breakdown), full (+ OpenAPI spec files, API client codegen, GraphQL resolvers/subscriptions/dataloaders)")
+          detail: RailsAiContext::DetailLevel.schema
         }
       )
-
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
       BOOT_MIDDLEWARE_UNREAD = "middleware a gem inserts at boot is not read without booting"
       IN_STACK = "in the middleware stack; no initializer read for it"
@@ -35,7 +26,7 @@ module RailsAiContext
       }.freeze
 
       def self.call(detail: "standard", server_context: nil)
-        fetch_section(:api, unusable_message:
+        fetch_section(:api, subject: "API introspection", unusable_message:
           "No API layer data available. Ensure the :api introspector is enabled in your " \
           "rails_ai_context configuration.\n\n" \
           "Example:\n```ruby\nRailsAiContext.configure do |config|\n  config.introspectors += [ :api ]\nend\n```") do |data|
@@ -66,7 +57,8 @@ module RailsAiContext
 
         def build_summary(data)
           parts = [ mode_label(data) ]
-          parts << "Serialization: #{serialization_label(data[:serializers])}" if serializers?(data)
+          serialization = serialization_found(data)
+          parts << "Serialization: #{serialization}" if serialization
           parts << "GraphQL: #{graphql_label(data[:graphql])}" if data[:graphql].is_a?(Hash)
           parts << "Versions: #{data[:api_versioning].join(', ')}" if versioning?(data)
           rate = rate_limiting_label(data[:rate_limiting])
@@ -77,28 +69,19 @@ module RailsAiContext
           summary = parts.join(". ")
           missing = missing_areas(data)
           summary += ". Not detected: #{missing.join(', ')}." if missing.any?
-          unanswered = unanswered_areas(data)
-          summary += " Not answered without a booted app: #{unanswered.join(', ')} #{unavailable_text}." if unanswered.any?
           summary
         end
 
         def build_standard(data)
           lines = [ "# API Layer", "" ]
           lines << "- **Mode:** #{mode_label(data)}"
-          lines << "- **Serialization:** #{answer(data, :serializers) { serialization_line(data) }}"
-          lines << "- **GraphQL:** #{answer(data, :graphql) { graphql_line(data) }}"
-          lines << "- **Versioning:** #{answer(data, :api_versioning) { versioning_line(data) }}"
-          lines << "- **Rate limiting:** #{answer(data, :rate_limiting) { rate_limiting_line(data) }}"
-          lines << "- **CORS:** #{answer(data, :cors_config) { cors_line(data[:cors_config]) }}"
-          lines << "- **Pagination:** #{answer(data, :pagination) { pagination_line(data) }}"
+          lines << "- **Serialization:** #{serialization_line(data)}"
+          lines << "- **GraphQL:** #{graphql_line(data)}"
+          lines << "- **Versioning:** #{versioning_line(data)}"
+          lines << "- **Rate limiting:** #{rate_limiting_line(data)}"
+          lines << "- **CORS:** #{cors_line(data[:cors_config])}"
+          lines << "- **Pagination:** #{pagination_line(data)}"
           lines.join("\n")
-        end
-
-        # A key the introspector named as unanswered has no filesystem
-        # finding behind it, so the negative wording would state a fact
-        # nobody checked.
-        def answer(data, key)
-          unanswered?(data, key) ? unavailable_text : yield
         end
 
         def graphql_line(data)
@@ -141,9 +124,7 @@ module RailsAiContext
         def append_openapi(lines, data)
           specs = data[:openapi_spec]
           lines << "" << "## OpenAPI Specs" << ""
-          if unanswered?(data, :openapi_spec)
-            lines << unavailable_text
-          elsif specs.is_a?(Array) && specs.any?
+          if specs.is_a?(Array) && specs.any?
             specs.each { |path| lines << "- `#{path}`" }
           else
             lines << "No OpenAPI/Swagger spec files detected."
@@ -237,7 +218,8 @@ module RailsAiContext
           nil
         end
 
-        # nil when no initializer configures CORS and the stack holds no Rack::Cors.
+        # What configures CORS, or "not detected" naming what was read when no
+        # initializer configures it and the stack holds no Rack::Cors.
         def cors_line(cors)
           unless cors.is_a?(Hash)
             return RailsAiContext.static_tier? ? "not detected (no initializer inserts Rack::Cors; #{BOOT_MIDDLEWARE_UNREAD})" : "not detected (no Rack::Cors in the middleware stack)"
@@ -288,19 +270,21 @@ module RailsAiContext
           "computed by a block"
         end
 
+        # Built from AREA_LABELS, so the one-liner names each area the same way.
         def missing_areas(data)
-          missing = []
-          missing << "serializers" unless serializers?(data)
-          missing << "GraphQL" unless data[:graphql].is_a?(Hash)
-          missing << "API versioning" unless versioning?(data)
-          missing << "rate limiting" unless rate_limiting_label(data[:rate_limiting])
-          missing << "CORS config" unless data[:cors_config].is_a?(Hash)
-          missing << "pagination gems" unless pagination?(data)
-          missing - unanswered_areas(data)
+          AREA_LABELS.filter_map { |key, label| label unless found?(data, key) }
         end
 
-        def unanswered_areas(data)
-          AREA_LABELS.filter_map { |key, label| label if unanswered?(data, key) }
+        # An app's own serializer layer counts as found, as it does at standard.
+        def found?(data, key)
+          case key
+          when :serializers then !serialization_found(data).nil?
+          when :graphql then data[:graphql].is_a?(Hash)
+          when :api_versioning then versioning?(data)
+          when :rate_limiting then !rate_limiting_label(data[:rate_limiting]).nil?
+          when :cors_config then data[:cors_config].is_a?(Hash)
+          when :pagination then pagination?(data)
+          end
         end
       end
     end

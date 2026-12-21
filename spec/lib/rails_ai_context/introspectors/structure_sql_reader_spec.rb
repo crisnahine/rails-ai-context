@@ -43,14 +43,15 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
     expect(tables.keys).to eq([ "schema_migrations_archive" ])
   end
 
-  # Rails reads a MySQL double as limit 53 and a PostgreSQL real as limit 24, and dumps a limit
-  # that differs from the native float's (24 on MySQL, none on PostgreSQL).
-  def float_limits(sql, rails_version: nil)
+  # Each column of the items table as its name => [ type, limit ].
+  def column_types_and_limits(sql, rails_version: nil)
     described_class.parse(sql, rails_version: rails_version)[:tables]["items"][:columns].to_h { |c| [ c[:name], [ c[:type], c[:limit] ] ] }
   end
 
+  # Rails reads a MySQL double as limit 53 and a PostgreSQL real as limit 24, and dumps a limit
+  # that differs from the native float's (24 on MySQL, none on PostgreSQL).
   it "gives a MySQL double limit 53 and a float none" do
-    expect(float_limits(<<~SQL)).to include("price" => [ "float", 53 ], "ratio" => [ "float", nil ], "name" => [ "string", 100 ])
+    expect(column_types_and_limits(<<~SQL)).to include("price" => [ "float", 53 ], "ratio" => [ "float", nil ], "name" => [ "string", 100 ])
       CREATE TABLE `items` (
         `id` bigint NOT NULL AUTO_INCREMENT,
         `price` double NOT NULL,
@@ -107,7 +108,7 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
   end
 
   it "gives a PostgreSQL real limit 24 and a double precision none" do
-    expect(float_limits(<<~SQL)).to include("score" => [ "float", 24 ], "total" => [ "float", nil ])
+    expect(column_types_and_limits(<<~SQL)).to include("score" => [ "float", 24 ], "total" => [ "float", nil ])
       CREATE TABLE public.items (
           id bigint NOT NULL,
           score real,
@@ -118,7 +119,7 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
 
   # PostgreSQL's array type delegates limit to its element (oid/array.rb), so a real[] reads as limit 24.
   it "gives a PostgreSQL real array the element's limit 24" do
-    expect(float_limits(<<~SQL)).to include("scores" => [ "float", 24 ], "totals" => [ "float", nil ])
+    expect(column_types_and_limits(<<~SQL)).to include("scores" => [ "float", 24 ], "totals" => [ "float", nil ])
       CREATE TABLE public.items (
           id bigint NOT NULL,
           scores real[],
@@ -128,7 +129,7 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
   end
 
   it "gives a PostgreSQL real no limit before Rails 7.2.2, which first reads one" do
-    expect(float_limits(<<~SQL, rails_version: "7.2.1")).to include("score" => [ "float", nil ])
+    expect(column_types_and_limits(<<~SQL, rails_version: "7.2.1")).to include("score" => [ "float", nil ])
       CREATE TABLE public.items (
           id bigint NOT NULL,
           score real
@@ -137,7 +138,7 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
   end
 
   it "keeps a SQLite float's declared limit" do
-    expect(float_limits(<<~SQL)).to include("score" => [ "float", 24 ], "total" => [ "float", nil ])
+    expect(column_types_and_limits(<<~SQL)).to include("score" => [ "float", 24 ], "total" => [ "float", nil ])
       CREATE TABLE IF NOT EXISTS "items" ("id" integer PRIMARY KEY AUTOINCREMENT NOT NULL, "score" float(24), "total" float);
     SQL
   end
@@ -240,7 +241,7 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
 
   # SQLite's type map takes an integer's limit from its parentheses alone, and only bigint is a bigint.
   it "sizes a SQLite integer by its parentheses, not its name" do
-    expect(float_limits(<<~SQL)).to include("tiny" => [ "integer", 1 ], "small" => [ "integer", nil ], "eight" => [ "integer", nil ], "big" => [ "bigint", nil ])
+    expect(column_types_and_limits(<<~SQL)).to include("tiny" => [ "integer", 1 ], "small" => [ "integer", nil ], "eight" => [ "integer", nil ], "big" => [ "bigint", nil ])
       CREATE TABLE IF NOT EXISTS "items" ("id" integer PRIMARY KEY AUTOINCREMENT NOT NULL, "tiny" integer(1), "small" smallint, "eight" int8, "big" bigint);
     SQL
   end
@@ -433,7 +434,7 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
       expect(index.("7.0.10")).to eq(name: "ix_x", columns: %w[x], unique: true)
     end
 
-    # pg_dump 16's lines; Rails 8.0 dumps nulls_not_distinct: true on each, 7.2 leaves it out.
+    # pg_dump 16's lines; Rails 8.0.0.rc2 on dumps nulls_not_distinct: true on each, 8.0.0.rc1 and 7.2 leave it out.
     it "reads NULLS NOT DISTINCT on a unique constraint for Rails 8.0 on" do
       sql = <<~SQL
         CREATE TABLE public.a (id bigint NOT NULL, x integer, y integer, z integer UNIQUE NULLS NOT DISTINCT);
@@ -448,6 +449,8 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
         { name: "uy", columns: %w[y] }
       ])
       expect(uniques.("7.2.4")).to eq([ { name: "a_z_key", columns: %w[z] }, { name: "ux", columns: %w[x y], deferrable: "immediate" }, { name: "uy", columns: %w[y] } ])
+      expect(uniques.("8.0.0.rc2")).to eq(uniques.("8.0.5"))
+      expect(uniques.("8.0.0.rc1")).to eq(uniques.("7.2.4"))
     end
 
     # Rails 7.0 has no unique_constraints, and its dump writes the index behind each (PostgreSQL 16 under 7.0.10).
@@ -1043,6 +1046,30 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
     end
   end
 
+  # pg_dump quotes a key column that is no plain lowercase word in its ALTER TABLE lines too.
+  it "keeps a quoted column whole in an ALTER TABLE primary key, foreign key and unique constraint" do
+    sql = <<~SQL
+      CREATE TABLE public.u (
+          id bigint NOT NULL
+      );
+      CREATE TABLE public.b (
+          "my col" bigint NOT NULL,
+          "café_id" bigint
+      );
+      ALTER TABLE ONLY public.b
+          ADD CONSTRAINT b_pkey PRIMARY KEY ("my col");
+      ALTER TABLE ONLY public.b
+          ADD CONSTRAINT fb FOREIGN KEY ("café_id") REFERENCES public.u(id);
+      ALTER TABLE ONLY public.b
+          ADD CONSTRAINT bu UNIQUE ("café_id");
+    SQL
+    table = described_class.parse(sql, rails_version: "8.0")[:tables]["b"]
+
+    expect(table[:primary_key]).to eq("my col")
+    expect(table[:foreign_keys].map { |fk| fk[:column] }).to eq(%w[café_id])
+    expect(table[:unique_constraints].map { |c| c[:columns] }).to eq([ %w[café_id] ])
+  end
+
   # pg_dump 16 of CREATE TABLE q1 AS SELECT 1, 'x'::text AS "my col", 2 AS "a""b"; Rails 8.1.4 dumps all three columns.
   it "reads a quoted column name that is no plain word" do
     sql = <<~SQL
@@ -1454,8 +1481,8 @@ RSpec.describe RailsAiContext::Introspectors::StructureSqlReader do
       parsed = described_class.parse(sql)
 
       expect(parsed[:tables].keys).to eq(%w[codes z])
-      expect(described_class.parse(sql)[:views]).to eq("v" => { materialized: false, sql: "SELECT code FROM codes" },
-                                               "w" => { materialized: false, sql: "SELECT label\nFROM codes" })
+      expect(parsed[:views]).to eq("v" => { materialized: false, sql: "SELECT code FROM codes" },
+                                   "w" => { materialized: false, sql: "SELECT label\nFROM codes" })
     end
 
     it "reads a semicolon-ended view whose lines start with words a statement also starts with" do

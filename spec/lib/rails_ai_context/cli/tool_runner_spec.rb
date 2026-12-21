@@ -343,27 +343,22 @@ RSpec.describe RailsAiContext::CLI::ToolRunner do
   describe "argument parsing - CLI style" do
     it "parses --key value pairs" do
       runner = described_class.new("schema", [ "--table", "users", "--detail", "full" ])
-      output = runner.run
-      expect(output).to include("users")
+      expect(runner.send(:build_kwargs)).to include(table: "users", detail: "full")
     end
 
     it "parses --key=value pairs" do
       runner = described_class.new("schema", [ "--detail=summary" ])
-      output = runner.run
-      expect(output).to be_a(String)
-      expect(output.length).to be > 0
+      expect(runner.send(:build_kwargs)).to include(detail: "summary")
     end
 
     it "parses boolean --flag as true" do
       runner = described_class.new("search_code", [ "--pattern", "def index", "--exclude-tests" ])
-      output = runner.run
-      expect(output).to be_a(String)
+      expect(runner.send(:build_kwargs)).to include(pattern: "def index", exclude_tests: true)
     end
 
     it "parses --no-flag as false" do
       runner = described_class.new("routes", [ "--no-app-only", "--detail", "summary" ])
-      output = runner.run
-      expect(output).to be_a(String)
+      expect(runner.send(:build_kwargs)).to include(app_only: false, detail: "summary")
     end
 
     # Asserting on the rendered output let a silent inversion ship: a boolean
@@ -411,6 +406,13 @@ RSpec.describe RailsAiContext::CLI::ToolRunner do
       it "keeps the cursor on tokens when a comma token expands" do
         expect(parse([ "--files", "a.rb,b.rb", "c.rb", "--level", "syntax" ]))
           .to include(files: %w[a.rb b.rb c.rb], level: "syntax")
+      end
+
+      # An MCP client sending "a.rb,,b.rb" gets [a.rb, b.rb] from SafeCall; the CLI
+      # passed the empty entry on, and security_scan read "" as the app root.
+      it "drops an empty entry between commas, as an MCP call does" do
+        expect(parse([ "--files", "a.rb,,b.rb", " ,c.rb" ])).to include(files: %w[a.rb b.rb c.rb])
+        expect(parse([ "files=a.rb,,b.rb" ])).to include(files: %w[a.rb b.rb])
       end
 
       it "reads a bare flag as no files rather than true" do
@@ -677,11 +679,6 @@ RSpec.describe RailsAiContext::CLI::ToolRunner do
       ])
     end
 
-    it "still reads a bare boolean flag as true" do
-      expect(described_class.new("routes", [ "--app-only" ]).send(:build_kwargs))
-        .to include(app_only: true)
-    end
-
     # `tool schema posts` is a plausible mistype of `--table posts`; the token
     # used to be dropped and a full listing came back.
     it "refuses a positional argument after the tool name" do
@@ -862,13 +859,15 @@ RSpec.describe RailsAiContext::CLI::ToolRunner do
     it "runs config tool" do
       runner = described_class.new("config", [])
       output = runner.run
-      expect(output).to be_a(String)
+      expect(output).to include("# Application Configuration")
+      expect(runner.error).to eq(false)
     end
 
     it "runs gems tool" do
       runner = described_class.new("gems", [])
       output = runner.run
       expect(output).to be_a(String)
+      expect(runner.error).to eq(false)
     end
 
     # The CLI prints the response text as it comes, so anything a tool adds to
@@ -878,8 +877,8 @@ RSpec.describe RailsAiContext::CLI::ToolRunner do
       json = described_class.new("schema", [ "--table", "no_such_table_here" ], json_mode: true).run
 
       expect(plain).to include("not found")
-      expect(plain).not_to include("​")
-      expect(json).not_to include("​")
+      expect(plain).not_to include("\u200B")
+      expect(json).not_to include("\u200B")
       expect(json).not_to include('\\u200b')
     end
   end

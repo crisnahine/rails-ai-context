@@ -6,6 +6,11 @@ Combustion.initialize! :active_record, :action_controller, :action_mailer do
   config.eager_load = false
 end
 
+# Rails flushes the boot connection after initialize, which drops the in-memory
+# database Combustion loaded the schema into. Rails 7.0 keeps those tables in
+# the pool's schema cache, so a model there reads as having a table it lacks.
+ActiveRecord::Base.connection_pool.with_connection { |connection| connection.schema_cache.clear! }
+
 require "rails_ai_context"
 
 # The standard library the specs name. Which of it Rails loads by itself differs by version.

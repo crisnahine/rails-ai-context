@@ -9,7 +9,7 @@ module RailsAiContext
     # so they close with the tools guide and the protocol the compact files
     # carry, not the data alone.
     class MarkdownSerializer < Base
-      include StackOverviewHelper
+      include CompactSerializerHelper
 
       SECTIONS = %i[
         schema models routes jobs gems conventions controllers views stimulus turbo active_storage
@@ -18,11 +18,14 @@ module RailsAiContext
       ].freeze
 
       # The data sections are what the full budget cuts, from the last one up;
-      # the header, the rules, the guide and the footer stay whole.
+      # the header, the rules, the guide and the footer stay whole. The rules
+      # are the compact file's commands and conventions, so a switch of
+      # context_mode does not lose a command or the Stimulus rule.
       # @return [String] full markdown document
       def call
         data = SECTIONS.filter_map { |key| send("#{key}_section") if Payload.section(context, key) }
-        keep = [ (warnings_section if context[:_warnings]&.any?), rules_section, render_tools_guide_compact.join("\n").rstrip, footer ].compact
+        rules = (render_commands + render_footer).join("\n").rstrip
+        keep = [ SectionFacts.warnings(context).join("\n").strip.presence, rules, render_tools_guide_compact.join("\n").rstrip, footer ].compact
         lines = ->(sections) { sections.join("\n\n").split("\n", -1) }
         Budget.fit(head: lines.([ header, app_overview, "" ]), body: lines.(data), keep: [ "", *lines.(keep) ], kind: :full,
                    note: trim_note, reserve: SectionMarkerWriter::MARKER_BYTES)
@@ -134,9 +137,13 @@ module RailsAiContext
         jobs = Payload.section(context, :jobs)
         parts = []
 
-        if jobs[:jobs]&.any?
+        # Sidekiq workers are not ActiveJob jobs, and on an app that runs its
+        # background work that way they are the whole list.
+        workers = Array(jobs[:workers])
+        if jobs[:jobs]&.any? || workers.any?
           parts << "## Background Jobs"
-          jobs[:jobs].each { |j| parts << "- `#{j[:name]}` (queue: #{j[:queue]})" }
+          Array(jobs[:jobs]).each { |j| parts << "- `#{j[:name]}` (queue: #{j[:queue]})" }
+          workers.each { |w| parts << "- `#{w[:name]}` (Sidekiq worker)" }
         end
 
         if jobs[:mailers]&.any?
@@ -206,7 +213,12 @@ module RailsAiContext
           end
         end
 
-        lines << "- View components: #{data[:view_components].size}" if data[:view_components]&.any?
+        # The components section's count, as the compact overview prints it:
+        # bases left out, engines and extra app paths read.
+        summary = Payload.section(context, :components)&.dig(:summary)
+        if summary && summary[:total].to_i > 0
+          lines << "- Components: #{CountPhrase.call(summary[:total], 'component')} (#{SectionFacts.component_buckets(summary).join(', ')})"
+        end
         lines.join("\n")
       end
 
@@ -216,6 +228,8 @@ module RailsAiContext
 
         lines = [ "## Stimulus Controllers (#{controllers.size})" ]
         controllers.each do |c|
+          next lines << SectionFacts.unread_row("- `#{c[:name]}`", c) if SectionFacts.unread_marker(c)
+
           values = c[:values].is_a?(Hash) ? c[:values].map { |name, type| "#{name} (#{type})" } : Array(c[:values])
           parts = { "targets" => Array(c[:targets]), "values" => values, "actions" => Array(c[:actions]),
                     "outlets" => Array(c[:outlets]), "classes" => Array(c[:classes]) }
@@ -329,7 +343,7 @@ module RailsAiContext
           authz[:action_policy].each { |p| lines << "- `#{p}`" }
         end
         if authz[:policies]
-          lines << "### Policy Classes (app/policies)"
+          lines << "### Policy Classes"
           authz[:policies].each { |p| lines << "- `#{p}`" }
         end
         lines << "- CanCanCan: Ability class detected" if authz[:cancancan]
@@ -452,7 +466,8 @@ module RailsAiContext
 
         lines = [ "## Database Seeds" ]
         if data[:seeds_file]
-          lines << "- Seeds file: #{data[:seeds_file][:exists] ? 'exists' : 'missing'}"
+          error = " (not read: #{data[:seeds_file][:error]})" if data[:seeds_file][:error]
+          lines << "- Seeds file: #{data[:seeds_file][:exists] ? 'exists' : 'missing'}#{error}"
           lines << "- Uses Faker: yes" if data[:seeds_file][:uses_faker]
           lines << "- Environment-conditional: yes" if data[:seeds_file][:environment_conditional]
         end
@@ -475,7 +490,8 @@ module RailsAiContext
         lines = [ "## Custom Middleware" ]
         if custom.any?
           custom.each do |m|
-            detail = "- `#{m[:class_name]}` (#{m[:file]})"
+            detail = m[:class_name] ? "- `#{m[:class_name]}` (#{m[:file]})" : "- #{m[:file]}"
+            detail += " - not read: #{m[:error]}" if m[:error]
             detail += " - #{m[:detected_patterns].join(', ')}" if m[:detected_patterns]&.any?
             label = insertion_labels(inserted, m[:class_name])
             detail += " - #{label}" unless label.empty?
@@ -564,29 +580,6 @@ module RailsAiContext
         end
 
         lines.join("\n")
-      end
-
-      def warnings_section
-        warnings = context[:_warnings]
-        return if warnings.nil? || warnings.empty?
-
-        lines = [ "## Warnings", "" ]
-        lines << "The following sections were unavailable during introspection:"
-        lines << ""
-        warnings.each do |w|
-          lines << "- **#{w[:introspector]}**: #{w[:error]}"
-        end
-        lines.join("\n")
-      end
-
-      def rules_section
-        rules = [ "## Behavioral Rules", "", "When working in this codebase:" ]
-        rules << "- Follow existing patterns and conventions detected above"
-        rules << "- Use the database schema as the source of truth for column names and types"
-        rules << "- Respect existing associations and validations when modifying models"
-        rules << "- Run `#{detect_test_command}` after making changes to verify correctness"
-        rules << "- #{model_test_note.upcase_first}" if model_test_note
-        rules.join("\n")
       end
 
       # A plain `rails ai:context` regenerates in compact mode unless the

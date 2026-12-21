@@ -3,8 +3,11 @@
 require "spec_helper"
 
 RSpec.describe "MCP Tool Integration" do
+  let(:builtin_names) { RailsAiContext::Tools::BaseTool.registered_tools.map(&:tool_name) }
+  let(:builtin_count) { builtin_names.size }
+
   describe "tool definitions" do
-    RailsAiContext::Server::TOOLS.each do |tool_class|
+    RailsAiContext::Server.builtin_tools.each do |tool_class|
       describe tool_class.tool_name do
         it "has a valid MCP tool definition" do
           h = tool_class.to_h
@@ -36,6 +39,21 @@ RSpec.describe "MCP Tool Integration" do
       end
     end
 
+    # The file that defines the tool class. Not method(:call).source_location:
+    # BaseTool.inherited prepends SafeCall to every tool, so that names
+    # safe_call.rb for all of them.
+    def tool_source_file(tool_class)
+      Object.const_source_location(tool_class.name)&.first
+    end
+
+    it "reads each tool's own source file, not the SafeCall wrapper" do
+      RailsAiContext::Server.builtin_tools.each do |tool_class|
+        source_file = tool_source_file(tool_class)
+        expect(source_file).not_to end_with("safe_call.rb"), tool_class.tool_name
+        expect(File.read(source_file)).to include(%(tool_name "#{tool_class.tool_name}")), tool_class.tool_name
+      end
+    end
+
     # Stronger contract regression: if a future tool legitimately declares an
     # output_schema, its source MUST also return structured_content. Catches
     # the v5.4.0 mistake (issue #69) from sneaking back in.
@@ -44,7 +62,7 @@ RSpec.describe "MCP Tool Integration" do
         schema = tool_class.instance_variable_get(:@output_schema_value)
         next if schema.nil?
 
-        source_file = tool_class.method(:call).source_location&.first
+        source_file = tool_source_file(tool_class)
         next unless source_file && File.exist?(source_file)
 
         source = File.read(source_file)
@@ -64,45 +82,11 @@ RSpec.describe "MCP Tool Integration" do
   describe "MCP::Server" do
     let(:server) { RailsAiContext::Server.new(Rails.application).build }
 
+    # The registry is the one list of tools: docs/TOOLS.md is pinned to it by
+    # tool_inventory_drift_spec.rb, so a count or name list here would be one
+    # more copy to edit for every new tool.
     it "builds with all tools registered" do
-      expect(server.tools.size).to eq(35)
-      expect(server.tools.keys).to contain_exactly(
-        "rails_get_schema",
-        "rails_get_routes",
-        "rails_get_model_details",
-        "rails_search_code",
-        "rails_get_controllers",
-        "rails_get_config",
-        "rails_get_test_info",
-        "rails_get_view",
-        "rails_get_stimulus",
-        "rails_get_edit_context",
-        "rails_validate",
-        "rails_analyze_feature",
-        "rails_security_scan",
-        "rails_get_concern",
-        "rails_get_callbacks",
-        "rails_get_helper_methods",
-        "rails_get_service_pattern",
-        "rails_get_job_pattern",
-        "rails_get_partial_interface",
-        "rails_get_turbo_map",
-        "rails_get_context",
-        "rails_get_component_catalog",
-        "rails_performance_check",
-        "rails_dependency_graph",
-        "rails_migration_advisor",
-        "rails_search_docs",
-        "rails_query",
-        "rails_read_logs",
-        "rails_generate_test",
-        "rails_diagnose",
-        "rails_review_changes",
-        "rails_onboard",
-        "rails_runtime_info",
-        "rails_session_context",
-        "rails_get_mailers"
-      )
+      expect(server.tools.keys).to match_array(builtin_names)
     end
 
     it "registers static resources" do
@@ -141,7 +125,7 @@ RSpec.describe "MCP Tool Integration" do
       server = RailsAiContext::Server.new(Rails.application).build
 
       expect(server.tools.keys).to include("my_custom_tool")
-      expect(server.tools.size).to eq(36)
+      expect(server.tools.size).to eq(builtin_count + 1)
     ensure
       RailsAiContext.configuration.custom_tools = []
     end
@@ -149,18 +133,19 @@ RSpec.describe "MCP Tool Integration" do
     it "defaults to no custom tools" do
       server = RailsAiContext::Server.new(Rails.application).build
 
-      expect(server.tools.size).to eq(35)
+      expect(server.tools.size).to eq(builtin_count)
     end
 
     it "rejects non-MCP::Tool classes with a warning" do
-      RailsAiContext.configuration.custom_tools = [ String, 42, "not_a_tool" ]
+      RailsAiContext.configuration.custom_tools = [ String, 42, "NotATool" ]
 
-      # String and 42 are invalid entries; "not_a_tool" is a class-name string
+      # String and 42 are invalid entries; "NotATool" is a class-name string
       # that fails to resolve, which gets its own "class not found" warning.
-      expect($stderr).to receive(:puts).with(a_string_matching(/WARNING.*Skipping (invalid )?custom_tool/)).exactly(3).times
+      expect($stderr).to receive(:puts).with(a_string_matching(/WARNING: Skipping invalid custom_tool/)).twice
+      expect($stderr).to receive(:puts).with(a_string_matching(/WARNING: Skipping custom_tool "NotATool" \(class not found\)/)).once
 
       server = RailsAiContext::Server.new(Rails.application).build
-      expect(server.tools.size).to eq(35)
+      expect(server.tools.size).to eq(builtin_count)
     ensure
       RailsAiContext.configuration.custom_tools = []
     end
@@ -171,7 +156,7 @@ RSpec.describe "MCP Tool Integration" do
 
       server = RailsAiContext::Server.new(Rails.application).build
       expect(server.tools.keys).to include("my_custom_tool")
-      expect(server.tools.size).to eq(36)
+      expect(server.tools.size).to eq(builtin_count + 1)
     ensure
       RailsAiContext.configuration.custom_tools = []
     end
@@ -187,13 +172,13 @@ RSpec.describe "MCP Tool Integration" do
 
       expect(server.tools.keys).not_to include("rails_security_scan")
       expect(server.tools.keys).not_to include("rails_query")
-      expect(server.tools.size).to eq(33)
+      expect(server.tools.size).to eq(builtin_count - 2)
     end
 
     it "defaults to no skipped tools" do
       server = RailsAiContext::Server.new(Rails.application).build
 
-      expect(server.tools.size).to eq(35)
+      expect(server.tools.size).to eq(builtin_count)
     end
   end
 

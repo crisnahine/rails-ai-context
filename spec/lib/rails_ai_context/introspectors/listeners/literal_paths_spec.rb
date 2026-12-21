@@ -35,6 +35,23 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::LiteralPaths do
     expect(read(%(probe Rails.root.join("lib").to_s)).results).to eq([ "lib" ])
   end
 
+  it "reads a list flattened or mapped to strings as the paths it holds, and a literal list sorted as unread" do
+    expect(read(%(probe ["b", ["a"]].flatten.compact)).results).to eq(%w[b a])
+    expect(read(%(probe [Rails.root.join("lib")].map(&:to_s))).results).to eq([ "lib" ])
+    expect(read(%(probe ["a"].map(&:upcase))).results).to eq([])
+    expect(read(%(probe ["b", "a"].sort)).results).to eq([])
+  end
+
+  it "leaves a path a call builds from a literal one unread" do
+    [ %(probe Rails.root.join("lib").parent), %(probe Rails.root.join("components").glob("*").map(&:to_s)), %(probe "lib".sub("lib", "vendor")) ].each do |source|
+      listener = read(source)
+
+      expect(listener.results).to eq([])
+      expect(listener.complete).to eq([ nil ])
+    end
+    expect(read(%(probe Rails.root.join("lib").to_path)).results).to eq([ "lib" ])
+  end
+
   it "reads an interpolation only when the app root opens it and literals follow" do
     expect(read(%(probe "\#{config.root}/lib_static")).results).to eq([ "lib_static" ])
     expect(read(%(probe "\#{Gem.root}/lib")).results).to eq([])

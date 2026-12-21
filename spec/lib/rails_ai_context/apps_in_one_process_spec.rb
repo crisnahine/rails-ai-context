@@ -12,13 +12,6 @@ RSpec.describe "apps served one after another in one process" do
 
   after { RailsAiContext::Tools::BaseTool.reset_all_caches! }
 
-  def write_app(dir, files)
-    files.each do |path, source|
-      FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-      File.write(File.join(dir, path), source)
-    end
-  end
-
   def application(*roots)
     lines = roots.map { |dir| "    config.autoload_paths << \"\#{root}/#{dir}\"\n" }.join
     "module Shop\n  class Application < Rails::Application\n#{lines}  end\nend\n"
@@ -47,11 +40,11 @@ RSpec.describe "apps served one after another in one process" do
       first = File.join(tmp, "releases/1")
       second = File.join(tmp, "releases/2")
       other = File.join(tmp, "other")
-      write_app(first, "config/application.rb" => application("lib_static"), "app/models/post.rb" => "class Post\nend\n",
+      write_files(first, "config/application.rb" => application("lib_static"), "app/models/post.rb" => "class Post\nend\n",
                        "lib_static/archive.rb" => "module Archive\nend\n")
-      write_app(second, "config/application.rb" => application("lib_more"), "app/models/post.rb" => "class Post\nend\n",
+      write_files(second, "config/application.rb" => application("lib_more"), "app/models/post.rb" => "class Post\nend\n",
                         "lib_more/keep.rb" => "module Keep\nend\nmodule Archive\nend\n")
-      write_app(other, "app/models/post.rb" => "class Post\nend\n\nmodule Archive\nend\n")
+      write_files(other, "app/models/post.rb" => "class Post\nend\n\nmodule Archive\nend\n")
       current = File.join(tmp, "current")
       File.symlink(first, current)
 
@@ -77,7 +70,7 @@ RSpec.describe "apps served one after another in one process" do
   # An engine's test/dummy, holding an in-repo engine, a namespaced root and a path gem of its own.
   def write_dummy(engine, name)
     root = File.join(engine, "test/dummy")
-    write_app(root, "config/application.rb" => application("lib_#{name}"),
+    write_files(root, "config/application.rb" => application("lib_#{name}"),
                     "config/initializers/zeitwerk.rb" => "Rails.autoloaders.main.push_dir(Rails.root.join(\"app/#{name}_api\"), namespace: Api)\n",
                     "app/models/post.rb" => "class Post\nend\n", "app/#{name}_api/thing.rb" => "module Api\n  class Thing\n  end\nend\n",
                     "lib_#{name}/archive.rb" => "module Archive\nend\n",
@@ -87,7 +80,7 @@ RSpec.describe "apps served one after another in one process" do
                     "gems/#{name}_kit/lib/#{name}_kit.rb" => "module #{name.capitalize}Kit\nend\n",
                     "Gemfile" => "gem \"#{name}_kit\", path: \"gems/#{name}_kit\"\n",
                     "Gemfile.lock" => "PATH\n  remote: gems/#{name}_kit\n  specs:\n    #{name}_kit (0.1)\n\nDEPENDENCIES\n  #{name}_kit!\n")
-    write_app(engine, "app/models/widget.rb" => "class Widget\nend\n")
+    write_files(engine, "app/models/widget.rb" => "class Widget\nend\n")
     root
   end
 

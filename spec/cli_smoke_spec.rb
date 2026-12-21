@@ -4,6 +4,7 @@ require "spec_helper"
 require "timeout"
 require "open3"
 require "json"
+require "shellwords"
 
 # Runtime smoke test: every registered tool must execute via ToolRunner
 # against the combustion fixture without raising. Tools are allowed to
@@ -28,7 +29,10 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
     it "#{tool_class.tool_name} runs via ToolRunner without raising" do
       runner = RailsAiContext::CLI::ToolRunner.new(short, [])
-      expect { runner.run }.not_to raise_error
+      output = nil
+      expect { output = runner.run }.not_to raise_error
+      # SafeCall turns a crash into an error answer, so the crash shows in the text, never as a raise.
+      expect(output).not_to start_with("Tool #{tool_class.tool_name} failed:")
     end
   end
 
@@ -40,7 +44,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     lib = File.expand_path("../lib", __dir__)
 
     Dir.mktmpdir do |dir|
-      out = `cd #{dir} && ruby -I #{lib} #{exe} context --no-boot 2>&1`
+      out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} context --no-boot 2>&1`
       status = $?.exitstatus
 
       expect(status).to eq(1), out
@@ -65,7 +69,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
                    "Rails.application.configure do\n  config.log_level = :debug\nend\n")
       end
 
-      out = `cd #{dir} && ruby -I #{lib} #{exe} tool env_config --environment prod --no-boot 2>&1`
+      out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool env_config --environment prod --no-boot 2>&1`
 
       expect(out).to include("## prod"), out
       expect(out).not_to include("## development")
@@ -93,7 +97,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     it "does not set RAILS_ENV from the flag" do
       Dir.mktmpdir do |dir|
         env_app(dir)
-        out = `cd #{dir} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib} #{exe} tool env_config --environment prod --no-boot 2>&1`
+        out = `cd #{dir.shellescape} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib.shellescape} #{exe.shellescape} tool env_config --environment prod --no-boot 2>&1`
 
         expect(out).to include("_Current: **development**"), out
         expect(out).to include("## prod")
@@ -103,7 +107,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     it "is the env_config section's alone when config asks for that section" do
       Dir.mktmpdir do |dir|
         env_app(dir)
-        out = `cd #{dir} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib} #{exe} tool config --section env_config --environment prod --no-boot 2>&1`
+        out = `cd #{dir.shellescape} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib.shellescape} #{exe.shellescape} tool config --section env_config --environment prod --no-boot 2>&1`
 
         expect(out).to include("_Current: **development**"), out
         expect(out).to include("## prod")
@@ -114,7 +118,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     it "reads the section's name in any capitalisation, as the tool does" do
       Dir.mktmpdir do |dir|
         env_app(dir)
-        out = `cd #{dir} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib} #{exe} tool config --section ENV_CONFIG --environment prod --no-boot 2>&1`
+        out = `cd #{dir.shellescape} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib.shellescape} #{exe.shellescape} tool config --section ENV_CONFIG --environment prod --no-boot 2>&1`
 
         expect(out).to include("_Current: **development**"), out
         expect(out).to include("## prod")
@@ -125,7 +129,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     it "goes by the last section named, as the tool does" do
       Dir.mktmpdir do |dir|
         env_app(dir)
-        run = ->(*sections) { `cd #{dir} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib} #{exe} tool config #{sections.join(' ')} --environment prod --no-boot 2>&1` }
+        run = ->(*sections) { `cd #{dir.shellescape} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib.shellescape} #{exe.shellescape} tool config #{sections.join(' ')} --environment prod --no-boot 2>&1` }
 
         filtered = run.call("--section app", "--section=env_config")
         expect(filtered).to include("_Current: **development**"), filtered
@@ -172,7 +176,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
       FileUtils.mkdir_p(File.join(dir, "app", "models"))
       File.write(File.join(dir, "app", "models", "widget.rb"), "class Widget < ApplicationRecord\nend\n")
 
-      out = `cd #{dir} && ruby -I #{lib} #{exe} tool model_details --no-boot 2>&1`
+      out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool model_details --no-boot 2>&1`
 
       expect($?.exitstatus).to eq(0), out
       expect(out).to include("Widget")
@@ -189,7 +193,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
       FileUtils.mkdir_p(File.join(dir, "app", "models"))
       File.write(File.join(dir, "app", "models", "widget.rb"), "class Widget < ApplicationRecord\nend\n")
 
-      out = `cd #{dir} && ruby -I #{lib} #{exe} tool model_details 2>&1`
+      out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool model_details 2>&1`
 
       expect($?.exitstatus).to eq(0), out
       expect(out).to include("Widget")
@@ -210,7 +214,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
       out_dir = File.join(dir, "copy")
       FileUtils.mkdir_p(out_dir)
 
-      out = `cd #{dir} && ruby -I #{lib} #{exe} context --no-mcp-refresh --output-dir #{out_dir} 2>&1`
+      out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} context --no-mcp-refresh --output-dir #{out_dir.shellescape} 2>&1`
 
       expect($?.exitstatus).to eq(0), out
       expect(File).to exist(File.join(out_dir, "CLAUDE.md"))
@@ -278,7 +282,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
     it "runs the command instead of printing usage" do
       Dir.mktmpdir do |dir|
-        out = `ruby -I #{lib} #{exe} --app-path #{dir} doctor 2>&1`
+        out = `ruby -I #{lib.shellescape} #{exe.shellescape} --app-path #{dir.shellescape} doctor 2>&1`
 
         expect($?.exitstatus).to eq(1), out
         expect(out).to include("No Rails app found in ")
@@ -292,7 +296,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
         FileUtils.mkdir_p(File.join(dir, "app", "models"))
         File.write(File.join(dir, "app", "models", "widget.rb"), "class Widget < ApplicationRecord\nend\n")
 
-        out = `ruby -I #{lib} #{exe} --app-path #{dir} tool model_details --no-boot 2>&1`
+        out = `ruby -I #{lib.shellescape} #{exe.shellescape} --app-path #{dir.shellescape} tool model_details --no-boot 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(out).to include("Widget")
@@ -304,7 +308,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
         FileUtils.mkdir_p(File.join(dir, "app", "models"))
         File.write(File.join(dir, "app", "models", "widget.rb"), "class Widget < ApplicationRecord\nend\n")
 
-        out = `ruby -I #{lib} #{exe} --app-path=#{dir} tool model_details --no-boot 2>&1`
+        out = `ruby -I #{lib.shellescape} #{exe.shellescape} --app-path=#{dir.shellescape} tool model_details --no-boot 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(out).to include("Widget")
@@ -318,7 +322,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
         FileUtils.mkdir_p(File.join(dir, "app", "models"))
         File.write(File.join(dir, "app", "models", "widget.rb"), "class Widget < ApplicationRecord\nend\n")
 
-        out = `ruby -I #{lib} #{exe} --app-path #{dir} --no-boot tool model_details 2>&1`
+        out = `ruby -I #{lib.shellescape} #{exe.shellescape} --app-path #{dir.shellescape} --no-boot tool model_details 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(out).to include("Widget")
@@ -326,18 +330,28 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     end
 
     it "still answers --version and --help" do
-      version = `ruby -I #{lib} #{exe} --version 2>&1`
+      version = `ruby -I #{lib.shellescape} #{exe.shellescape} --version 2>&1`
       expect($?.exitstatus).to eq(0), version
       expect(version).to include("rails-ai-context v")
 
-      help = `ruby -I #{lib} #{exe} --help 2>&1`
+      help = `ruby -I #{lib.shellescape} #{exe.shellescape} --help 2>&1`
       expect($?.exitstatus).to eq(0), help
       expect(help).to include("rails-ai-context doctor")
     end
 
     it "still refuses a leading unknown switch" do
-      out = `ruby -I #{lib} #{exe} --bogus doctor 2>&1`
+      out = `ruby -I #{lib.shellescape} #{exe.shellescape} --bogus doctor 2>&1`
       expect($?.exitstatus).to eq(1), out
+    end
+
+    # docs/CLI.md lists `tree`, which is Thor's own command from 1.5 on, so no thor the gemspec admits lacks it.
+    it "prints the tree of commands on every thor the gemspec admits" do
+      out = `ruby -I #{lib.shellescape} #{exe.shellescape} tree 2>&1`
+      expect($?.exitstatus).to eq(0), out
+      expect(out).to start_with("rails-ai-context\n").and include("doctor")
+
+      thor = Gem::Specification.load(File.expand_path("../rails-ai-context.gemspec", __dir__)).dependencies.find { |dep| dep.name == "thor" }
+      expect(thor.requirement).not_to be_satisfied_by(Gem::Version.new("1.4.0"))
     end
   end
 
@@ -351,7 +365,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     %w[tool serve context inspect watch doctor init preset facts version].each do |command|
       it "prints #{command}'s help and exits 0" do
         Dir.mktmpdir do |dir|
-          out = `cd #{dir} && ruby -I #{lib} #{exe} #{command} --help 2>&1`
+          out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} #{command} --help 2>&1`
 
           expect($?.exitstatus).to eq(0), out
           expect(out).to start_with("Usage:\n  rails-ai-context #{command}")
@@ -361,7 +375,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
     it "takes -h and a switch before the flag the same way" do
       Dir.mktmpdir do |dir|
-        out = `cd #{dir} && ruby -I #{lib} #{exe} tool --app-path #{dir} -h 2>&1`
+        out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool --app-path #{dir.shellescape} -h 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(out).to start_with("Usage:\n  rails-ai-context tool")
@@ -370,7 +384,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
     it "leaves a tool's own --help to the tool" do
       Dir.mktmpdir do |dir|
-        out = `cd #{dir} && ruby -I #{lib} #{exe} tool schema --help 2>&1`
+        out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool schema --help 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(out).to start_with("rails_get_schema - ")
@@ -453,7 +467,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
     it "gives a retired tool name the help of its config section" do
       Dir.mktmpdir do |dir|
-        out = `cd #{dir} && ruby -I #{lib} #{exe} tool gems --help 2>&1`
+        out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool gems --help 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(out).to start_with("rails_get_gems - runs the `gems` section of rails_get_config")
@@ -473,10 +487,10 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
       it "says the section is required when app is off, and the default when it is on" do
         Dir.mktmpdir do |dir|
           app_with(dir, %w[rails_get_env])
-          expect(`cd #{dir} && ruby -I #{lib} #{exe} tool config --help 2>&1`).to include("Default: app.")
+          expect(`cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool config --help 2>&1`).to include("Default: app.")
 
           app_with(dir, %w[rails_get_config])
-          out = `cd #{dir} && ruby -I #{lib} #{exe} tool config --help 2>&1`
+          out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool config --help 2>&1`
           expect($?.exitstatus).to eq(0), out
           expect(out).to include("Required: the app section is turned off in this app.")
           expect(out).not_to include("Default: app.")
@@ -487,13 +501,13 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
         Dir.mktmpdir do |dir|
           app_with(dir, %w[rails_get_env])
 
-          [ "cd #{dir} && ruby -I #{lib} #{exe} tool env --help", "ruby -I #{lib} #{exe} tool env --help --app-path #{dir}" ].each do |command|
+          [ "cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool env --help", "ruby -I #{lib.shellescape} #{exe.shellescape} tool env --help --app-path #{dir.shellescape}" ].each do |command|
             out = `#{command} 2>&1`
 
             expect($?.exitstatus).to eq(1), out
             expect(out).to include("rails_get_env is turned off in this app: skip_tools lists it")
           end
-          expect(`cd #{dir} && ruby -I #{lib} #{exe} tool gems --help 2>&1`).to start_with("rails_get_gems - runs the `gems` section")
+          expect(`cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool gems --help 2>&1`).to start_with("rails_get_gems - runs the `gems` section")
         end
       end
 
@@ -503,7 +517,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
           FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
           File.write(File.join(dir, "config", "initializers", "rails_ai_context.rb"),
                      "RailsAiContext.configure do |config|\n  config.skip_tools = %w[rails_get_env]\nend\n")
-          out = `cd #{dir} && ruby -I #{lib} #{exe} tool env --help 2>&1`
+          out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool env --help 2>&1`
 
           expect($?.exitstatus).to eq(1), out
           expect(out).to include("rails_get_env is turned off in this app: skip_tools lists it")
@@ -593,7 +607,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
       it "prints the help when --app-path is left without a value before --help" do
         Dir.mktmpdir do |dir|
-          out = `cd #{dir} && ruby -I #{lib} #{exe} tool config --app-path --help 2>&1`
+          out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool config --app-path --help 2>&1`
 
           expect($?.exitstatus).to eq(0), out
           expect(out).to start_with("rails_get_config")
@@ -603,7 +617,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
     it "names inspect as it is typed when it is given an argument it does not take" do
       Dir.mktmpdir do |dir|
-        out = `cd #{dir} && ruby -I #{lib} #{exe} inspect extra 2>&1`
+        out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} inspect extra 2>&1`
 
         expect($?.exitstatus).to eq(1), out
         expect(out).to include(%("rails-ai-context inspect" was called with arguments ["extra"]))
@@ -617,7 +631,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     exe = File.expand_path("../exe/rails-ai-context", __dir__)
     lib = File.expand_path("../lib", __dir__)
 
-    out = `ruby -I #{lib} #{exe} doctor --no-boot 2>&1`
+    out = `ruby -I #{lib.shellescape} #{exe.shellescape} doctor --no-boot 2>&1`
 
     expect($?.exitstatus).to eq(1), out
     expect(out).to eq("Error: doctor diagnoses the app's boot, so it cannot skip it. Run it without --no-boot.\n")
@@ -633,7 +647,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
       FileUtils.mkdir_p(File.join(dir, "config"))
       File.write(File.join(dir, "config", "environment.rb"), "raise 'booted'\n")
 
-      out = `cd #{dir} && ruby -I #{lib} #{exe} serve --transport bogus 2>&1`
+      out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} serve --transport bogus 2>&1`
 
       expect($?.exitstatus).to eq(1), out
       expect(out).to eq("Error: Unknown transport 'bogus'. Use stdio or http.\n")
@@ -648,7 +662,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
     [ "doctor", "inspect", "watch", "tool schema" ].each do |command|
       it "refuses in one line from #{command}" do
-        out = `ruby -I #{lib} #{exe} #{command} --app-path /nonexistent-app-path 2>&1`
+        out = `ruby -I #{lib.shellescape} #{exe.shellescape} #{command} --app-path /nonexistent-app-path 2>&1`
 
         expect($?.exitstatus).to eq(1), out
         expect(out).to include("/nonexistent-app-path")
@@ -774,21 +788,21 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     [ [ "an MCP-only run", %w[--mcp-only --tools claude --defaults --no-boot] ],
       [ "a run that writes context files, which enters the static tier first", %w[--tools cursor --cli --defaults --no-boot] ] ].each do |run, flags|
       it "says which line it could not follow and what answers instead, once, in #{run}" do
-      Dir.mktmpdir do |dir|
-        rails_app(dir)
-        FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
-        File.write(File.join(dir, "config", "initializers", "rails_ai_context.rb"), "RailsAiContext.configure do |config|\n  config.ai_tools = %i[codex]\n  tools = config.ai_tools\n  tools << :copilot\nend\n")
+        Dir.mktmpdir do |dir|
+          rails_app(dir)
+          FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
+          File.write(File.join(dir, "config", "initializers", "rails_ai_context.rb"), "RailsAiContext.configure do |config|\n  config.ai_tools = %i[codex]\n  tools = config.ai_tools\n  tools << :copilot\nend\n")
 
-        _out, err, status = Open3.capture3("ruby", "-I", lib, exe, "init", *flags, chdir: dir, stdin_data: "")
+          _out, err, status = Open3.capture3("ruby", "-I", lib, exe, "init", *flags, chdir: dir, stdin_data: "")
 
-        expect(status.exitstatus).to eq(0), err
-        # The run adds its own lines to the initializer, so the note names the line the file has when it prints, once.
-        lines = File.readlines(File.join(dir, "config", "initializers", "rails_ai_context.rb"))
-        line = lines.index { |text| text.include?("tools = config.ai_tools") } + 1
-        expect(err.scan(/rails_ai_context\.rb:\d+: `ai_tools` is changed in place/).size).to eq(1)
-        expect(err).to include("config/initializers/rails_ai_context.rb:#{line}: `ai_tools` is changed in place or written by its name, so the YAML or the default answers here")
+          expect(status.exitstatus).to eq(0), err
+          # The run adds its own lines to the initializer, so the note names the line the file has when it prints, once.
+          lines = File.readlines(File.join(dir, "config", "initializers", "rails_ai_context.rb"))
+          line = lines.index { |text| text.include?("tools = config.ai_tools") } + 1
+          expect(err.scan(/rails_ai_context\.rb:\d+: `ai_tools` is changed in place/).size).to eq(1)
+          expect(err).to include("config/initializers/rails_ai_context.rb:#{line}: `ai_tools` is changed in place or written by its name, so the YAML or the default answers here")
+        end
       end
-    end
     end
 
     it "lists nothing and says why when the static tier refuses the app's settings" do
@@ -1311,7 +1325,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
           raise "boot needs a database"
         RUBY
 
-        out = `cd #{dir} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib} #{exe} tool model_details 2>&1`
+        out = `cd #{dir.shellescape} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib.shellescape} #{exe.shellescape} tool model_details 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(File.read(File.join(dir, "seen_env.txt"))).to eq("development")
@@ -1326,7 +1340,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
           raise "boot needs a database"
         RUBY
 
-        `cd #{dir} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib} #{exe} tool model_details --environment test 2>&1`
+        `cd #{dir.shellescape} && env -u RAILS_ENV -u RACK_ENV ruby -I #{lib.shellescape} #{exe.shellescape} tool model_details --environment test 2>&1`
 
         expect(File.read(File.join(dir, "seen_env.txt"))).to eq("test")
       end
@@ -1342,7 +1356,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
           raise "boot needs a database"
         RUBY
 
-        `cd #{dir} && env -u RAILS_ENV RACK_ENV=staging ruby -I #{lib} #{exe} tool model_details 2>&1`
+        `cd #{dir.shellescape} && env -u RAILS_ENV RACK_ENV=staging ruby -I #{lib.shellescape} #{exe.shellescape} tool model_details 2>&1`
 
         expect(File.read(File.join(dir, "seen_env.txt"))).to eq("staging")
       end
@@ -1355,7 +1369,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
           raise "boot needs a database"
         RUBY
 
-        `cd #{dir} && env -u RACK_ENV RAILS_ENV= ruby -I #{lib} #{exe} tool model_details 2>&1`
+        `cd #{dir.shellescape} && env -u RACK_ENV RAILS_ENV= ruby -I #{lib.shellescape} #{exe.shellescape} tool model_details 2>&1`
 
         expect(File.read(File.join(dir, "seen_env.txt"))).to eq("development")
       end
@@ -1368,7 +1382,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
       Dir.mktmpdir do |dir|
         build_app(dir, %(abort "The RAILS_ENV environment variable is not set."\n))
 
-        out = `cd #{dir} && ruby -I #{lib} #{exe} tool model_details 2>&1`
+        out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} tool model_details 2>&1`
 
         expect($?.exitstatus).to eq(0), out
         expect(out).to include("The RAILS_ENV environment variable is not set.")
@@ -1388,7 +1402,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
       FileUtils.mkdir_p(File.join(dir, "app", "models"))
       File.write(File.join(dir, "app", "models", "widget.rb"), "class Widget < ApplicationRecord\nend\n")
 
-      out = `cd #{dir} && ruby -I #{lib} #{exe} context --format bogus --no-boot 2>&1`
+      out = `cd #{dir.shellescape} && ruby -I #{lib.shellescape} #{exe.shellescape} context --format bogus --no-boot 2>&1`
 
       expect($?.exitstatus).to eq(1), out
       expect(out).to include("Unknown format: bogus. Valid formats: claude, cursor, copilot, opencode, codex, json, all")
@@ -1403,7 +1417,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
     let(:lib) { File.expand_path("../lib", __dir__) }
 
     it "prints the version and exits 0" do
-      out = `ruby -I #{lib} #{exe} version 2>&1`
+      out = `ruby -I #{lib.shellescape} #{exe.shellescape} version 2>&1`
       expect($?.exitstatus).to eq(0), out
       expect(out).to include("rails-ai-context v")
     end
@@ -1571,7 +1585,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
         initializer = File.join(dir, "config", "initializers", "rails_ai_context.rb")
         File.write(initializer, "RailsAiContext.configure do |config|\n  config.tool_mode = :mcp\nend\n")
 
-        out = `cd #{dir} && printf '1\\n2\\n' | ruby -I #{lib} #{exe} init --no-boot 2>&1`
+        out = `cd #{dir.shellescape} && printf '1\\n2\\n' | ruby -I #{lib.shellescape} #{exe.shellescape} init --no-boot 2>&1`
 
         expect(File.read(initializer)).to include("config.tool_mode = :cli")
         # The mode line moved, so the file it is in is named, as for the tools.
@@ -1587,7 +1601,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
         File.write(File.join(dir, "config", "initializers", "rails_ai_context.rb"),
                    "RailsAiContext.configure do |config|\n  config.tool_mode = ENV.fetch(\"MODE\", \"mcp\").to_sym\nend\n")
 
-        out = `cd #{dir} && printf '1\\n2\\n' | ruby -I #{lib} #{exe} init --no-boot 2>&1`
+        out = `cd #{dir.shellescape} && printf '1\\n2\\n' | ruby -I #{lib.shellescape} #{exe.shellescape} init --no-boot 2>&1`
 
         expect(out).to include("sets config.tool_mode in a form this installer does not rewrite")
       end
@@ -1685,7 +1699,7 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
         FileUtils.mkdir_p(File.join(dir, ".claude", "rules"))
         File.write(File.join(dir, ".claude", "rules", "rails-ui-patterns.md"), "old\n")
 
-        out = `cd #{dir} && printf '1\\n' | ruby -I #{lib} #{exe} init --mcp-only --no-boot 2>&1`
+        out = `cd #{dir.shellescape} && printf '1\\n' | ruby -I #{lib.shellescape} #{exe.shellescape} init --mcp-only --no-boot 2>&1`
 
         expect(out).to include("MCP-only setup")
         expect(out).not_to include("Legacy files detected")
@@ -1797,25 +1811,25 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
         expect(status.exitstatus).to eq(1), err
         expect(err).to include("Error: Is a directory")
-        expect(err).to match(%r{^\s+\S+/lib/rails_ai_context/\S+\.rb:\d+}), err
+        expect(err).to match(%r{^\s+.+/lib/rails_ai_context/[^:]+\.rb:\d+}), err
       end
     end
 
     it "leaves an unknown command to Thor" do
-      out = `ruby -I #{lib} #{exe} bogus 2>&1`
+      out = `ruby -I #{lib.shellescape} #{exe.shellescape} bogus 2>&1`
       expect($?.exitstatus).to eq(1), out
       expect(out).to eq(%(Could not find command "bogus".\n))
     end
 
     it "prints the command list and exits 0" do
-      out = `ruby -I #{lib} #{exe} help 2>&1`
+      out = `ruby -I #{lib.shellescape} #{exe.shellescape} help 2>&1`
       expect($?.exitstatus).to eq(0), out
       expect(out).to include("rails-ai-context version")
     end
   end
 
   it "documents the static-tier flags" do
-    help = `ruby #{File.expand_path('../exe/rails-ai-context', __dir__)} help serve 2>&1`
+    help = `ruby #{File.expand_path("../exe/rails-ai-context", __dir__).shellescape} help serve 2>&1`
     expect(help).to include("--no-boot")
     expect(help).to include("--app-path")
     expect(help).to include("--environment")
@@ -2063,6 +2077,19 @@ RSpec.describe "CLI smoke: every tool executes", type: :smoke do
 
         expect(err).to include("Claude Code: start a new Claude Code session in shop and approve",
                                "Codex CLI: trust shop when Codex CLI asks", "then start a new codex session in shop")
+      end
+    end
+
+    it "puts bundle exec in front of the summary's commands when init was typed under bundle exec" do
+      Dir.mktmpdir do |dir|
+        rails_app(File.join(dir, "shop"))
+
+        _out, err, status = Open3.capture3({ "BUNDLE_BIN_PATH" => "/the/bundle/exe/bundle", "RAILS_AI_CONTEXT_HANDOFF" => nil },
+                                           "ruby", "-I", lib, exe, "init", "--no-boot", "--app-path", "shop", "--tools", "claude",
+                                           "--defaults", chdir: dir, stdin_data: decoy)
+
+        expect(status.exitstatus).to eq(0), err
+        expect(err).to include("  bundle exec rails-ai-context --app-path shop doctor ")
       end
     end
 

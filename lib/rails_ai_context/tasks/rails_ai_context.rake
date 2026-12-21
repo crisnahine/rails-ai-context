@@ -7,11 +7,10 @@ module RailsAiContext::RakeTasks
 
   # Built from Install::AiTool rather than typed out: the hand-written copy had
   # already drifted, printing a Copilot row that omitted .github/instructions/.
-  # A row names what its command writes, so Codex's MCP config, which only the
-  # install writes, is not in it.
+  # A row names what its command writes.
   ASSISTANT_TABLE = begin
     rows = RailsAiContext::Install::AiTool.all.map { |tool|
-      [ tool.name, tool.context_files, "rails ai:context:#{tool.key}" ]
+      [ tool.name, tool.files, "rails ai:context:#{tool.key}" ]
     }
     rows << [ "JSON (generic)", ".ai-context.json", "rails ai:context:json" ]
 
@@ -95,7 +94,7 @@ module RailsAiContext::RakeTasks
   end unless method_defined?(:say_conflict, false)
 
   # Each returns the line's write status (:updated, :inserted, :unchanged,
-  # :conflict, :absent, :unparsed), so the run can name the initializer when it moved.
+  # :conflict, :absent, :unparsed, :failed), so the run can name the initializer when it moved.
   def save_tool_mode_to_initializer(mode)
     status = RailsAiContext::Install::SelectionRecord.write_tool_mode(mode, root: Rails.root)
     say_conflict(:tool_mode, status)
@@ -372,7 +371,7 @@ module RailsAiContext::RakeTasks
     namespace :context do
       # The task's description names the context files; the MCP config comes
       # with them, below, as the line the installer's tip promises.
-      per_tool = RailsAiContext::Install::AiTool.all.to_h { |tool| [ tool.key, tool.context_files ] }
+      per_tool = RailsAiContext::Install::AiTool.all.to_h { |tool| [ tool.key, tool.files ] }
       per_tool.merge(json: ".ai-context.json").each do |fmt, file|
         desc "Generate #{file} context file"
         task fmt => :environment do
@@ -398,7 +397,9 @@ module RailsAiContext::RakeTasks
           end
 
           puts ""
-          puts "Tip: Run `rails ai:context` to generate all formats at once."
+          # ai:context writes the selected tools only, not every format.
+          puts "Tip: `rails ai:context` regenerates the files of every selected AI tool; " \
+               "`rails 'ai:context_for[all]'` writes every format."
         end
       end
 
@@ -433,7 +434,6 @@ module RailsAiContext::RakeTasks
     desc "Print introspection summary to stdout (useful for debugging)"
     task inspect: :environment do
       require "rails_ai_context"
-      require "json"
 
       context = RailsAiContext.introspect
 
@@ -448,23 +448,29 @@ module RailsAiContext::RakeTasks
         puts "📦 #{database.delete_prefix("- ")}"
       end
 
-      if context[:models] && !context[:models].is_a?(Hash)
-        puts "🏗️  Models: #{context[:models].size}"
-      elsif RailsAiContext::Payload.models(context).any?
-        puts "🏗️  Models: #{RailsAiContext::Payload.models(context).size}"
-      end
+      models = RailsAiContext::Payload.models(context)
+      puts "🏗️  Models: #{models.size}" if models.any?
 
       if (routes = RailsAiContext::Payload.section(context, :routes))
         puts "🛤️  Routes: #{RailsAiContext::RouteCoverage.summary(routes)}"
       end
 
-      if context[:jobs]
-        puts "⚡ Jobs: #{context[:jobs][:jobs]&.size || 0}"
-        puts "📧 Mailers: #{context[:jobs][:mailers]&.size || 0}"
+      if RailsAiContext::Payload.section(context, :jobs)
+        puts "⚡ Jobs: #{RailsAiContext::Payload.jobs(context).size}"
+        puts "📧 Mailers: #{RailsAiContext::Payload.mailers(context).size}"
       end
 
       arch = RailsAiContext::Payload.architecture(context)
-      puts "🏛️  Architecture: #{arch.join(', ')}" if arch.any?
+      puts "🏛️  Architecture: #{arch.map { |a| RailsAiContext::Tools::GetConventions.arch_label(a) }.join(', ')}" if arch.any?
+
+      # A failed section drops its line above; say which, so missing never reads as none.
+      Array(context[:_warnings]).each do |warning|
+        if warning[:collector]
+          puts "⚠️  #{warning[:introspector]} partial: #{warning[:collector]} failed: #{warning[:error]}"
+        else
+          puts "⚠️  #{warning[:introspector]} skipped: #{warning[:error]}"
+        end
+      end
 
       puts ""
       puts ASSISTANT_TABLE
@@ -522,10 +528,11 @@ module RailsAiContext::RakeTasks
       puts "AI Readiness Score: #{result[:score]}/100"
 
       # STRICT=1 turns doctor into a CI gate: exit 1 when any check fails.
+      # The report is stdout; why the step failed goes to stderr, as `doctor --strict` writes it.
       if %w[1 true yes].include?(ENV["STRICT"].to_s.downcase)
         failed = result[:checks].count { |c| c.status == :fail }
         if failed > 0
-          puts "#{RailsAiContext::CountPhrase.call(failed, "check")} failed (STRICT mode)"
+          $stderr.puts "#{RailsAiContext::CountPhrase.call(failed, "check")} failed (STRICT mode)"
           exit 1
         end
       end

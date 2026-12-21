@@ -74,9 +74,9 @@ module RailsAiContext
         dump_qualifies_names?(version) || path.size < 2
       end
 
-      # 7.1 postgresql/schema_dumper.rb:31-40 writes create_schema for every schema; 7.0 has no schemas().
+      # 7.1.0.rc1 on, postgresql/schema_dumper.rb:31-40 writes create_schema for every schema; before it there is no schemas().
       def dump_lists_schemas?(version)
-        RailsVersion.at_least?(version, "7.1")
+        RailsVersion.at_least?(version, "7.1.0.rc1")
       end
 
       # The sequence a serial uses: the one a rename left it (the mark holds its name), else the one table and column name make.

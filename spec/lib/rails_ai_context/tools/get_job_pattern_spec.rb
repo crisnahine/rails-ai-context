@@ -7,6 +7,25 @@ require "fileutils"
 RSpec.describe RailsAiContext::Tools::GetJobPattern do
   before { described_class.reset_cache! }
 
+  # The static job introspector's answer for an app written under root.
+  def static_jobs(root)
+    RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(root)).static_call
+  end
+
+  # Serves that answer as the tool's cached context, the way a no-boot run would.
+  def stub_static_jobs(root)
+    allow(described_class).to receive(:cached_context).and_return(jobs: static_jobs(root))
+  end
+
+  # The lines of the "Enqueued By" section, empty when the page has none.
+  def enqueued_by(text)
+    text[/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
+  end
+
+  def enqueuers_of(job)
+    enqueued_by(described_class.call(job: job).content.first[:text])
+  end
+
   describe ".call" do
     it "lists all jobs with default params" do
       result = described_class.call
@@ -32,10 +51,27 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       expect(text).to include("default")
     end
 
+    # ExampleJob has no retry_on and calls nothing, so it cannot show either;
+    # a job written here carries both.
     it "lists jobs with retries and dependencies for detail:standard" do
-      result = described_class.call(detail: "standard")
-      text = result.content.first[:text]
-      expect(text).to include("ExampleJob")
+      Dir.mktmpdir do |tmpdir|
+        FileUtils.mkdir_p(File.join(tmpdir, "app/jobs"))
+        File.write(File.join(tmpdir, "app/jobs/invoice_job.rb"), <<~RUBY)
+          class InvoiceJob < ApplicationJob
+            retry_on Timeout::Error, attempts: 3
+
+            def perform(id)
+              InvoiceSender.call(id)
+            end
+          end
+        RUBY
+        allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
+        stub_static_jobs(tmpdir)
+
+        line = described_class.call(detail: "standard").content.first[:text].lines.find { |l| l.include?("**InvoiceJob**") }
+        expect(line).to include("retry_on Timeout::Error")
+        expect(line).to include("→ InvoiceSender.call")
+      end
     end
 
     it "shows full detail for all jobs at detail:full" do
@@ -43,6 +79,17 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       text = result.content.first[:text]
       expect(text).to include("ExampleJob")
       expect(text).to include("perform")
+    end
+
+    # The full listing leaves enqueuers to job:"Name", so the detail parameter must not promise them there.
+    it "promises enqueuers only where an answer prints them" do
+      full = described_class.call(detail: "full").content.first[:text]
+      single = described_class.call(job: "ExampleJob").content.first[:text]
+      about = described_class.input_schema.to_h.dig(:properties, :detail, :description)
+
+      expect(full).not_to include("## Enqueued By")
+      expect(single).to include("## Enqueued By")
+      expect(about[/full:[^.]*\./]).not_to include("enqueuers")
     end
 
     it "shows specific job by class name" do
@@ -79,8 +126,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         File.write(File.join(tmpdir, "app/jobs/mail_job.rb"), "class MailJob < ApplicationJob\n  queue_as :mailers\nend\n")
         File.write(File.join(tmpdir, "config/queue.yml"), queue_yml)
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
         described_class.call(**args).content.first[:text]
       end
 
@@ -180,8 +226,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           end
         end
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -210,8 +255,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           end
         RUBY
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -252,8 +296,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         File.write(File.join(tmpdir, "app/jobs/base_continuable_job.rb"), "class BaseContinuableJob < ApplicationJob\n  include ActiveJob::Continuable\nend\n")
         File.write(File.join(tmpdir, "app/jobs/sync_job.rb"), "class SyncJob < BaseContinuableJob\n  def perform\n    step :pull\n  end\nend\n")
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -292,6 +335,18 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
             def perform(user_id); end
           end
         RUBY
+        File.write(File.join(tmpdir, "app/jobs/alert_job.rb"), <<~RUBY)
+          class AlertJob < ApplicationJob
+            retry_on Timeout::Error, attempts: 3, wait: ->(count) { count * 2 } do |job, error|
+              Alerts.notify(error)
+              Metrics.increment("alert.gave_up")
+            end
+            discard_on ActiveJob::DeserializationError do |job, error|
+              Alerts.dropped(error)
+            end
+            def perform(id); end
+          end
+        RUBY
         File.write(File.join(tmpdir, "app/jobs/lambda_job.rb"), "class LambdaJob < ApplicationJob\n  queue_with_priority -> { 1 }\n  def perform; end\nend\n")
         File.write(File.join(tmpdir, "app/jobs/nightly_job.rb"), <<~RUBY)
           class NightlyJob < ApplicationJob
@@ -309,8 +364,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           end
         RUBY
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -339,6 +393,16 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
 
         expect(text).to include("- sidekiq_retry_in { |count| 10 * count }")
         expect(text).to include("- sidekiq_retries_exhausted { |msg, ex| Rails.logger.warn(msg) }")
+      end
+
+      it "shows a retry_on or discard_on block on the job's page and names it in the listing" do
+        page = described_class.call(job: "AlertJob").content.first[:text]
+        expect(page).to include("- retry_on Timeout::Error, attempts: 3, wait: ->(count) { count * 2 } do |job, error| Alerts.notify(error); ")
+        expect(page).to include("- discard_on ActiveJob::DeserializationError do |job, error| Alerts.dropped(error); end")
+
+        line = described_class.call(detail: "standard").content.first[:text].lines.find { |l| l.include?("**AlertJob**") }
+        expect(line).to include(" - retry_on Timeout::Error, attempts: 3, wait: ->(count) { count * 2 } (block), discard_on ActiveJob::DeserializationError (block)")
+        expect(line).not_to include("Alerts.")
       end
 
       it "names each of a worker's retry blocks by its macro in the listing, keeping the line short" do
@@ -387,8 +451,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         # Files written after boot are not autoloadable, so the booted
         # introspector cannot record them; the static tier's reading is what
         # a real run over this directory would carry.
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -397,13 +460,12 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(10)
 
         text = described_class.call(job: "NotifyJob").content.first[:text]
-        expect(text).to include("Job file too large to analyze.")
+        expect(text).to include("Job file too large: app/jobs/notify_job.rb (", "bytes, max: 10)")
       end
 
       it "writes a queue sentence as prose, keeping its own backticks whole" do
         File.write(File.join(jobs_dir, "lambda_job.rb"), "class LambdaJob < ApplicationJob\n  queue_as -> { :x }\nend\n")
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
         label = "#{RailsAiContext::Introspectors::JobIntrospector::PROC_QUEUE}: `-> { :x }`"
 
         expect(described_class.call(job: "LambdaJob").content.first[:text]).to include("**Queue:** #{label}\n")
@@ -436,6 +498,12 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         expect(text).to include("logging")
       end
 
+      it "lists every retry and discard handler of a job in the standard listing" do
+        line = described_class.call(detail: "standard").content.first[:text].lines.find { |l| l.include?("**NotifyJob**") }
+
+        expect(line).to include("retry_on Net::OpenTimeout, attempts: 3, wait: :polynomially_longer, discard_on ActiveJob::DeserializationError")
+      end
+
       it "shows queue summary when listing all jobs" do
         result = described_class.call(detail: "summary")
         text = result.content.first[:text]
@@ -453,8 +521,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
             end
           end
         RUBY
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
 
         text = described_class.call(job: "RefreshJob").content.first[:text]
 
@@ -485,8 +552,27 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         RUBY
 
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
+      end
+
+      after { FileUtils.remove_entry(tmpdir) }
+
+      it "reads every retry, discard and sidekiq option as written, and none from a comment" do
+        text = described_class.call(job: "SyncJob").content.first[:text]
+
+        expect(text).to include("- retry_on Net::OpenTimeout, Timeout::Error, attempts: 3, wait: :polynomially_longer")
+        expect(text).to include("- discard_on ActiveJob::DeserializationError, ActiveRecord::RecordNotFound")
+        expect(text).to include("- sidekiq retry: 5")
+        expect(text).not_to include("attempts: 9")
+      end
+    end
+
+    context "with a job whose perform signature or guard clauses are out of the ordinary" do
+      let(:tmpdir) { Dir.mktmpdir }
+
+      before do
+        FileUtils.mkdir_p(File.join(tmpdir, "app", "jobs"))
+        allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -505,8 +591,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
             end
           end
         RUBY
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
 
         text = described_class.call(job: "WideJob").content.first[:text]
 
@@ -526,13 +611,40 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
             end
           end
         RUBY
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
 
         text = described_class.call(job: "NoteJob").content.first[:text]
 
         expect(text).to include("- `return if note.empty?`")
         expect(text).not_to include("return if done")
+      end
+
+      it "reads only a second job's own class when one file declares two jobs" do
+        File.write(File.join(tmpdir, "app", "jobs", "import_job.rb"), <<~RUBY)
+          class ImportJob < ApplicationJob
+            def perform(file_id)
+              Importer.run(file_id)
+            end
+          end
+
+          class ImportCleanupJob < ApplicationJob
+            def perform(batch_id, force: false)
+              return if force
+              Cleaner.call(batch_id)
+            end
+          end
+        RUBY
+        stub_static_jobs(tmpdir)
+
+        detail = described_class.call(job: "ImportCleanupJob").content.first[:text]
+        listing = described_class.call(detail: "full").content.first[:text]
+        cleanup = listing[/## ImportCleanupJob\n.*?\n\n/m]
+
+        expect(detail).to include("**Perform:** `perform(batch_id, force: false)`", "- `return if force`", "(6 lines)")
+        expect(detail).not_to include("Importer")
+        expect(cleanup).to include("perform(batch_id, force: false)", "Guards:** return if force")
+        expect(cleanup).not_to include("Importer")
+        expect(listing[/## ImportJob\n.*?\n\n/m]).not_to include("Cleaner")
       end
 
       it "describes a job that delegates perform, with no guard clauses, in detail and in the listing" do
@@ -541,8 +653,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
             delegate :perform, to: :service
           end
         RUBY
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
 
         detail = described_class.call(job: "RelayJob").content.first[:text]
         listing = described_class.call(detail: "full").content.first[:text]
@@ -550,15 +661,6 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         expect(detail).to include("RelayJob")
         expect(detail).not_to include("## Guard Clauses")
         expect(listing).to include("## RelayJob")
-      end
-
-      it "reads every retry, discard and sidekiq option as written, and none from a comment" do
-        text = described_class.call(job: "SyncJob").content.first[:text]
-
-        expect(text).to include("- retry_on Net::OpenTimeout, Timeout::Error, attempts: 3, wait: :polynomially_longer")
-        expect(text).to include("- discard_on ActiveJob::DeserializationError, ActiveRecord::RecordNotFound")
-        expect(text).to include("- sidekiq retry: 5")
-        expect(text).not_to include("attempts: 9")
       end
     end
 
@@ -648,8 +750,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         File.write(File.join(tmpdir, "app", "jobs", "application_job.rb"), "class ApplicationJob < ActiveJob::Base\nend\n")
 
         allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
+        stub_static_jobs(tmpdir)
       end
 
       after { FileUtils.remove_entry(tmpdir) }
@@ -751,6 +852,15 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       end
 
+      context "when the file computes a queue with ERB" do
+        let(:sidekiq_config) { { queues: %w[default], queues_computed: true } }
+
+        it "says the queue list is not known in full" do
+          text = described_class.call.content.first[:text]
+          expect(text).to include("config/sidekiq.yml declares 1 queue: default, and sets more with ERB, so the full queue list is not known from source.")
+        end
+      end
+
       context "when there is no sidekiq.yml at all" do
         let(:sidekiq_config) { nil }
 
@@ -765,15 +875,9 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
   describe "schedules" do
     let(:tmpdir) { Dir.mktmpdir }
 
-    def write(relative, content)
-      path = File.join(tmpdir, relative)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, content)
-    end
-
     before do
       %w[CleanupJob RecordsJob NightlyJob].each do |name|
-        write("app/jobs/#{name.underscore}.rb", "class #{name} < ApplicationJob\n  def perform; end\nend\n")
+        write_file(tmpdir, "app/jobs/#{name.underscore}.rb", "class #{name} < ApplicationJob\n  def perform; end\nend\n")
       end
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
     end
@@ -781,39 +885,38 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     after { FileUtils.remove_entry(tmpdir) }
 
     def text_for(**args)
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
       described_class.call(**args).content.first[:text]
     end
 
     it "names a single job's queue with the configured prefix" do
-      write("config/application.rb", "config.active_job.queue_name_prefix = \"myapp\"\n")
-      write("app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
+      write_file(tmpdir, "config/application.rb", "config.active_job.queue_name_prefix = \"myapp\"\n")
+      write_file(tmpdir, "app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
       expect(text_for(job: "CleanupJob")).to include("**Queue:** `myapp_low`")
     end
 
     it "reads an interpolated queue_name_prefix as computed, never as a made-up queue name" do
-      write("config/application.rb", "config.active_job.queue_name_prefix = \"myapp_\#{Rails.env}\"\n")
-      write("app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
+      write_file(tmpdir, "config/application.rb", "config.active_job.queue_name_prefix = \"myapp_\#{Rails.env}\"\n")
+      write_file(tmpdir, "app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
       text = text_for(job: "CleanupJob")
       expect(text).to include("**Queue:** `\"myapp_\#{Rails.env}\"`_low (computed)")
       expect(text_for).not_to include("[INFERRED]")
     end
 
     it "reads a constant queue_name_prefix as its source, not as a literal name" do
-      write("config/application.rb", "config.active_job.queue_name_prefix = PREFIX\n")
-      write("app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
+      write_file(tmpdir, "config/application.rb", "config.active_job.queue_name_prefix = PREFIX\n")
+      write_file(tmpdir, "app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
       expect(text_for(job: "CleanupJob")).to include("**Queue:** `PREFIX`_low (computed)")
     end
 
     it "names the condition a queue_name_prefix is set under" do
-      write("config/application.rb", "config.active_job.queue_name_prefix = \"myapp\" if ENV[\"PREFIXED\"]\n")
-      write("app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
-      expect(text_for(job: "CleanupJob")).to include("**Queue:** myapp_low (queue_name_prefix set only when `ENV[\"PREFIXED\"]`)")
+      write_file(tmpdir, "config/application.rb", "config.active_job.queue_name_prefix = \"myapp\" if ENV[\"PREFIXED\"]\n")
+      write_file(tmpdir, "app/jobs/cleanup_job.rb", "class CleanupJob < ApplicationJob\n  queue_as :low\n  def perform; end\nend\n")
+      expect(text_for(job: "CleanupJob")).to include("**Queue:** myapp_low (queue_name_prefix set only `if ENV[\"PREFIXED\"]`)")
     end
 
     it "walks config/application.rb once for the queue settings and the GoodJob cron" do
-      write("config/application.rb", <<~RUBY)
+      write_file(tmpdir, "config/application.rb", <<~RUBY)
         config.active_job.queue_name_prefix = "myapp"
         config.good_job.cron = { nightly: { cron: "0 3 * * *", class: "NightlyJob" } }
       RUBY
@@ -824,7 +927,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
 
     context "with a Solid Queue recurring.yml" do
       before do
-        write("config/recurring.yml", <<~YAML)
+        write_file(tmpdir, "config/recurring.yml", <<~YAML)
           # examples:
           #   periodic_cleanup:
           #     class: CleanSoftDeletedRecordsJob
@@ -866,7 +969,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads GoodJob cron from config/application.rb" do
-      write("config/application.rb", <<~RUBY)
+      write_file(tmpdir, "config/application.rb", <<~RUBY)
         module App
           class Application < Rails::Application
             config.good_job.enable_cron = true
@@ -880,7 +983,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads a whenever config/schedule.rb runner" do
-      write("config/schedule.rb", <<~RUBY)
+      write_file(tmpdir, "config/schedule.rb", <<~RUBY)
         every 1.day, at: "4:30 am" do
           runner "CleanupJob.perform_later"
         end
@@ -889,7 +992,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads a sidekiq-cron schedule.yml by class, not by substring" do
-      write("config/schedule.yml", <<~YAML)
+      write_file(tmpdir, "config/schedule.yml", <<~YAML)
         records_cleanup:
           cron: "*/5 * * * *"
           class: "CleanSoftDeletedRecordsJob"
@@ -902,7 +1005,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads a sidekiq-scheduler entry in config/sidekiq.yml, named for its job when no class is given" do
-      write("config/sidekiq.yml", <<~YAML)
+      write_file(tmpdir, "config/sidekiq.yml", <<~YAML)
         :scheduler:
           :schedule:
             NightlyJob:
@@ -912,7 +1015,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads a sidekiq-scheduler entry in the file sidekiq is started with, one file per environment" do
-      write("config/sidekiq_production.yml", <<~YAML)
+      write_file(tmpdir, "config/sidekiq_production.yml", <<~YAML)
         :queues:
           - low
         :scheduler:
@@ -920,7 +1023,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
             NightlyJob:
               cron: "0 0 * * *"
       YAML
-      write("config/sidekiq_staging.yml", <<~YAML)
+      write_file(tmpdir, "config/sidekiq_staging.yml", <<~YAML)
         :scheduler:
           :schedule:
             NightlyJob:
@@ -932,7 +1035,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads a schedule an ERB tag builds as computed, and every: with options as written" do
-      write("config/sidekiq.yml", <<~YAML)
+      write_file(tmpdir, "config/sidekiq.yml", <<~YAML)
         :scheduler:
           :schedule:
             NightlyJob:
@@ -945,13 +1048,13 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "never prints the ERB marker in a task name, environment or every: option" do
-      write("config/recurring.yml", <<~YAML)
+      write_file(tmpdir, "config/recurring.yml", <<~YAML)
         <%= Rails.env %>:
           <%= Rails.env %>_cleanup:
             class: CleanupJob
             schedule: every hour
       YAML
-      write("config/sidekiq.yml", <<~YAML)
+      write_file(tmpdir, "config/sidekiq.yml", <<~YAML)
         :scheduler:
           :schedule:
             NightlyJob:
@@ -964,7 +1067,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "says an ERB tag sets a recurring task's class or command, never an empty code span" do
-      write("config/recurring.yml", <<~YAML)
+      write_file(tmpdir, "config/recurring.yml", <<~YAML)
         production:
           computed_class:
             class: <%= x %>
@@ -973,7 +1076,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
             command: <%= y %>
             schedule: every day
       YAML
-      write("config/sidekiq.yml", <<~YAML)
+      write_file(tmpdir, "config/sidekiq.yml", <<~YAML)
         :scheduler:
           :schedule:
             NightlyJob:
@@ -988,7 +1091,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads a computed GoodJob cron schedule as computed, not as a marker" do
-      write("config/initializers/good_job.rb", <<~RUBY)
+      write_file(tmpdir, "config/initializers/good_job.rb", <<~RUBY)
         Rails.application.configure do
           config.good_job.cron = { nightly: { cron: ENV.fetch("NIGHTLY_CRON"), class: "NightlyJob" } }
         end
@@ -999,7 +1102,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads GoodJob cron merged in with merge!, a class given as X.name" do
-      write("config/initializers/cronjobs.rb", <<~RUBY)
+      write_file(tmpdir, "config/initializers/cronjobs.rb", <<~RUBY)
         Rails.application.config.after_initialize do
           Rails.application.config.good_job.cron.merge!(
             { "NightlyJob": { cron: "15 1 * * *", class: NightlyJob.name } }
@@ -1010,14 +1113,14 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads GoodJob cron from an initializer in a subdirectory" do
-      write("config/initializers/good_job/cron.rb", "Rails.application.configure { config.good_job.cron = { cleanup: { cron: \"0 * * * *\", class: \"CleanupJob\" } } }\n")
+      write_file(tmpdir, "config/initializers/good_job/cron.rb", "Rails.application.configure { config.good_job.cron = { cleanup: { cron: \"0 * * * *\", class: \"CleanupJob\" } } }\n")
       expect(text_for(job: "CleanupJob")).to include("**Schedule:** 0 * * * * (from config/initializers/good_job/cron.rb)")
     end
 
     it "drops the cron an initializer's assignment replaces, and keeps what merge! adds" do
-      %w[WeeklyJob DailyJob].each { |name| write("app/jobs/#{name.underscore}.rb", "class #{name} < ApplicationJob\n  def perform; end\nend\n") }
-      write("config/application.rb", "config.good_job.cron = { nightly: { cron: \"0 3 * * *\", class: \"NightlyJob\" } }\n")
-      write("config/initializers/good_job.rb", <<~RUBY)
+      %w[WeeklyJob DailyJob].each { |name| write_file(tmpdir, "app/jobs/#{name.underscore}.rb", "class #{name} < ApplicationJob\n  def perform; end\nend\n") }
+      write_file(tmpdir, "config/application.rb", "config.good_job.cron = { nightly: { cron: \"0 3 * * *\", class: \"NightlyJob\" } }\n")
+      write_file(tmpdir, "config/initializers/good_job.rb", <<~RUBY)
         Rails.application.configure do
           config.good_job.cron = { weekly: { cron: "0 4 * * 0", class: "WeeklyJob" } }
         end
@@ -1029,14 +1132,14 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "reads a GoodJob cron held in a constant as no schedule" do
-      write("config/initializers/good_job.rb", "Rails.application.configure { config.good_job.cron = CRON }\n")
+      write_file(tmpdir, "config/initializers/good_job.rb", "Rails.application.configure { config.good_job.cron = CRON }\n")
       expect(text_for(job: "NightlyJob")).not_to include("**Schedule:**")
     end
 
     it "reads a malformed schedule file as no schedule" do
-      write("config/recurring.yml", "production: [unclosed\n")
-      write("config/schedule.yml", "--- just a string\n")
-      write("config/schedule.rb", "every do\n")
+      write_file(tmpdir, "config/recurring.yml", "production: [unclosed\n")
+      write_file(tmpdir, "config/schedule.yml", "--- just a string\n")
+      write_file(tmpdir, "config/schedule.rb", "every do\n")
       expect(text_for(job: "CleanupJob")).not_to include("**Schedule:**")
     end
   end
@@ -1058,8 +1161,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       RUBY
 
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1068,7 +1170,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       text = described_class.call(job: "InvoiceJob").content.first[:text]
       expect(text).to include("# InvoiceJob")
       expect(text).to include("**File:** `packs/billing/app/jobs/invoice_job.rb`")
-      expect(text).to include("billing")
+      expect(text).to include("**Queue:** `billing`")
     end
 
     it "names a pack service among the enqueuers" do
@@ -1143,8 +1245,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1165,16 +1266,14 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
 
     it "reads a Resque queue a class method returns" do
       File.write(File.join(tmpdir, "app", "jobs", "export_job.rb"), "class ExportJob\n  def self.queue\n    :exports\n  end\n  def self.perform(id); end\nend\n")
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       expect(described_class.call(job: "ExportJob").content.first[:text]).to include("**Queue:** `exports`")
     end
 
     it "reads a Resque @queue over a def self.queue, the way Resque asks for it" do
       File.write(File.join(tmpdir, "app", "jobs", "export_job.rb"), "class ExportJob\n  @queue = :exports\n  def self.queue\n    @queue\n  end\n  def self.perform(id); end\nend\n")
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       expect(described_class.call(job: "ExportJob").content.first[:text]).to include("**Queue:** `exports`")
     end
@@ -1201,8 +1300,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1217,8 +1315,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
 
     it "does not take run as the entry point of an ActiveJob job" do
       File.write(File.join(tmpdir, "app", "jobs", "sync_job.rb"), "class SyncJob < ApplicationJob\n  def run(step)\n    return if step.nil?\n  end\nend\n")
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       expect(described_class.call(job: "SyncJob").content.first[:text]).not_to include("run(step)", "Guard")
       expect(described_class.call(job: "MailJob").content.first[:text]).to include("**Perform:** `run(account_id)`")
@@ -1255,8 +1352,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1285,7 +1381,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       RUBY
 
       text = described_class.call(job: "ActivityPub::SyncJob").content.first[:text]
-      enqueuers = text[/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
+      enqueuers = enqueued_by(text)
 
       expect(enqueuers).to include("app/services/delayed.rb")
       expect(enqueuers).to include("app/services/scheduled.rb")
@@ -1307,7 +1403,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       RUBY
 
       text = described_class.call(job: "ActivityPub::SyncJob").content.first[:text]
-      enqueuers = text[/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
+      enqueuers = enqueued_by(text)
 
       expect(enqueuers).to include("app/services/bulk.rb")
       expect(enqueuers).to include("app/services/all_later.rb")
@@ -1333,7 +1429,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       File.write(File.join(tmpdir, "db", "seeds.rb"), "ActivityPub::SyncJob.perform_async(4)\n")
 
       text = described_class.call(job: "ActivityPub::SyncJob").content.first[:text]
-      enqueuers = text[/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
+      enqueuers = enqueued_by(text)
 
       expect(enqueuers).to include("lib/tasks/archived/backfill.rake", "bin/resync", "script/resync_all.rb", "db/seeds.rb")
     end
@@ -1349,7 +1445,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
 
       text = described_class.call(job: "ActivityPub::SyncJob").content.first[:text]
 
-      expect(text[/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s).to include("db/migrate/20230322131827_backfill.rb")
+      expect(enqueued_by(text)).to include("db/migrate/20230322131827_backfill.rb")
     end
 
     # The list stopped at twenty with no word that it had.
@@ -1360,7 +1456,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       end
 
       text = described_class.call(job: "ActivityPub::SyncJob").content.first[:text]
-      enqueuers = text[/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
+      enqueuers = enqueued_by(text)
 
       expect(enqueuers.lines.grep(/\A- /).size).to eq(20)
       expect(enqueuers).to match(/_\.\.\.and \d+ more\._/)
@@ -1368,7 +1464,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
 
     it "leaves out the job's own file and keeps a caller whose name contains the job's" do
       text = described_class.call(job: "ActivityPub::SyncJob").content.first[:text]
-      enqueuers = text[/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
+      enqueuers = enqueued_by(text)
 
       expect(enqueuers).to include("app/services/activity_pub_sync_job_helper.rb")
       expect(enqueuers).not_to include("app/workers/activitypub/sync_job.rb")
@@ -1406,15 +1502,10 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
-
-    def enqueuers_of(job)
-      described_class.call(job: job).content.first[:text][/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
-    end
 
     it "credits the namespaced job with the call its namespace resolves to" do
       expect(enqueuers_of("Admin::SyncJob")).to include("app/controllers/admin/reports_controller.rb")
@@ -1462,8 +1553,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
                  "module Tracker\n  class BaseJob\n    class NotifyJob < ActiveJob::Base\n      def perform; end\n    end\n  end\nend\n")
       File.write(File.join(tmpdir, "app", "jobs", "tracker", "daily_job.rb"),
                  "module Tracker\n  class DailyJob < BaseJob\n    def perform = NotifyJob.perform_later\n  end\nend\n")
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       expect(enqueuers_of("Tracker::BaseJob::NotifyJob")).to include("app/jobs/tracker/daily_job.rb")
       expect(enqueuers_of("NotifyJob")).not_to include("app/jobs/tracker/daily_job.rb")
@@ -1478,8 +1568,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       File.write(File.join(tmpdir, "app", "jobs", "tracker", "mid_job.rb"), "module Tracker\n  class MidJob < BaseJob\n  end\nend\n")
       File.write(File.join(tmpdir, "app", "jobs", "tracker", "daily_job.rb"),
                  "module Tracker\n  class DailyJob < MidJob\n    def perform = NotifyJob.perform_later\n  end\nend\n")
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       expect(enqueuers_of("Tracker::BaseJob::NotifyJob")).to include("app/jobs/tracker/daily_job.rb")
       expect(enqueuers_of("NotifyJob")).not_to include("app/jobs/tracker/daily_job.rb")
@@ -1525,8 +1614,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1609,15 +1697,10 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
-
-    def enqueuers_of(job)
-      described_class.call(job: job).content.first[:text][/## Enqueued By\n(.*?)(\n\n|\z)/m, 1].to_s
-    end
 
     it "lists a caller that names the job by the helper's symbol, before or after a delay" do
       enqueuers = enqueuers_of("Jobs::ProcessPost")
@@ -1674,8 +1757,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1715,8 +1797,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         end
       RUBY
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
     end
 
     after { FileUtils.remove_entry(tmpdir) }
@@ -1799,8 +1880,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           def perform(id); end
         end
       RUBY
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       text = described_class.call.content.first[:text]
 
@@ -1820,8 +1900,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           def perform(id); end
         end
       RUBY
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       text = described_class.call.content.first[:text]
 
@@ -1849,8 +1928,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           def perform(id); end
         end
       RUBY
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       text = described_class.call(job: "Billing::Invoices::BaseWorker").content.first[:text]
 
@@ -1878,8 +1956,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           def perform(id); end
         end
       RUBY
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       text = described_class.call(job: "Billing::Invoices::BaseWorker").content.first[:text]
 
@@ -1888,7 +1965,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       expect(text).to include("**Inherited by (1):** Billing::Invoices::ArchiveWorker")
     end
 
-    # A Fasp::BaseWorker declares the queue every Fasp worker runs on,
+    # A base worker declares the queue every worker below it runs on,
     # and its own page left it out: the file, "not counted as a job", nothing
     # it declares.
     it "shows what a base declares for the jobs that inherit it" do
@@ -1896,7 +1973,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
         class Billing::Invoices::BaseWorker
           include Sidekiq::Worker
 
-          sidekiq_options queue: 'fasp', retry: 3
+          sidekiq_options queue: 'invoices', retry: 3
           retry_on Net::OpenTimeout, attempts: 2
 
           private
@@ -1909,13 +1986,12 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           def perform(id); end
         end
       RUBY
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       text = described_class.call(job: "Billing::Invoices::BaseWorker").content.first[:text]
 
-      expect(text).to include("**Queue:** `fasp`")
-      expect(text).to include("**Options:** queue: fasp, retry: 3")
+      expect(text).to include("**Queue:** `invoices`")
+      expect(text).to include("**Options:** queue: invoices, retry: 3")
       expect(text).to include("- retry_on Net::OpenTimeout, attempts: 2")
       expect(text).to include("- sidekiq retry: 3")
     end
@@ -1965,8 +2041,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
           def perform(id); end
         end
       RUBY
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
+      stub_static_jobs(tmpdir)
 
       text = described_class.call(job: "Billing::Invoices::QuietWorker").content.first[:text]
 
@@ -1975,9 +2050,8 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
   end
 
-  # A scheduled enqueue and the app's own helper enqueue as surely as
-  # perform_later does, and a comment naming one does not.
-  # The job and service tools list one body's effects alike.
+  # The job and service tools list one body's effects alike. Which calls
+  # count as a job enqueue is pinned in introspectors/side_effects_spec.rb.
   describe "the side effects of a body" do
     let(:tmpdir) { Dir.mktmpdir }
 
@@ -2017,17 +2091,16 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
     end
 
     it "is listed with its queue and perform in the static tier" do
-      text = job_text(RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call)
+      text = job_text(static_jobs(tmpdir))
 
-      expect(text).to include("sync").and include("perform(id)")
+      expect(text).to include("**Queue:** `sync`").and include("perform(id)")
       expect(text).not_to include("Class.new")
     end
 
     it "is listed, not the error class written before it, when the file pairs the two" do
       File.write(File.join(tmpdir, "app/jobs/export_job.rb"),
                  "class ExportError < StandardError; end\n\nExportJob = Class.new(ApplicationJob) do\n  queue_as :exports\n\n  def perform; end\nend\n")
-      jobs = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: jobs)
+      stub_static_jobs(tmpdir)
 
       expect(described_class.call(job: "ExportJob").content.first[:text]).to include("exports")
       expect(described_class.call.content.first[:text]).not_to include("ExportError")
@@ -2038,7 +2111,7 @@ RSpec.describe RailsAiContext::Tools::GetJobPattern do
       load File.join(tmpdir, "app/jobs/sync_job.rb")
       text = job_text(RailsAiContext::Introspectors::JobIntrospector.new(Rails.application).call)
 
-      expect(text).to include("sync").and include("perform(id)")
+      expect(text).to include("**Queue:** `sync`").and include("perform(id)")
     ensure
       Object.send(:remove_const, :SyncJob) if Object.const_defined?(:SyncJob, false)
     end

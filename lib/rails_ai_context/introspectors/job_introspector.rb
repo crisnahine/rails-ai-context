@@ -123,7 +123,6 @@ module RailsAiContext
       # What a base declares is what every job inheriting it runs with, such as the queue
       # all its workers use.
       def base_record(name, candidate)
-        macros = candidate.ast[:macros]
         declares = candidate_body(name).select { |m| JOB_BASE_DECLARATIONS.include?(m[:macro]) }
                          .sort_by { |m| m[:offset] }.map { |m| written(candidate.source, m) }
         heirs = job_candidates.keys.select { |other| other != name && chain_of(other).include?(name) }
@@ -162,23 +161,35 @@ module RailsAiContext
         @declared[name] ||= begin
           candidate = job_candidates[name]
           root = app.root.to_s
-          lookup = ->(constant) { (key = candidate_names[constant]) && File.join(root, job_candidates[key].file) }
           # Each class on the chain is a candidate whose walk is already done.
           read = ->(_path, _source, constant) { (key = candidate_names[constant]) && job_candidates[key].ast }
           # The chain kind detection reads, so a job's kind and its chain never disagree.
           bases = chain_of(name).drop(1).map { |base| [ job_candidates[base].declared, File.join(root, job_candidates[base].file) ] }
-          ClassDeclarations.for(candidate.declared, lookup: lookup, keys: %i[macros], listeners: CHAIN_LISTENERS, root: root, read: read,
+          ClassDeclarations.for(candidate.declared, keys: %i[macros], listeners: CHAIN_LISTENERS, root: root, read: read,
                                                     source: candidate.source, file: File.join(root, candidate.file), cache: (@chain_walks ||= {}), bases: bases)
         end
       end
 
       # ActiveJob appends each class's handlers after its superclass's; Sidekiq's retry setting and
       # backoff are the nearest class's, so only the last of each is listed.
-      def retries(name)
+      def retry_hits(name)
         macros = Array(declared(name).declarations[:macros]).select { |m| RetryPolicy::MACROS.include?(m[:macro]) }
         setting = ->(m) { m[:macro] == :sidekiq_options ? (:sidekiq_retry if (m[:option_nodes] || {})[:retry]) : (m[:macro] if RetryPolicy::BLOCK_MACROS.include?(m[:macro])) }
         last = macros.each_with_index.to_h { |m, index| [ setting.call(m), index ] }
-        RetryPolicy.entries(macros.each_with_index.select { |m, index| (key = setting.call(m)).nil? || last[key] == index }.map(&:first))
+        macros.each_with_index.select { |m, index| (key = setting.call(m)).nil? || last[key] == index }.map(&:first)
+      end
+
+      def retries(name)
+        RetryPolicy.entries(retry_hits(name))
+      end
+
+      # A listing row names a retry block and leaves its body to the job's page,
+      # so the short form rides the record when it differs.
+      def retry_fields(name)
+        hits = retry_hits(name)
+        entries = RetryPolicy.entries(hits)
+        labels = RetryPolicy.labels(hits)
+        { retries: entries.presence, retry_labels: (labels unless labels == entries) }.compact
       end
 
       # The `self.queue_name_prefix =` in effect where the class at `depth` of the chain first calls queue_as,
@@ -247,7 +258,7 @@ module RailsAiContext
       PROC_LITERAL = /\A(?:->|(?:lambda|proc|Proc\.new)(?![\w.]))/
 
       QUEUE_AS_LISTENERS = {
-        macros: -> { Listeners::GenericMacroListener.new(*JOB_MACROS, block_source: [ :queue_as, :queue_with_priority, *RetryPolicy::BLOCK_MACROS ],
+        macros: -> { Listeners::GenericMacroListener.new(*JOB_MACROS, block_source: [ :queue_as, :queue_with_priority, *RetryPolicy::BLOCK_SOURCE ],
                                                                      call_source: JOB_CALLBACKS, hook_receiver: true) },
         procs:  Listeners::ProcLiteralListener,
         queue_assignments: Listeners::QueueAssignmentListener
@@ -317,7 +328,7 @@ module RailsAiContext
       def queue_setting(key, hit)
         literal = hit[:literal]
         text = literal ? hit[:value].to_s : "`#{hit[:source]}`"
-        note = if hit[:condition] then "#{key} set only when `#{hit[:condition]}`"
+        note = if hit[:condition] then "#{key} set only `#{hit[:condition]}`"
         elsif !literal then "computed"
         end
         { text: text, note: note }
@@ -361,7 +372,8 @@ module RailsAiContext
       end
 
       # Marked abstract, or the entry it actually runs only raises: `perform`, and `execute` too when `perform` delegates
-      # to it or is missing. NotImplementedError makes a raise abstract alone, any other raise does once a subclass exists.
+      # to it or is missing; `run` for a Que job. NotImplementedError makes a raise abstract alone, any other raise does
+      # once a subclass exists.
       def abstract_job?(name)
         (@abstract_jobs ||= {}).fetch(name) do
           candidate = job_candidates[name]
@@ -371,6 +383,11 @@ module RailsAiContext
 
       def runs_abstract_entry?(name)
         subclassed = inherited_names.include?(name)
+        if !active_job?(name) && que_job?(name)
+          run = nearest_entry(name, "run")
+          return run.nil? ? false : only_raises?(run, subclassed)
+        end
+
         perform = nearest_entry(name, "perform")
         return only_raises?(perform, subclassed) if perform && !calls_execute?(perform)
 
@@ -544,14 +561,12 @@ module RailsAiContext
           perform_method = ActionResolver.entry_point(ast[:methods], names: que ? ActionResolver::QUE_ENTRY_POINTS : ActionResolver::ENTRY_POINTS)
           perform_signature = ActionResolver.parameter_list(perform_method) if perform_method && perform_method[:params]&.any?
 
-          retries = retries(name)
-
           job = { name: name, file: candidate.file }
           job[:active_job] = true if active
           job[:unknown_base] = true if unknown_base
           job[:que] = true if que
           job[:queue] = queue if queue
-          job[:retries] = retries if retries.any?
+          job.merge!(retry_fields(name))
           job[:perform_signature] = perform_signature if perform_signature
           job[:entry_point] = perform_method[:name] if perform_method && perform_method[:name] != "perform"
           job.merge!(run_settings(name))
@@ -638,7 +653,6 @@ module RailsAiContext
           entry = ActionResolver.entry_point(ast[:methods])
           # Everything a listing prints about a worker rides the record: the
           # tool holds the name and no source.
-          retries = retries(name)
           calls = SourceCalls.calls_from(ast[:calls], own: name)
 
           {
@@ -650,9 +664,8 @@ module RailsAiContext
             throttle: throttle && throttle_summary(throttle),
             entry_point: entry && entry[:name] != "perform" ? entry[:name] : nil,
             perform_signature: entry && entry[:params]&.any? ? ActionResolver.parameter_list(entry) : nil,
-            retries: retries.any? ? retries : nil,
             calls: calls.any? ? calls : nil
-          }.compact
+          }.merge(retry_fields(name)).compact
         end.sort_by { |w| w[:name] }
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "extract_workers")
@@ -805,15 +818,18 @@ module RailsAiContext
 
       # Read as YAML so a path in a comment is no queue. Sidekiq's keys may be symbols or
       # sit under an env section, and a queue may carry a weight (`[critical, 2]`).
+      # A value ERB computes is not known from source: no number for it, and a mark for a queue.
       def extract_sidekiq_config
         data = sidekiq_yml or return nil
 
         config = {}
         concurrency = sidekiq_value(data, "concurrency")
-        config[:concurrency] = concurrency.to_i if concurrency
+        config[:concurrency] = concurrency.to_i if concurrency && !ConfigYaml.marked?(concurrency.to_s)
         queues = Array(sidekiq_value(data, "queues"))
           .filter_map { |entry| (entry.is_a?(Array) ? entry.first : entry).to_s.presence }.uniq
-        config[:queues] = queues if queues.any?
+        computed, named = queues.partition { |queue| ConfigYaml.marked?(queue) }
+        config[:queues] = named if named.any?
+        config[:queues_computed] = true if computed.any?
         config.empty? ? nil : config
       rescue => e
         RailsAiContext.debug_fail(e, nil, label: "extract_sidekiq_config")
@@ -849,23 +865,18 @@ module RailsAiContext
         adapters.any? ? adapters.include?("solid_queue") : GemfileGems.names(app.root).include?("solid_queue")
       end
 
+      # Keys come back as strings whether the file writes `production:` or `:production:`,
+      # as Sidekiq symbolizes them all.
       def sidekiq_yml
-        path = File.join(app.root, "config", "sidekiq.yml")
-        return nil unless File.exist?(path)
-
-        content = RailsAiContext::SafeFile.read(path) or return nil
-        data = YAML.safe_load(RailsAiContext::ErbSource.without_tags(content),
-                              aliases: true, permitted_classes: [ Symbol ])
+        data = ConfigYaml.read(app.root, "config/sidekiq.yml", label: "Sidekiq", marker: ConfigYaml::ERB_OUTPUT)
         data.is_a?(Hash) ? data : nil
-      rescue StandardError, ScriptError => e
-        RailsAiContext.debug_fail(e, nil, label: "sidekiq_yml")
       end
 
       # This environment's section, then the top level, then any other environment: a
       # queue list under `production:` alone is still what the app runs.
       def sidekiq_value(data, key)
         sections = [ data[RailsAiContext.environment_name], data ] + data.values
-        sections.filter_map { |section| section[key] || section[key.to_sym] if section.is_a?(Hash) }.first
+        sections.filter_map { |section| section[key] if section.is_a?(Hash) }.first
       end
 
       # The listing and the bases it leaves out, from one walk.
@@ -1088,23 +1099,14 @@ module RailsAiContext
 
       # welcome.html.erb and welcome.text.erb are one action in two formats; a partial is no action.
       def mailer_templates(name)
+        locales = -> { I18nIntrospector.available_locales(app) }
         dir = File.join(app.root.to_s, "app/views", name.underscore)
         PathResolver.glob(dir, "*").select { |path| File.file?(path) }.each_with_object({}) do |path, found|
-          action, *middle, handler = File.basename(path).split(".")
+          action, *, handler = File.basename(path).split(".")
           next if action.start_with?("_") || handler.nil?
 
-          (found[action] ||= []) << (template_format(middle) || "any format")
+          (found[action] ||= []) << (ViewFile.format_of(path, locales) || "any format")
         end.transform_values { |formats| formats.uniq.sort }.sort.to_h
-      end
-
-      # action.locale.format+variant.handler: the format is the last part, and a lone
-      # part that reads as a locale and names no format is the locale.
-      def template_format(middle)
-        format = middle.last&.sub(/\+.*\z/, "")
-        return nil if format.blank?
-        return nil if middle.one? && format.match?(ViewFile::LOCALE) && !ViewFile::FORMAT_EXTENSIONS.include?(format)
-
-        format
       end
 
       DEFAULT_MAILER_PREVIEW_DIRS = %w[test/mailers/previews spec/mailers/previews].freeze
@@ -1500,7 +1502,7 @@ module RailsAiContext
           {
             name:           channel.name,
             file:           file,
-            stream_methods: channel.instance_methods(false)
+            stream_methods: (channel.instance_methods(false) + channel.private_instance_methods(false))
               .select { |m| m.to_s.start_with?("stream_") || m == :subscribed }
               .map(&:to_s),
             identified_by:  extract_identified_by(macros),
@@ -1569,7 +1571,7 @@ module RailsAiContext
 
       # RPC actions = public instance methods that aren't lifecycle hooks or stream helpers.
       def extract_channel_actions(channel)
-        actions = channel.instance_methods(false).reject do |m|
+        actions = channel.public_instance_methods(false).reject do |m|
           CHANNEL_LIFECYCLE.include?(m.to_s) || m.to_s.start_with?("stream_")
         end
         actions.empty? ? nil : actions.map(&:to_s).sort

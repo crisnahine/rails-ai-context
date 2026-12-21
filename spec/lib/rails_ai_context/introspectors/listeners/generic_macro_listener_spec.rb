@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::GenericMacroListener do
   it "detects specified macro calls" do
@@ -56,6 +55,21 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::GenericMacroListener do
     expect(results.size).to eq(1)
   end
 
+  it "counts base.macro in a mixin's included hook with hook_receiver, and any receiver with any_receiver" do
+    source = "module M; def self.included(base); base.devise :a; end; end\nOther.devise :b\n"
+
+    expect(parse_and_dispatch(source, :devise, hook_receiver: true).map { |r| r[:args] }).to eq([ [ :a ] ])
+    expect(parse_and_dispatch(source, :devise, any_receiver: true).map { |r| r[:args] }).to eq([ [ :a ], [ :b ] ])
+  end
+
+  # A contributor reads the docs row to pick the keyword; naming the wide one
+  # for the hook case reads every x.devise on any object as the class's own.
+  it "is documented with hook_receiver as the keyword for a mixin's base.macro" do
+    row = File.read(File.expand_path("../../../../../docs/INTROSPECTORS.md", __dir__))[/^\| GenericMacroListener \|.*$/]
+
+    expect(row).to include("`hook_receiver: true` also counts `base.macro`")
+  end
+
   it "ignores calls with non-self receivers" do
     results = parse_and_dispatch("other.before_action :auth", :before_action)
     expect(results).to be_empty
@@ -108,5 +122,11 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::GenericMacroListener do
 
     expect(result[:devise].size).to eq(1)
     expect(result[:devise].first[:args]).to eq([ :confirmable, :registerable ])
+  end
+
+  it "extracts a string arg as a symbol (gem \"rails\" style)" do
+    results = parse_and_dispatch('gem "rails"', :gem)
+    expect(results.size).to eq(1)
+    expect(results.first[:args]).to eq([ :rails ])
   end
 end

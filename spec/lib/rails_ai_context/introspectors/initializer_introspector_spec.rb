@@ -62,10 +62,6 @@ RSpec.describe RailsAiContext::Introspectors::InitializerIntrospector do
       expect(sources).to include(a_string_starting_with("#{File.basename(railties)}/"))
     end
 
-    it "lists application initializer files from config/initializers/" do
-      expect(result[:application_initializers]).to be_an(Array)
-    end
-
     it "lists an initializer in a subdirectory of config/initializers" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "config", "initializers", "i18n"))
@@ -78,8 +74,18 @@ RSpec.describe RailsAiContext::Introspectors::InitializerIntrospector do
       end
     end
 
-    it "does not raise on a fresh Rails app" do
-      expect(result).not_to have_key(:error)
+    it "reads each initializer file once" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
+        path = File.join(dir, "config", "initializers", "once.rb")
+        File.write(path, "Rails.application.config.x = 1\n")
+        app = double(root: Pathname.new(dir), initializers: [])
+        allow(File).to receive(:read).and_call_original
+
+        described_class.new(app).call
+
+        expect(File).to have_received(:read).with(path, any_args).once
+      end
     end
 
     context "when Rails.application doesn't expose initializers" do

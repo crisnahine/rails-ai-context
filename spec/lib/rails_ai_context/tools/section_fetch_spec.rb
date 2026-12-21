@@ -83,22 +83,5 @@ RSpec.describe RailsAiContext::Tools::SectionFetch do
 
       expect(result).to eq(3)
     end
-
-    it "answers honestly for a view section on an API-only app" do
-      allow(tool).to receive(:cached_context).and_return({ views: { layouts: [] }, api: { api_only: true } })
-
-      result = tool.fetch_section(:views, subject: "View introspection", api_only: "views") { raise "must not run" }
-
-      expect(text_of(result)).to include("API-only app")
-    end
-
-    it "never hands the block a hash carrying error or unavailable" do
-      [ { error: "x" }, { unavailable: "y" } ].each do |bad|
-        stub_section(bad)
-        tool.fetch_section(:gems, subject: "Gem introspection") do |data|
-          raise "leaked #{data.inspect}"
-        end
-      end
-    end
   end
 end

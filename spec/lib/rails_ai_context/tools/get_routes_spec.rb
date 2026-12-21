@@ -117,38 +117,6 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
       expect(paged).not_to include("`/posts` → index")
     end
 
-    it "passes a glob segment to the helper, since Rails requires it" do
-      allow(described_class).to receive(:cached_context).and_return({
-        routes: { total_routes: 1, api_namespaces: [],
-                  by_controller: { "pages" => [ { verb: "GET", path: "/docs/*section", action: "doc", name: "doc" } ] } }
-      })
-
-      text = described_class.call(controller: "pages").content.first[:text]
-
-      expect(text).to include("`GET` `/docs/*section` → doc `doc_path(:section)` [section]")
-    end
-
-    it "folds three or more namespace siblings with one verb pattern into one summary line" do
-      pair = ->(c) { [ { verb: "GET", path: "/#{c}", action: "index" }, { verb: "POST", path: "/#{c}", action: "create" } ] }
-      allow(described_class).to receive(:cached_context).and_return({
-        routes: { total_routes: 11, api_namespaces: [], by_controller: {
-          "api/c1" => pair.("api/c1"), "api/c3" => pair.("api/c3"), "api/c2" => pair.("api/c2"),
-          "api/c4" => [ { verb: "GET", path: "/api/c4", action: "index" } ],
-          "admin/a" => pair.("admin/a"), "admin/b" => pair.("admin/b"), "posts" => pair.("posts")
-        } }
-      })
-
-      lines = described_class.call(detail: "summary").content.first[:text].lines.map(&:chomp).grep(/\A- \*\*/)
-
-      expect(lines).to eq([
-        "- **admin/a** - 2 routes (1 GET, 1 POST)",
-        "- **admin/b** - 2 routes (1 GET, 1 POST)",
-        "- **api/*** (c1, c2, c3) - 2 routes each (1 GET, 1 POST)",
-        "- **api/c4** - 1 route (1 GET)",
-        "- **posts** - 2 routes (1 GET, 1 POST)"
-      ])
-    end
-
     it "names the other paths an engine group is mounted at" do
       groups = engine_routes.map { |g| g.merge(also_mounted_at: [ "/shop2" ]) }
       allow(described_class).to receive(:cached_context).and_return({
@@ -361,6 +329,11 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
       expect(text).to include("users")
       expect(text).not_to include("active_storage")
     end
+
+    it "names each route's helper, as the description says the default detail does" do
+      expect(described_class.description_value).to include("default detail names each route's helper")
+      expect(described_class.call.content.first[:text]).to include("`posts_path`")
+    end
   end
 
   describe ".call with app_only:false" do
@@ -396,6 +369,14 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
       text = result.content.first[:text]
       first_controller = text[/^## (.+)$/, 1]
       expect(RailsAiContext::Tools::GetRoutes.framework_controller?(first_controller)).to be(false)
+    end
+
+    it "lists the app's own routes before framework routes at full detail" do
+      result = described_class.call(app_only: false, detail: "full", limit: 1)
+      text = result.content.first[:text]
+      first_row = text.lines.find { |line| line.start_with?("| ") && !line.start_with?("| Verb") }
+      expect(first_row).to include("posts#")
+      expect(first_row).not_to include("active_storage/")
     end
   end
 
@@ -513,6 +494,19 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
     end
   end
 
+  describe "a route with a glob segment" do
+    it "passes a glob segment to the helper, since Rails requires it" do
+      allow(described_class).to receive(:cached_context).and_return({
+        routes: { total_routes: 1, api_namespaces: [],
+                  by_controller: { "pages" => [ { verb: "GET", path: "/docs/*section", action: "doc", name: "doc" } ] } }
+      })
+
+      text = described_class.call(controller: "pages").content.first[:text]
+
+      expect(text).to include("`GET` `/docs/*section` → doc `doc_path(:section)` [section]")
+    end
+  end
+
   describe "PUT/PATCH deduplication" do
     it "combines PUT and PATCH into a single entry" do
       result = described_class.call(controller: "posts", detail: "full")
@@ -545,8 +539,6 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
       expect(text).to include("posts")
     end
 
-    # All suffix, it normalizes to nothing, and nothing is a substring of
-    # every route key.
     # MCP clients send an empty string for an optional argument they leave
     # unset, which is no filter at all.
     it "reads a blank name as no filter" do
@@ -554,6 +546,8 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
         .to eq(described_class.call.content.first[:text])
     end
 
+    # All suffix, it normalizes to no segments, and no segments match no
+    # route key.
     it "answers no routes for a name that is only the controller suffix" do
       text = described_class.call(controller: "_controller").content.first[:text]
 
@@ -567,12 +561,14 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
       text = result.content.first[:text]
       # With a high offset, the table should be empty but header still present
       expect(text).to include("Routes")
+      expect(text.lines.grep(/\A- `/)).to be_empty
     end
 
     it "respects limit parameter for full detail" do
       result = described_class.call(detail: "full", limit: 1)
       text = result.content.first[:text]
       expect(text).to include("Routes Full Detail")
+      expect(text.lines.grep(/\A\| (?!Verb |-)/).size).to eq(1)
     end
   end
 
@@ -609,7 +605,23 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
       })
       result = described_class.call(detail: "summary")
       text = result.content.first[:text]
-      expect(text).to include("api/v1")
+      expect(text).to include("API namespaces: api/v1")
+    end
+
+    it "names the API namespaces in full detail too" do
+      allow(described_class).to receive(:cached_context).and_return({
+        routes: {
+          total_routes: 1,
+          by_controller: {
+            "api/v1/posts" => [
+              { verb: "GET", path: "/api/v1/posts", action: "index", name: "api_v1_posts" }
+            ]
+          },
+          api_namespaces: [ "api/v1" ]
+        }
+      })
+      text = described_class.call(detail: "full").content.first[:text]
+      expect(text).to include("API namespaces: api/v1")
     end
   end
 
@@ -641,6 +653,27 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
       expect(text).to include("**users**")
       expect(text).to include("3 routes")
       expect(text).to include("api/v1")
+    end
+
+    it "folds three or more namespace siblings with one verb pattern into one summary line" do
+      pair = ->(c) { [ { verb: "GET", path: "/#{c}", action: "index" }, { verb: "POST", path: "/#{c}", action: "create" } ] }
+      allow(described_class).to receive(:cached_context).and_return({
+        routes: { total_routes: 11, api_namespaces: [], by_controller: {
+          "api/c1" => pair.("api/c1"), "api/c3" => pair.("api/c3"), "api/c2" => pair.("api/c2"),
+          "api/c4" => [ { verb: "GET", path: "/api/c4", action: "index" } ],
+          "admin/a" => pair.("admin/a"), "admin/b" => pair.("admin/b"), "posts" => pair.("posts")
+        } }
+      })
+
+      lines = described_class.call(detail: "summary").content.first[:text].lines.map(&:chomp).grep(/\A- \*\*/)
+
+      expect(lines).to eq([
+        "- **admin/a** - 2 routes (1 GET, 1 POST)",
+        "- **admin/b** - 2 routes (1 GET, 1 POST)",
+        "- **api/*** (c1, c2, c3) - 2 routes each (1 GET, 1 POST)",
+        "- **api/c4** - 1 route (1 GET)",
+        "- **posts** - 2 routes (1 GET, 1 POST)"
+      ])
     end
   end
 
@@ -808,7 +841,29 @@ RSpec.describe RailsAiContext::Tools::GetRoutes do
         expect(filtered).not_to include("→ create")
         expect(whole).to include("# Routes (2 routes, 1 dynamic construct not expanded)")
         expect(versioned).to eq("No routes for 'api/v1/posts'. Controllers: posts. " \
-                                "1 dynamic construct not expanded, so a route for this controller may be missing from this table.")
+                                "1 dynamic construct not expanded and routes Rails' engines and gems draw at boot not read without booting, " \
+                                "so a route for this controller may be missing from this table.")
+      end
+    end
+  end
+
+  describe "a gem-drawn controller asked for by name, read statically" do
+    it "says the table holds no route Rails' engines and gems draw at boot" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config"))
+        File.write(File.join(dir, "config/routes.rb"), <<~RUBY)
+          Rails.application.routes.draw do
+            resources :posts, only: %i[index]
+          end
+        RUBY
+        routes = RailsAiContext::Introspectors::RouteIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
+        allow(described_class).to receive(:cached_context).and_return(routes: routes)
+
+        text = described_class.call(controller: "active_storage/blobs").content.first[:text]
+
+        expect(text).to eq("No routes for 'active_storage/blobs'. Controllers: posts. " \
+                           "Routes Rails' engines and gems draw at boot not read without booting, " \
+                           "so a route for this controller may be missing from this table.")
       end
     end
   end

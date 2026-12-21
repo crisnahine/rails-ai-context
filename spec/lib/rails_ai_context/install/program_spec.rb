@@ -29,6 +29,15 @@ RSpec.describe RailsAiContext::Install::Program do
     end
   end
 
+  # Turns the rails-ai-context plugin on in this user's own Claude Code settings.
+  def user_plugin
+    config = ENV.fetch("CLAUDE_CONFIG_DIR")
+    FileUtils.mkdir_p(File.join(config, "plugins"))
+    File.write(File.join(config, "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }))
+    File.write(File.join(config, "plugins", "installed_plugins.json"),
+               JSON.generate("version" => 2, "plugins" => { "rails-ai-context@rails-ai-context" => [ { "scope" => "user" } ] }))
+  end
+
   # The reason a config was left as it is goes where the install speaks,
   # not to a Rails log the person running it never reads.
   describe ".write_mcp_configs" do
@@ -58,6 +67,11 @@ RSpec.describe RailsAiContext::Install::Program do
       File.write(File.join(root, ".claude", "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }, **more))
     end
 
+    # A per-app server as init builds it for each app of a workspace.
+    def server(app)
+      RailsAiContext::McpConfigGenerator::Server.new(name: "rails-ai-context-#{app}", standalone: true, app_path: app)
+    end
+
     # Where Claude Code never ran, as on CI, the committed setting is the whole setup.
     def never_ran
       allow(ENV).to receive(:[]).and_call_original
@@ -68,14 +82,6 @@ RSpec.describe RailsAiContext::Install::Program do
       FileUtils.mkdir_p(File.join(root, "config"))
       File.write(File.join(root, "config", "application.rb"), "")
       File.realpath(root)
-    end
-
-    def user_plugin
-      config = ENV.fetch("CLAUDE_CONFIG_DIR")
-      FileUtils.mkdir_p(File.join(config, "plugins"))
-      File.write(File.join(config, "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }))
-      File.write(File.join(config, "plugins", "installed_plugins.json"),
-                 JSON.generate("version" => 2, "plugins" => { "rails-ai-context@rails-ai-context" => [ { "scope" => "user" } ] }))
     end
 
     after do
@@ -326,13 +332,12 @@ RSpec.describe RailsAiContext::Install::Program do
       never_ran
       Dir.mktmpdir do |root|
         commit_plugin(root)
-        server = ->(app) { RailsAiContext::McpConfigGenerator::Server.new(name: "rails-ai-context-#{app}", standalone: true, app_path: app) }
 
-        described_class.write_mcp_configs(surface_class.new, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server.("a") ])
+        described_class.write_mcp_configs(surface_class.new, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server("a") ])
         expect(File.exist?(File.join(root, ".mcp.json"))).to be(false)
 
         surface = surface_class.new
-        written = described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server.("a"), server.("b") ])
+        written = described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server("a"), server("b") ])
         expect(File.exist?(File.join(root, ".mcp.json"))).to be(false)
         expect(written).to include(held: %i[claude], plugin_off: false)
         expect(surface.text).to include("Claude Code: no server written into .mcp.json here: .claude/settings.json turns the rails-ai-context " \
@@ -345,11 +350,10 @@ RSpec.describe RailsAiContext::Install::Program do
       never_ran
       Dir.mktmpdir do |root|
         commit_plugin(root)
-        server = ->(app) { RailsAiContext::McpConfigGenerator::Server.new(name: "rails-ai-context-#{app}", standalone: true, app_path: app) }
         entry = ->(app) { { "command" => "rails-ai-context", "args" => [ "serve", "--app-path", app ] } }
         mcp_json = File.join(root, ".mcp.json")
         File.write(mcp_json, JSON.generate("mcpServers" => { "rails-ai-context-a" => entry.("a"), "rails-ai-context-b" => entry.("b"), "mine" => { "command" => "x" } }))
-        servers = [ server.("a"), server.("b") ]
+        servers = [ server("a"), server("b") ]
 
         surface = surface_class.new
         described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: servers)
@@ -369,7 +373,6 @@ RSpec.describe RailsAiContext::Install::Program do
       never_ran
       Dir.mktmpdir do |root|
         commit_plugin(root)
-        server = ->(app) { RailsAiContext::McpConfigGenerator::Server.new(name: "rails-ai-context-#{app}", standalone: true, app_path: app) }
         mcp_json = File.join(root, ".mcp.json")
         File.write(mcp_json, JSON.generate("mcpServers" => {
                                              "rails-ai-context-a" => { "command" => "rails-ai-context", "args" => %w[serve --app-path a] },
@@ -382,7 +385,7 @@ RSpec.describe RailsAiContext::Install::Program do
                                                                          "env" => { "RAILS_ENV" => "test" } },
                                              "mine" => { "command" => "x" }
                                            }))
-        servers = [ server.("a"), server.("b") ]
+        servers = [ server("a"), server("b") ]
 
         surface = surface_class.new
         described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: servers)
@@ -410,17 +413,16 @@ RSpec.describe RailsAiContext::Install::Program do
       never_ran
       Dir.mktmpdir do |root|
         commit_plugin(root)
-        server = ->(app) { RailsAiContext::McpConfigGenerator::Server.new(name: "rails-ai-context-#{app}", standalone: true, app_path: app) }
         mcp_json = File.join(root, ".mcp.json")
         commented = %({\n  // mine\n  "mcpServers": { "rails-ai-context-a": { "command": "rails-ai-context", "args": ["serve", "--app-path", "a"] } }\n}\n)
         File.write(mcp_json, commented)
         surface = surface_class.new
-        described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server.("a"), server.("b") ])
+        described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server("a"), server("b") ])
         expect(surface.text).to include("still holds `rails-ai-context-a`, which runs beside it: remove it from .mcp.json")
         expect(surface.text).not_to include("--prune")
         surface = surface_class.new
 
-        described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server.("a"), server.("b") ], prune: true)
+        described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server("a"), server("b") ], prune: true)
 
         expect(File.read(mcp_json)).to eq(commented)
         expect(surface.text).to include("Could not update .mcp.json: Claude Code cannot read it: it holds comments")
@@ -433,7 +435,7 @@ RSpec.describe RailsAiContext::Install::Program do
           File.symlink(shared, mcp_json)
           surface = surface_class.new
 
-          described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server.("a"), server.("b") ], prune: true)
+          described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server("a"), server("b") ], prune: true)
 
           expect(JSON.parse(File.read(shared))["mcpServers"].keys).to eq(%w[rails-ai-context-a])
           expect(surface.text).to include("Could not update .mcp.json:", "symlink")
@@ -447,10 +449,9 @@ RSpec.describe RailsAiContext::Install::Program do
       Dir.mktmpdir do |root|
         commit_plugin(root)
         File.write(File.join(root, ".claude", "settings.local.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => false }))
-        server = ->(app) { RailsAiContext::McpConfigGenerator::Server.new(name: "rails-ai-context-#{app}", standalone: true, app_path: app) }
         surface = surface_class.new
 
-        written = described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server.("a"), server.("b") ])
+        written = described_class.write_mcp_configs(surface, tools: %i[claude], tool_mode: :mcp, root: root, servers: [ server("a"), server("b") ])
 
         expect(written[:plugin_off]).to be(true)
         expect(surface.text).to include("turns the rails-ai-context plugin on, and your .claude/settings.local.json turns it off: " \
@@ -570,6 +571,16 @@ RSpec.describe RailsAiContext::Install::Program do
       surface = surface_class.new("n")
       described_class.cleanup_removed_tools(surface, previous: %i[claude cursor], selected: %i[claude], root: ".")
       expect(surface.text).to include("These AI tools were removed from your selection:")
+    end
+
+    it "says so when the answer names no tool listed, and keeps everything" do
+      expect(RailsAiContext::Install::Cleanup).not_to receive(:remove)
+
+      %w[yse 4].each do |answer|
+        surface = surface_class.new(answer)
+        described_class.cleanup_removed_tools(surface, previous: %i[claude cursor], selected: %i[claude], root: ".")
+        expect(surface.text).to end_with("\n#{answer.inspect} names no tool listed - keeping all their files.")
+      end
     end
 
     # The CLI surface prefixes every :warn line with "Warning: ", so a line
@@ -911,8 +922,6 @@ RSpec.describe RailsAiContext::Install::Program do
       end
     end
 
-    # Only the `:json` context format writes .ai-context.json, so an
-    # MCP-only app never produces one.
     # The Codex config holds nothing machine-specific now, so the line an earlier release added stops keeping it out of commits.
     it "takes out the Codex config's line an earlier release added, and keeps the rest" do
       Dir.mktmpdir do |root|
@@ -926,6 +935,21 @@ RSpec.describe RailsAiContext::Install::Program do
       end
     end
 
+    it "names the retired line, not the JSON cache, when taking it out could not be written" do
+      Dir.mktmpdir do |root|
+        File.write(File.join(root, ".gitignore"), "log/\n\n# rails-ai-context (embeds this machine's Ruby PATH/GEM_HOME - do not share)\n.codex/config.toml\n")
+        allow(RailsAiContext::SafeFile).to receive(:atomic_write).and_raise(Errno::EACCES)
+        allow(RailsAiContext).to receive(:log_warn)
+
+        surface = surface_class.new
+        described_class.mark_gitignore(surface, root: root, context_files: false)
+
+        expect(surface.lines).to eq([ [ :warn, "Could not update .gitignore - take out .codex/config.toml by hand" ] ])
+      end
+    end
+
+    # Only the `:json` context format writes .ai-context.json, so an
+    # MCP-only app never produces one.
     it "leaves the JSON cache out when no context files are written" do
       Dir.mktmpdir do |root|
         File.write(File.join(root, ".gitignore"), "log/\n")
@@ -1043,6 +1067,11 @@ RSpec.describe RailsAiContext::Install::Program do
 
   # Each AI tool starts a project's MCP server only after a step in the tool.
   describe ".next_steps" do
+    after do
+      config = ENV.fetch("CLAUDE_CONFIG_DIR")
+      FileUtils.rm_rf([ File.join(config, "plugins"), File.join(config, "settings.json"), File.join(config, ".claude.json") ])
+    end
+
     it "names each selected tool's step, in the menu's order" do
       lines = described_class.next_steps(%i[codex claude])
 
@@ -1068,25 +1097,19 @@ RSpec.describe RailsAiContext::Install::Program do
 
     # The plugin serves a folder holding one app from a session started there, beside the server init writes.
     it "asks a user whose own settings run the plugin to turn a one-app folder's server off for themselves" do
-      config = ENV.fetch("CLAUDE_CONFIG_DIR")
       Dir.mktmpdir do |dir|
         ws = File.realpath(dir)
         app = File.join(ws, "shop")
         FileUtils.mkdir_p(File.join(app, "config"))
         File.write(File.join(app, "config", "application.rb"), "")
         File.write(File.join(ws, ".mcp.json"), JSON.generate("mcpServers" => { "rails-ai-context-shop" => { "command" => "rails-ai-context", "args" => %w[serve --app-path shop] } }))
-        FileUtils.mkdir_p(File.join(config, "plugins"))
-        File.write(File.join(config, "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }))
-        File.write(File.join(config, "plugins", "installed_plugins.json"),
-                   JSON.generate("version" => 2, "plugins" => { "rails-ai-context@rails-ai-context" => [ { "scope" => "user" } ] }))
+        user_plugin
 
         expect(described_class.next_steps(%i[claude], root: ws, app: app).first).to eq(
           "Claude Code: the rails-ai-context plugin already serves this app for you, so turn the .mcp.json server `rails-ai-context-shop` " \
           "off with /mcp in a session started here, or Claude Code lists every tool twice"
         )
       end
-    ensure
-      FileUtils.rm_rf([ File.join(config, "plugins"), File.join(config, "settings.json") ])
     end
 
     it "names the plugin as Claude Code's step where the app's committed settings turn it on" do
@@ -1103,17 +1126,13 @@ RSpec.describe RailsAiContext::Install::Program do
 
     # A server in the folder above is no entry of the app's own .mcp.json, which the step names.
     it "names only the app's own .mcp.json server, not one a folder above holds" do
-      config = ENV.fetch("CLAUDE_CONFIG_DIR")
       Dir.mktmpdir do |dir|
         up = File.realpath(dir)
         root = File.join(up, "shop")
         FileUtils.mkdir_p(File.join(root, "config"))
         File.write(File.join(root, "config", "application.rb"), "")
         File.write(File.join(up, ".mcp.json"), JSON.generate("mcpServers" => { "rails-ai-context-up" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
-        FileUtils.mkdir_p(File.join(config, "plugins"))
-        File.write(File.join(config, "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }))
-        File.write(File.join(config, "plugins", "installed_plugins.json"),
-                   JSON.generate("version" => 2, "plugins" => { "rails-ai-context@rails-ai-context" => [ { "scope" => "user" } ] }))
+        user_plugin
 
         expect(described_class.next_steps(%i[claude], root: root).first).to eq("Claude Code: the rails-ai-context plugin serves this app for you")
 
@@ -1123,14 +1142,10 @@ RSpec.describe RailsAiContext::Install::Program do
           "off with /mcp in a session started here, or Claude Code lists every tool twice"
         )
       end
-    ensure
-      FileUtils.rm_f(File.join(config, "settings.json"))
-      FileUtils.rm_rf(File.join(config, "plugins"))
     end
 
     # Sessions started in the app read its own .mcp.json, not the committed settings of the folder above it.
     it "takes Claude Code's step in the app where its own .mcp.json serves it below a folder that commits the plugin" do
-      config = ENV.fetch("CLAUDE_CONFIG_DIR")
       Dir.mktmpdir do |dir|
         ws = File.realpath(dir)
         app = File.join(ws, "shop")
@@ -1138,10 +1153,7 @@ RSpec.describe RailsAiContext::Install::Program do
         File.write(File.join(app, "config", "application.rb"), "")
         File.write(File.join(ws, ".claude", "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }))
         File.write(File.join(app, ".mcp.json"), JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
-        FileUtils.mkdir_p(File.join(config, "plugins"))
-        File.write(File.join(config, "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }))
-        File.write(File.join(config, "plugins", "installed_plugins.json"),
-                   JSON.generate("version" => 2, "plugins" => { "rails-ai-context@rails-ai-context" => [ { "scope" => "user" } ] }))
+        user_plugin
 
         expect(described_class.next_steps(%i[claude codex], root: ws, app: app)).to eq([
           "Claude Code: the rails-ai-context plugin already serves this app for you, so turn the .mcp.json server `rails-ai-context` " \
@@ -1150,9 +1162,6 @@ RSpec.describe RailsAiContext::Install::Program do
         ])
         expect(described_class.next_steps(%i[claude], root: ws, app: app, place: "in ws").first).to include("in a session started in ws/shop,")
       end
-    ensure
-      FileUtils.rm_f(File.join(config, "settings.json"))
-      FileUtils.rm_rf(File.join(config, "plugins"))
     end
 
     # The .mcp.json is the team's; the plugin is this user's own.
@@ -1163,10 +1172,7 @@ RSpec.describe RailsAiContext::Install::Program do
         FileUtils.mkdir_p(File.join(root, "config"))
         File.write(File.join(root, "config", "application.rb"), "")
         File.write(File.join(root, ".mcp.json"), JSON.generate("mcpServers" => { "rails-ai-context" => { "command" => "rails-ai-context", "args" => [ "serve" ] } }))
-        FileUtils.mkdir_p(File.join(config, "plugins"))
-        File.write(File.join(config, "settings.json"), JSON.generate("enabledPlugins" => { "rails-ai-context@rails-ai-context" => true }))
-        File.write(File.join(config, "plugins", "installed_plugins.json"),
-                   JSON.generate("version" => 2, "plugins" => { "rails-ai-context@rails-ai-context" => [ { "scope" => "user" } ] }))
+        user_plugin
 
         expect(described_class.next_steps(%i[claude], root: root, place: "in shop").first).to eq(
           "Claude Code: the rails-ai-context plugin already serves this app for you, so turn the .mcp.json server `rails-ai-context` " \
@@ -1177,9 +1183,6 @@ RSpec.describe RailsAiContext::Install::Program do
         # Off in /mcp, the doubled server is out of the way, and approving it again would bring it back.
         expect(described_class.next_steps(%i[claude], root: root).first).to eq("Claude Code: the rails-ai-context plugin serves this app for you")
       end
-    ensure
-      FileUtils.rm_f([ File.join(config, "settings.json"), File.join(config, ".claude.json") ])
-      FileUtils.rm_rf(File.join(config, "plugins"))
     end
   end
 
@@ -1241,6 +1244,29 @@ RSpec.describe RailsAiContext::Install::Program do
         described_class.remove_context_files(surface, %i[claude], root: root)
         expect(File.exist?(File.join(root, ".ai-context.json"))).to be(false)
       end
+    end
+
+    it "reports what it kept and could not remove in the words dropping a tool uses" do
+      skip "root removes any file" if Process.uid.zero?
+
+      reports = %i[remove_tools remove_context_files].map do |entry|
+        Dir.mktmpdir do |root|
+          rules = File.join(root, ".claude/rules")
+          FileUtils.mkdir_p(rules)
+          File.write(File.join(root, "CLAUDE.md"), "# My own notes\n")
+          File.write(File.join(rules, "rails-context.md"), "<!-- BEGIN rails-ai-context -->\nx\n<!-- END rails-ai-context -->\n")
+          File.chmod(0o555, rules)
+          surface = surface_class.new
+          entry == :remove_tools ? described_class.remove_tools(surface, %i[claude], selected: [], root: root) : described_class.remove_context_files(surface, %i[claude], root: root)
+          surface.lines
+        ensure
+          File.chmod(0o755, rules)
+        end
+      end
+
+      expect(reports.last).to include([ :muted, "  Kept CLAUDE.md (nothing in it was generated by rails-ai-context)" ],
+                                      [ :warn, "Could not remove .claude/rules/rails-context.md - check its permissions" ])
+      expect(reports.first).to include(*reports.last)
     end
 
     it "asks nothing when no generated file is there" do

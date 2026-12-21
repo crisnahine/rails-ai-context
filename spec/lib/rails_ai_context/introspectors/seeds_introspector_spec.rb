@@ -52,6 +52,51 @@ RSpec.describe RailsAiContext::Introspectors::SeedsIntrospector do
       expect(seeds[:loads_directory]).to be true
     end
 
+    it "takes no load, environment branch or order that only a comment names" do
+      File.write(File.join(@db_dir, "seeds.rb"), "# TODO: wrap in Rails.env.production? and load from Dir.glob(\"db/seeds/*.rb\")\n" \
+                                                 "# was: Dir[\"db/seeds/*.rb\"].sort.each { |f| load f }\nUser.create!(name: \"a\")\n")
+      seeds = result[:seeds_file]
+      expect(seeds.values_at(:environment_conditional, :loads_directory, :has_ordering)).to eq([ false, false, false ])
+      expect(seeds[:uses_create]).to be true
+    end
+
+    it "takes no load, environment branch or order that only a string names" do
+      File.write(File.join(@db_dir, "seeds.rb"), "puts \"Done loading seeds\"\nputs \"Run with Rails.env set, Dir.glob order\"\n" \
+                                                 "puts \"then load 'db/seeds/users_01.rb'\"\nUser.create!(name: \"a\")\n")
+      seeds = result[:seeds_file]
+      expect(seeds.values_at(:environment_conditional, :loads_directory, :has_ordering)).to eq([ false, false, false ])
+    end
+
+    it "reads a load and an order whose path is a string" do
+      File.write(File.join(@db_dir, "seeds.rb"), "load Rails.root.join(\"db/seeds/extra.rb\")\nload \"db/seeds/users_01.rb\"\n")
+      seeds = result[:seeds_file]
+      expect(seeds.values_at(:loads_directory, :has_ordering)).to eq([ true, true ])
+    end
+
+    it "reads a sorted directory load as ordered, whatever closes the glob's path" do
+      [ "Dir[Rails.root.join(\"db\", \"seeds\", \"*.rb\")].sort.each { |f| load f }",
+        "Dir[\"db/seeds/*.rb\"].sort.each { |f| load f }",
+        "Dir[File.join(__dir__, \"seeds\", \"*.rb\")].sort.each { |f| require f }",
+        "::Dir.glob(\"db/seeds/*.rb\").sort_by { |f| File.basename(f) }.each { |f| load f }" ].each do |line|
+        File.write(File.join(@db_dir, "seeds.rb"), "#{line}\n")
+        expect(described_class.new(app).call[:seeds_file].values_at(:loads_directory, :has_ordering)).to eq([ true, true ]), line
+      end
+      File.write(File.join(@db_dir, "seeds.rb"), "Dir[\"db/seeds/*.rb\"].each { |f| load f }\nnames = [\"b\", \"a\"].sort\n")
+      expect(result[:seeds_file].values_at(:loads_directory, :has_ordering)).to eq([ true, false ])
+    end
+
+    it "reads a seed file as ordered only when the sorted listing is the one a loop loads" do
+      { "Dir[Rails.root.join(\"db/seeds/*.rb\")].each { |f| load f }\nDir[\"public/images/*.png\"].sort.each { |p| Photo.create!(path: p) }\n" => false,
+        "Dir[\"db/seeds/*.rb\"].sort.each { |f| puts f }\n" => false,
+        "Dir[\"db/seeds/*.yml\"].sort.each { |f| load f }\n" => false,
+        "files = Dir[\"db/seeds/*.rb\"].sort\nfiles.each { |f| require f }\n" => true,
+        "Dir.glob(\"db/seeds/*.rb\").sort.each(&method(:load))\n" => true,
+        "Dir[\"db/seeds/*.rb\"].sort.each { load _1 }\n" => true }.each do |source, ordered|
+        File.write(File.join(@db_dir, "seeds.rb"), source)
+        expect(described_class.new(app).call[:seeds_file][:has_ordering]).to eq(ordered), source
+      end
+    end
+
     it "discovers seed files in db/seeds/" do
       expect(result[:seed_files].size).to eq(1)
       expect(result[:seed_files].first[:name]).to eq("categories")
@@ -65,6 +110,13 @@ RSpec.describe RailsAiContext::Introspectors::SeedsIntrospector do
 
     it "does not return an error" do
       expect(result[:error]).to be_nil
+    end
+
+    # SafeFile.read gives nil for a file over max_file_size; the file is still there.
+    it "reports a seeds.rb it cannot read as existing, with the reason" do
+      allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(10)
+
+      expect(result[:seeds_file]).to eq(exists: true, error: "unreadable or over max_file_size")
     end
 
     # Date, Time, Random and Set are Ruby classes, and Importer a plain object: none is a model.

@@ -46,33 +46,29 @@ RSpec.describe "full mode's root files" do
     )
   end
 
-  {
-    "the root file" => RailsAiContext::Serializers::RootFile
-  }.each do |file, serializer|
-    it "carries the protocol and the tools guide in #{file}" do
-      output = serializer.new(context).call
+  it "carries the protocol and the tools guide in the root file" do
+    output = RailsAiContext::Serializers::RootFile.new(context).call
 
-      expect(output).to include("Anti-Hallucination Protocol", "## Tools (#{RailsAiContext::Server.exposed_tools.size})",
-                                "### Step-by-step workflows", "rails_get_context(")
-    end
+    expect(output).to include("Anti-Hallucination Protocol", "## Tools (#{RailsAiContext::Server.exposed_tools.size})",
+                              "### Step-by-step workflows", "rails_get_context(")
+  end
 
-    it "leaves the protocol out of #{file} when anti_hallucination_rules is off" do
-      RailsAiContext.configuration.anti_hallucination_rules = false
+  it "leaves the protocol out of the root file when anti_hallucination_rules is off" do
+    RailsAiContext.configuration.anti_hallucination_rules = false
 
-      output = serializer.new(context).call
+    output = RailsAiContext::Serializers::RootFile.new(context).call
 
-      expect(output).not_to include("Anti-Hallucination Protocol")
-      expect(output).to include("## Tools (")
-    end
+    expect(output).not_to include("Anti-Hallucination Protocol")
+    expect(output).to include("## Tools (")
+  end
 
-    it "names commands in #{file} under tool_mode :cli" do
-      RailsAiContext.configuration.tool_mode = :cli
+  it "names commands in the root file under tool_mode :cli" do
+    RailsAiContext.configuration.tool_mode = :cli
 
-      output = serializer.new(context).call
+    output = RailsAiContext::Serializers::RootFile.new(context).call
 
-      expect(output).to include("rails 'ai:tool[context]'")
-      expect(output).not_to match(/`rails_get_\w+[`(]/)
-    end
+    expect(output).to include("rails 'ai:tool[context]'")
+    expect(output).not_to match(/`rails_get_\w+[`(]/)
   end
 
   describe "the dump" do

@@ -7,17 +7,29 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
   before { described_class.reset_cache! }
 
   describe ".call" do
+    # The description is what an agent reads to know what a review without
+    # warnings has checked: it names only warnings detect_warnings gives.
+    it "promises in its description only the warnings it gives" do
+      expect(described_class.description).to include("removed class macros", "changed controllers without test changes")
+      expect(described_class.description).not_to include("changed associations")
+      expect(described_class.description).not_to include("new routes without tests")
+    end
+
     it "returns an MCP::Tool::Response" do
       result = described_class.call
       expect(result).to be_a(MCP::Tool::Response)
     end
 
-    it "handles no changes gracefully" do
-      # Use a ref that matches HEAD exactly (no changes)
-      result = described_class.call(ref: "HEAD")
-      text = result.content.first[:text]
-      # Either shows changes or says no changes - both are valid
-      expect(text).to be_a(String)
+    it "says there are no changes when the working tree matches HEAD" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "Gemfile"), "a\n")
+        _, status = Open3.capture2e("sh", "-c", "git init -q && git add -A && " \
+                                    "git -c user.name=t -c user.email=t@t.t -c commit.gpgsign=false commit -q -m init", chdir: dir)
+        raise "git setup failed" unless status.success?
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
+
+        expect(described_class.call(ref: "HEAD").content.first[:text]).to eq("No changes found for ref 'HEAD'.")
+      end
     end
 
     it "classifies file types correctly" do
@@ -48,11 +60,6 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
         expect(described_class.send(:classify_file, path)).to eq(:other), path
       end
       expect(described_class.send(:classify_file, "app/models/concerns/taggable.rb")).to eq(:model)
-    end
-
-    it "detects missing index warnings in migration diffs" do
-      warnings = described_class.send(:detect_warnings, [], Rails.root.to_s, "HEAD")
-      expect(warnings).to be_an(Array)
     end
 
     # The routes block used to be dropped whenever the answer's prose held the
@@ -396,6 +403,39 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
         ])
       end
 
+      # Only top-level statements were read, so a key added inside a
+      # create_table or change_table block never warned.
+      it "reads the keys a create_table or change_table block adds on the block's table" do
+        write("db/migrate/20260101000000_create_orders.rb", <<~RUBY)
+          class CreateOrders < ActiveRecord::Migration[8.0]
+            def change
+              create_table :orders do |t|
+                t.bigint :user_id
+                t.references :coupon, index: false
+                t.references :shop
+                t.integer :tenant_id, index: true
+                t.column :region_id, :integer
+                t.string :commentable_type
+                t.bigint :commentable_id
+                t.index [:commentable_type, :commentable_id]
+                t.index :region_id
+              end
+              change_table "invoices" do |table|
+                table.integer :order_id
+              end
+            end
+          end
+        RUBY
+
+        warnings = described_class.call(ref: "HEAD").content.first[:text].lines.grep(/index\*\*:/).map(&:strip)
+
+        expect(warnings).to contain_exactly(
+          "- **Missing index**: `db/migrate/20260101000000_create_orders.rb` adds `user_id` without an index",
+          "- **Missing index**: `db/migrate/20260101000000_create_orders.rb` adds `order_id` without an index",
+          "- **Disabled index**: `db/migrate/20260101000000_create_orders.rb` adds reference `coupon` with `index: false`"
+        )
+      end
+
       describe "a removed class macro" do
         def warnings_after(old_body, new_body, path: "app/models/post.rb", new_path: path)
           write(path, old_body)
@@ -506,23 +546,18 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
         out
       end
 
-      def write(relative, body)
-        FileUtils.mkdir_p(File.dirname(File.join(@repo, relative)))
-        File.write(File.join(@repo, relative), body)
-      end
-
       around do |example|
         Dir.mktmpdir do |repo|
           @repo = repo
           git("init", "-q")
-          write("backend/app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
-          write("frontend/app.js", "console.log(1)\n")
+          write_file(@repo, "backend/app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
+          write_file(@repo, "frontend/app.js", "console.log(1)\n")
           git("add", "-A")
           git("commit", "-q", "-m", "init")
-          write("frontend/app.js", "console.log(2)\n")
+          write_file(@repo, "frontend/app.js", "console.log(2)\n")
           git("commit", "-q", "-am", "frontend")
-          write("backend/app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :name, presence: true\nend\n")
-          write("backend/db/migrate/20260101000000_add_color_to_widgets.rb", "class AddColorToWidgets < ActiveRecord::Migration[8.0]\nend\n")
+          write_file(@repo, "backend/app/models/widget.rb", "class Widget < ApplicationRecord\n  validates :name, presence: true\nend\n")
+          write_file(@repo, "backend/db/migrate/20260101000000_add_color_to_widgets.rb", "class AddColorToWidgets < ActiveRecord::Migration[8.0]\nend\n")
           example.run
         end
       end
@@ -547,9 +582,6 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
     end
 
-    # The diff was printed as git gave it, so a secret a change adds or takes
-    # out reached the caller whole, as every other tool's source does not, and
-    # a file on sensitive_patterns had its lines shown too.
     describe "the files filter" do
       def git(*args)
         out, status = Open3.capture2e("git", "-c", "user.name=t", "-c", "user.email=t@t.t", "-c", "commit.gpgsign=false",
@@ -559,19 +591,14 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
         out
       end
 
-      def write(relative, body)
-        FileUtils.mkdir_p(File.dirname(File.join(@dir, relative)))
-        File.write(File.join(@dir, relative), body)
-      end
-
       around do |example|
         Dir.mktmpdir do |dir|
           @dir = dir
           git("init", "-q")
-          %w[Gemfile Gemfile.lock app/models/user.rb app/models/user.rb.orig app/models/post.rb app/controllers/users_controller.rb].each { |path| write(path, "a\n") }
+          %w[Gemfile Gemfile.lock app/models/user.rb app/models/user.rb.orig app/models/post.rb app/controllers/users_controller.rb].each { |path| write_file(@dir, path, "a\n") }
           git("add", "-A")
           git("commit", "-q", "-m", "init")
-          %w[Gemfile Gemfile.lock app/models/user.rb app/models/user.rb.orig app/models/post.rb app/controllers/users_controller.rb].each { |path| write(path, "b\n") }
+          %w[Gemfile Gemfile.lock app/models/user.rb app/models/user.rb.orig app/models/post.rb app/controllers/users_controller.rb].each { |path| write_file(@dir, path, "b\n") }
           example.run
         end
       end
@@ -672,6 +699,9 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
     end
 
+    # The diff was printed as git gave it, so a secret a change adds or takes
+    # out reached the caller whole, as every other tool's source does not, and
+    # a file on sensitive_patterns had its lines shown too.
     describe "a diff that holds secrets" do
       let(:token) { "Xk2mQ9pLw7Rt#{'Z4ab'}" }
       let(:live_key) { "sk_live_#{'b' * 24}" }
@@ -684,16 +714,11 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
         out
       end
 
-      def write(relative, body)
-        FileUtils.mkdir_p(File.dirname(File.join(@dir, relative)))
-        File.write(File.join(@dir, relative), body)
-      end
-
       around do |example|
         Dir.mktmpdir do |dir|
           @dir = dir
           git("init", "-q")
-          write("config/initializers/billing.rb", %(API_TOKEN = "#{token}"\n) + "  a = 1\n" * 8)
+          write_file(@dir, "config/initializers/billing.rb", %(API_TOKEN = "#{token}"\n) + "  a = 1\n" * 8)
           git("add", "-A")
           git("commit", "-q", "-m", "init")
           example.run
@@ -703,12 +728,12 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       before { allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(@dir))) }
 
       def add_secrets
-        write("config/initializers/billing.rb", %(API_TOKEN = "#{token}"\n) + "  a = 1\n" * 7 + "  a = 2\n" +
+        write_file(@dir, "config/initializers/billing.rb", %(API_TOKEN = "#{token}"\n) + "  a = 1\n" * 7 + "  a = 2\n" +
                                                %(STRIPE_KEY = "#{live_key}"\nSEED = { password: "hunter2xy" }.freeze\n))
-        write("config/settings.yml", "production:\n  api_token: #{token}\n")
-        write("Procfile.dev", "redis: redis-server --requirepass #{token}\n")
-        write("config/database.yml", "production:\n  password: #{token}\n")
-        write(".env", "PLAIN_SETTING=#{token}\n")
+        write_file(@dir, "config/settings.yml", "production:\n  api_token: #{token}\n")
+        write_file(@dir, "Procfile.dev", "redis: redis-server --requirepass #{token}\n")
+        write_file(@dir, "config/database.yml", "production:\n  password: #{token}\n")
+        write_file(@dir, ".env", "PLAIN_SETTING=#{token}\n")
       end
 
       it "filters the secrets a committed change adds, a hunk header's line among them, and shows no line of a sensitive file" do
@@ -739,7 +764,7 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
 
       it "filters a secret a change takes out, and leaves the line that replaced it as git gave it" do
-        write("config/initializers/billing.rb", %(API_TOKEN = ENV.fetch("API_TOKEN")\n) + "  a = 1\n" * 8)
+        write_file(@dir, "config/initializers/billing.rb", %(API_TOKEN = ENV.fetch("API_TOKEN")\n) + "  a = 1\n" * 8)
 
         text = described_class.call(ref: "HEAD").content.first[:text]
 
@@ -751,10 +776,10 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       it "filters a key's body in a hunk that opens inside the key, its header line too" do
         body = Array.new(12) { |i| "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0g#{i}" }
         key = [ "PRIVATE_KEY = <<~PEM", "-----BEGIN RSA PRIVATE KEY-----", *body, "-----END RSA PRIVATE KEY-----", "PEM", "" ].join("\n")
-        write("config/initializers/jwt.rb", key)
+        write_file(@dir, "config/initializers/jwt.rb", key)
         git("add", "-A")
         git("commit", "-q", "-m", "key")
-        write("config/initializers/jwt.rb", key.sub("ffAt0g8", "ffAt0gX8"))
+        write_file(@dir, "config/initializers/jwt.rb", key.sub("ffAt0g8", "ffAt0gX8"))
 
         text = described_class.call(ref: "HEAD").content.first[:text]
         expect(text).to include("+[FILTERED]", "-[FILTERED]")
@@ -768,10 +793,10 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       it "keeps a key's body hidden whatever git's config and its header trimming do to the diff" do
         body = Array.new(10) { |i| "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun#{'Q' * 50}#{i}   " }
         key = [ "-----BEGIN RSA PRIVATE KEY-----", *body, "-----END RSA PRIVATE KEY-----", *Array.new(8) { |i| "line #{i}" }, "" ].join("\n")
-        write("config/fixtures/key.txt", key)
+        write_file(@dir, "config/fixtures/key.txt", key)
         git("add", "-A")
         git("commit", "-q", "-m", "key")
-        write("config/fixtures/key.txt", key.sub("ffAt0gun#{'Q' * 50}8", "ffAt0gunX#{'Q' * 50}8"))
+        write_file(@dir, "config/fixtures/key.txt", key.sub("ffAt0gun#{'Q' * 50}8", "ffAt0gunX#{'Q' * 50}8"))
         git("config", "color.ui", "always")
         git("config", "diff.suppressBlankEmpty", "true")
 
@@ -781,14 +806,14 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
 
       it "filters a merge conflict's secrets in the change git diff HEAD shows for it" do
-        write("config/fixtures/notes.txt", "a\n#{%(API_TOKEN = "#{token}")}\nb\n")
+        write_file(@dir, "config/fixtures/notes.txt", "a\n#{%(API_TOKEN = "#{token}")}\nb\n")
         git("add", "-A")
         git("commit", "-q", "-m", "notes")
         git("checkout", "-q", "-b", "other")
-        write("config/fixtures/notes.txt", "a\n#{%(API_TOKEN = "#{token}x")}\nb\n")
+        write_file(@dir, "config/fixtures/notes.txt", "a\n#{%(API_TOKEN = "#{token}x")}\nb\n")
         git("commit", "-q", "-am", "other")
         git("checkout", "-q", "-")
-        write("config/fixtures/notes.txt", "a\n#{%(API_TOKEN = "#{token}y")}\nb\n")
+        write_file(@dir, "config/fixtures/notes.txt", "a\n#{%(API_TOKEN = "#{token}y")}\nb\n")
         git("commit", "-q", "-am", "main")
         Open3.capture2e("git", "-c", "user.name=t", "-c", "user.email=t@t.t", "merge", "other", chdir: @dir)
 
@@ -800,10 +825,10 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
 
       # A removed `-- comment` reads `--- comment` in the diff, the shape of the file header.
       it "keeps a body line that reads like a file header in its place" do
-        write("db/structure.sql", "line1\n-- Name: users\nline3 alpha\nline4 beta\nline5 gamma\n")
+        write_file(@dir, "db/structure.sql", "line1\n-- Name: users\nline3 alpha\nline4 beta\nline5 gamma\n")
         git("add", "-A")
         git("commit", "-q", "-m", "sql")
-        write("db/structure.sql", "line1\n++ x\nline3 alpha\nadded beta\nline4 beta\nline5 gamma\n")
+        write_file(@dir, "db/structure.sql", "line1\n++ x\nline3 alpha\nadded beta\nline4 beta\nline5 gamma\n")
 
         text = described_class.call(ref: "HEAD").content.first[:text]
         expect(text).to include("\n line1\n--- Name: users\n+++ x\n line3 alpha\n+added beta\n line4 beta\n line5 gamma\n")
@@ -811,11 +836,11 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
 
       # The builtin ruby driver picks the text after a line's indentation.
       it "shows a method's name in a hunk header that diff=ruby writes" do
-        write(".gitattributes", "*.rb diff=ruby\n")
-        write("app/models/total.rb", "class Total\n  def total_amount\n#{"    x = 1\n" * 10}  end\n  def token\n    \"#{token}\"\n#{"    y = 1\n" * 10}  end\nend\n")
+        write_file(@dir, ".gitattributes", "*.rb diff=ruby\n")
+        write_file(@dir, "app/models/total.rb", "class Total\n  def total_amount\n#{"    x = 1\n" * 10}  end\n  def token\n    \"#{token}\"\n#{"    y = 1\n" * 10}  end\nend\n")
         git("add", "-A")
         git("commit", "-q", "-m", "total")
-        write("app/models/total.rb", File.read(File.join(@dir, "app/models/total.rb")).sub("    x = 1\n" * 10, "#{"    x = 1\n" * 7}    x = 2\n#{"    x = 1\n" * 2}"))
+        write_file(@dir, "app/models/total.rb", File.read(File.join(@dir, "app/models/total.rb")).sub("    x = 1\n" * 10, "#{"    x = 1\n" * 7}    x = 2\n#{"    x = 1\n" * 2}"))
 
         text = described_class.call(ref: "HEAD").content.first[:text]
         expect(text).to include("@@ def total_amount")
@@ -825,7 +850,7 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       it "reads a file that is not UTF-8, and keeps what says a binary file or a mode changed" do
         File.binwrite(File.join(@dir, "lib/latin.rb").tap { |path| FileUtils.mkdir_p(File.dirname(path)) }, "caf\xE9 = 1\n" * 5)
         File.binwrite(File.join(@dir, "lib/bin.dat"), "x\0y")
-        write("lib/run.sh", "echo hi\n")
+        write_file(@dir, "lib/run.sh", "echo hi\n")
         git("add", "-A")
         git("commit", "-q", "-m", "files")
         File.binwrite(File.join(@dir, "lib/latin.rb"), "caf\xE9 = 1\n" * 4 + "caf\xE9 = 2\n")
@@ -863,10 +888,10 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
 
       it "shows no line of a file whose two sides together pass max_file_size" do
-        write("config/fixtures/big.txt", "#{"x\n" * 400}API_TOKEN = \"#{token}\"\n")
+        write_file(@dir, "config/fixtures/big.txt", "#{"x\n" * 400}API_TOKEN = \"#{token}\"\n")
         git("add", "-A")
         git("commit", "-q", "-m", "big")
-        write("config/fixtures/big.txt", "#{"x\n" * 400}API_TOKEN = \"#{token}z\"\n")
+        write_file(@dir, "config/fixtures/big.txt", "#{"x\n" * 400}API_TOKEN = \"#{token}z\"\n")
         allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(500)
 
         text = described_class.call(ref: "HEAD").content.first[:text]
@@ -875,10 +900,10 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
 
       it "places each line where blank context lines sit as git prints them with suppressBlankEmpty" do
-        write("app/models/x.rb", "a = 1\n" + "\n" * 7 + "b = 2\nx = 1\ny = 2\nz = 3\nc = 3\npassword = \"hunter2secretvalue\"\nd = 4\n")
+        write_file(@dir, "app/models/x.rb", "a = 1\n" + "\n" * 7 + "b = 2\nx = 1\ny = 2\nz = 3\nc = 3\npassword = \"hunter2secretvalue\"\nd = 4\n")
         git("add", "-A")
         git("commit", "-q", "-m", "x")
-        write("app/models/x.rb", File.read(File.join(@dir, "app/models/x.rb")).sub("c = 3", "c = 33"))
+        write_file(@dir, "app/models/x.rb", File.read(File.join(@dir, "app/models/x.rb")).sub("c = 3", "c = 33"))
         git("config", "diff.suppressBlankEmpty", "true")
 
         text = described_class.call(ref: "HEAD").content.first[:text]
@@ -886,16 +911,53 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
 
       it "filters a tracked log's short Bearer and Basic credentials as rails_read_logs does" do
-        write("log/development.log", "Started GET /\n")
+        write_file(@dir, "log/development.log", "Started GET /\n")
         git("add", "-A")
         git("commit", "-q", "-m", "log")
-        write("log/development.log", "Started GET /\n  Authorization: Bearer abc123def456ghi\n  Authorization: Basic dXNlcjpwYXNz\n  HTTP_AUTHORIZATION=Basic dXNlcjpw\n")
+        write_file(@dir, "log/development.log", "Started GET /\n  Authorization: Bearer abc123def456ghi\n  Authorization: Basic dXNlcjpwYXNz\n  HTTP_AUTHORIZATION=Basic dXNlcjpw\n")
 
         text = described_class.call(ref: "HEAD").content.first[:text]
 
         expect(text).not_to include("abc123def456ghi")
         expect(text).not_to include("dXNlcjpw")
         expect(text).to include("+  Authorization: [FILTERED]", "+  HTTP_AUTHORIZATION=[FILTERED]")
+      end
+    end
+
+    def with_git_env(vars)
+      previous = ENV.to_h.slice(*vars.keys)
+      vars.each { |key, value| ENV[key] = value }
+      yield
+    ensure
+      vars.each_key { |key| ENV[key] = previous[key] }
+    end
+
+    it "says a folder outside any repository is not one" do
+      Dir.mktmpdir do |dir|
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
+
+        text = with_git_env("GIT_CEILING_DIRECTORIES" => File.dirname(dir)) { described_class.call(ref: "HEAD").content.first[:text] }
+
+        expect(text).to start_with("Not a git repository.")
+      end
+    end
+
+    # Every failure of `git rev-parse` read as "Not a git repository", so a
+    # repository git refuses for its owner (a container's mount) was met with
+    # advice to run git init, and git's safe.directory fix was thrown away.
+    it "passes on git's own reason when it refuses a repository it found" do
+      Dir.mktmpdir do |dir|
+        system("git", "init", "-q", dir, exception: true)
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
+        # No user's safe.directory may trust it; git's test switch makes the owner differ.
+        result = with_git_env("GIT_TEST_ASSUME_DIFFERENT_OWNER" => "1", "GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_NOSYSTEM" => "1") do
+          described_class.call(ref: "HEAD")
+        end
+        text = result.content.first[:text]
+
+        expect(result.error?).to be(true)
+        expect(text).to include("dubious ownership", "safe.directory")
+        expect(text).not_to include("git init")
       end
     end
 
@@ -962,11 +1024,17 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
       end
     end
 
-    it "handles missing git gracefully" do
-      allow(Open3).to receive(:capture2).and_return([ "", double(success?: false) ])
-      result = described_class.call(ref: "HEAD")
-      text = result.content.first[:text]
-      expect(text).to include("git")
+    # This stubbed a failing `git rev-parse`, the not-a-repository path, so a
+    # machine with no git at all met the generic "Tool failed: Errno::ENOENT".
+    it "says git is missing when no git is on the PATH" do
+      Dir.mktmpdir do |empty|
+        result = with_git_env("PATH" => empty) { described_class.call(ref: "HEAD") }
+        text = result.content.first[:text]
+
+        expect(result.error?).to be(true)
+        expect(text).to start_with("git is not installed or not on the PATH")
+        expect(text).not_to include("Errno::ENOENT")
+      end
     end
   end
 end

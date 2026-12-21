@@ -10,6 +10,8 @@ module RailsAiContext
         "Development/test only by default. " \
         "Key params: sql (SELECT, WITH, SHOW, EXPLAIN, DESCRIBE), limit (default 100), format (table/csv)."
 
+      HARD_ROW_CAP = Configuration::QUERY_ROW_CAP
+
       input_schema(
         properties: {
           sql: {
@@ -18,7 +20,7 @@ module RailsAiContext
           },
           limit: {
             type: "integer",
-            description: "Max rows to return. Default: 100, hard cap: 1000."
+            description: "Max rows to return. Default: 100, hard cap: #{HARD_ROW_CAP}."
           },
           format: {
             type: "string",
@@ -50,8 +52,6 @@ module RailsAiContext
         idempotent_hint: false,
         open_world_hint: false
       )
-
-      HARD_ROW_CAP = 1000
 
       # SHOW/DESCRIBE/EXPLAIN return schema metadata: a LIMIT appended to them is a syntax error,
       # and name redaction would filter the "Key" column of MySQL's DESCRIBE.
@@ -251,9 +251,9 @@ module RailsAiContext
       # parser) is not told a partial answer is the whole one.
       private_class_method def self.truncation_note(cap, format)
         detail = if cap >= HARD_ROW_CAP
-          "the 1000-row hard cap"
+          "the #{HARD_ROW_CAP}-row hard cap"
         else
-          "the row limit of #{cap}; pass limit: up to 1000 to see more"
+          "the row limit of #{cap}; pass limit: up to #{HARD_ROW_CAP} to see more"
         end
         note = "#{count_phrase(cap, "row")} shown; the query returned more (#{detail})."
         format == "csv" ? "\n\n#{note}" : "\n\n_#{note}_"
@@ -392,18 +392,20 @@ module RailsAiContext
 
         return "_Query returned 0 rows._" if rows.empty?
 
-        # Format cell values
         formatted_rows = rows.map { |row|
           row.map { |val| format_cell(val) }
         }
 
-        # Calculate column widths
-        widths = columns.each_with_index.map { |col, i|
+        # A column name is a cell of the header row: an alias can hold a pipe
+        # or a line break as well as a value can.
+        headers = columns.map { |col| table_cell(col.to_s.gsub(/\r\n|\r|\n/, "\\n")) }
+
+        widths = headers.each_with_index.map { |col, i|
           [ col.length, *formatted_rows.map { |r| r[i].to_s.length } ].max
         }
 
         lines = []
-        lines << "| #{columns.each_with_index.map { |c, i| c.ljust(widths[i]) }.join(" | ")} |"
+        lines << "| #{headers.each_with_index.map { |c, i| c.ljust(widths[i]) }.join(" | ")} |"
         lines << "| #{widths.map { |w| "-" * w }.join(" | ")} |"
         formatted_rows.each do |row|
           lines << "| #{row.each_with_index.map { |v, i| v.to_s.ljust(widths[i]) }.join(" | ")} |"
@@ -472,7 +474,6 @@ module RailsAiContext
         return "_NULL_" if val.nil?
 
         if val.is_a?(String)
-          # Detect binary/BLOB data
           return "[BLOB]" if val.encoding == Encoding::ASCII_8BIT
 
           text = val.gsub(/\r\n|\r|\n/, "\\n")

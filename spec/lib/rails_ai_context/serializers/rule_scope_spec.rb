@@ -6,7 +6,7 @@ RSpec.describe RailsAiContext::Serializers::RuleScope do
   let(:always) { described_class.always("Rails project context") }
   let(:models) { described_class.paths("app/models/**/*.rb", description: "ActiveRecord models") }
   let(:schema) { described_class.paths("db/schema.rb", "db/migrate/**", description: "Database tables") }
-  let(:on_request) { described_class.on_request("Rails MCP tools reference") }
+  let(:unknown) { described_class.new(kind: :manual, paths: [], description: "Rails MCP tools reference") }
 
   def text(scope, tool, **options)
     scope.frontmatter(tool, **options).join("\n")
@@ -22,8 +22,8 @@ RSpec.describe RailsAiContext::Serializers::RuleScope do
       expect(text(schema, :claude)).to eq(%(---\npaths:\n  - "db/schema.rb"\n  - "db/migrate/**"\n---\n))
     end
 
-    it "refuses on request, which Claude Code rules cannot be" do
-      expect { on_request.frontmatter(:claude) }.to raise_error(ArgumentError, /claude/)
+    it "refuses a kind no rules file declares" do
+      expect { unknown.frontmatter(:claude) }.to raise_error(ArgumentError, /claude/)
     end
   end
 
@@ -36,8 +36,8 @@ RSpec.describe RailsAiContext::Serializers::RuleScope do
       expect(text(models, :cursor)).to eq(%(---\nglobs:\n  - "app/models/**/*.rb"\nalwaysApply: false\n---\n))
     end
 
-    it "is picked by its description on request" do
-      expect(text(on_request, :cursor)).to eq(%(---\ndescription: "Rails MCP tools reference"\nalwaysApply: false\n---\n))
+    it "refuses a kind no rules file declares rather than guessing one" do
+      expect { unknown.frontmatter(:cursor) }.to raise_error(ArgumentError, /cursor/)
     end
   end
 
@@ -58,8 +58,8 @@ RSpec.describe RailsAiContext::Serializers::RuleScope do
       expect(text(always, :copilot, name: "Tools", exclude_agent: "code-review")).to include(%(excludeAgent: "code-review"\n---))
     end
 
-    it "refuses on request" do
-      expect { on_request.frontmatter(:copilot, name: "x") }.to raise_error(ArgumentError, /copilot/)
+    it "refuses a kind it has no applyTo for" do
+      expect { unknown.frontmatter(:copilot, name: "x") }.to raise_error(ArgumentError, /copilot/)
     end
   end
 

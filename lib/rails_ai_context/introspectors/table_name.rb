@@ -22,7 +22,7 @@ module RailsAiContext
       TABLE_SETTINGS = %i[table_name table_name_prefix table_name_suffix pluralize_table_names].freeze
 
       # {"RssPolling" => "rss_polling_"}: the engine prefix no model file says.
-      # ponytail: reads `lib/**/engine.rb` only; walk lib wholesale if an app needs more.
+      # shortcut: reads `lib/**/engine.rb` only; walk lib wholesale if an app needs more.
       def namespace_prefixes(root)
         root = File.expand_path(root.to_s)
         RunCache.fetch([ :namespace_prefixes, root ]) { read_namespace_prefixes(root) }

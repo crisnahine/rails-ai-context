@@ -181,6 +181,25 @@ RSpec.describe RailsAiContext::Introspectors::GemIntrospector do
         expect(result[:gem_groups]).to eq({ "test" => [ "rspec-rails" ] })
       end
 
+      it "lists a gem from a github block, a git source option or the Gemfile's own git source as a git gem" do
+        File.write(File.join(tmpdir, "Gemfile"), <<~RUBY)
+          git_source(:forge) { |repo| "https://forge.example.test/\#{repo}.git" }
+          github "acme/kit" do
+            gem "kit_a"
+          end
+          gem "kit_b", github: "acme/kit_b"
+          gem "kit_c", forge: "acme/kit_c"
+          gem "kit_d", bitbucket: "acme/kit_d", branch: "main"
+        RUBY
+
+        expect(introspector.call[:local_gems]).to contain_exactly(
+          { name: "kit_a", source: "git", location: "github: acme/kit" },
+          { name: "kit_b", source: "git", location: "github: acme/kit_b" },
+          { name: "kit_c", source: "git", location: "forge: acme/kit_c" },
+          { name: "kit_d", source: "git", location: "bitbucket: acme/kit_d" }
+        )
+      end
+
       # Bundler::Dsl gives the gem [:development, :development]: one group, named twice.
       it "lists a gem once under a group its group: option repeats as a string" do
         File.write(File.join(tmpdir, "Gemfile"), <<~RUBY)
@@ -406,6 +425,37 @@ RSpec.describe RailsAiContext::Introspectors::GemIntrospector do
     end
   end
 
+  # The rails gem depends on sprockets-rails and rails/all loads it up to 7.0.0.alpha2; 7.0.0.rc1 drops both.
+  describe "sprockets-rails beside a Rails that may pull it in" do
+    def write_app(rails)
+      File.write(File.join(tmpdir, "Gemfile.lock"), <<~LOCK)
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            rails (#{rails})
+              sprockets-rails (>= 2.0.0)
+            sprockets-rails (3.4.2)
+
+        DEPENDENCIES
+          rails
+      LOCK
+      FileUtils.mkdir_p(File.join(tmpdir, "config"))
+      File.write(File.join(tmpdir, "config/application.rb"), %(require "rails"\nrequire "active_record/railtie"\n))
+    end
+
+    it "leaves it out on a 7.0 alpha whose application loads no Sprockets" do
+      write_app("7.0.0.alpha2")
+
+      expect(introspector.uses?("sprockets-rails")).to be(false)
+    end
+
+    it "keeps it from 7.0.0.rc1, where only another gem pulls it in" do
+      write_app("7.0.0.rc1")
+
+      expect(introspector.uses?("sprockets-rails")).to be(true)
+    end
+  end
+
   describe "NOTABLE_GEMS" do
     it "flags as an engine only gems it lists" do
       expect(described_class::IN_APP_GEMS - described_class::NOTABLE_GEMS.keys).to be_empty
@@ -429,6 +479,16 @@ RSpec.describe RailsAiContext::Introspectors::GemIntrospector do
       expect(entry[:category]).to eq(:monitoring)
     end
 
+    # trilogy builds a C extension, and `rails new -d mysql` still picks mysql2.
+    it "does not call trilogy pure Ruby or the Rails default" do
+      expect(described_class::NOTABLE_GEMS["trilogy"][:note]).not_to match(/pure Ruby|default/i)
+    end
+
+    # The engine adds no route to the app: the path is wherever the app's routes mount it.
+    it "names no mount path for solid_errors" do
+      expect(described_class::NOTABLE_GEMS["solid_errors"][:note]).not_to include("/solid_errors")
+    end
+
     # Each of these changes how code in an app is written, and an app built
     # on them read as an app with none of them.
     it "covers the gems that shape an app's architecture" do
@@ -436,6 +496,18 @@ RSpec.describe RailsAiContext::Introspectors::GemIntrospector do
          lockbox blind_index neighbor stripe webauthn figaro].each do |name|
         expect(described_class::NOTABLE_GEMS).to have_key(name)
       end
+    end
+
+    # notable_gems holds only these gems, so a tool's own list of gem names
+    # that are not here can never match.
+    it "lists every gem a tool looks for in the notable gems" do
+      expect(described_class::AUTHORIZATION_GEMS + %w[pay] - described_class::NOTABLE_GEMS.keys).to be_empty
+    end
+
+    it "files every auth gem under authentication or authorization, never both" do
+      auth = described_class::NOTABLE_GEMS.select { |_, info| info[:category] == :auth }.keys
+
+      expect(described_class::AUTHENTICATION_GEMS + described_class::AUTHORIZATION_GEMS).to match_array(auth)
     end
 
     it "ends every note with terminal punctuation" do

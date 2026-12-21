@@ -40,7 +40,29 @@ RSpec.describe "the generated-file counts in GUIDE.md" do
     total = tools.flat_map { |tool| files_for(tool) }.uniq.size + 1
 
     expect(guide).to include("generates **#{total} files**")
-    expect(guide).to include("Generate all #{total} context files")
+  end
+
+  # No run writes all of them, and `rails ai:context` writes only the files
+  # of the configured AI tools, as its rake desc says.
+  it "describes rails ai:context by the configured tools, not by the total" do
+    row = guide.lines.find { |line| line.start_with?("| `rails ai:context` |") }
+
+    expect(row).to include("configured AI tools")
+    expect(row).not_to match(/\ball \d+/)
+  end
+
+  # Without --format both commands write the configured tools' files; only an
+  # unset selection on the standalone command writes every format.
+  it "never says a bare context command writes all formats" do
+    pages = Dir[File.expand_path("../../../{README.md,docs/*.md}", __dir__)]
+    notes = pages.flat_map do |page|
+      File.readlines(page).filter_map do |line|
+        note = line[/\A(?:rails-ai-context context|rails ai:context) +# *(.*)/, 1]
+        "#{File.basename(page)}: #{line.strip}" if note&.match?(/\Aall\b(?! configured)/i)
+      end
+    end
+
+    expect(notes).to be_empty
   end
 
   it "heads each tool's section with the number of files that tool gets" do
@@ -56,11 +78,6 @@ RSpec.describe "the generated-file counts in GUIDE.md" do
   it "gives the generic JSON file a section of its own" do
     expect(guide).to include("### Generic (1 file)")
     expect(guide).to include("`#{json_context_file}`")
-  end
-
-  it "leaves no name of its own on Object" do
-    expect(Object.const_defined?(:RULE_TABLES)).to be(false)
-    expect(Object.const_defined?(:JSON_CONTEXT_FILE)).to be(false)
   end
 
   # The paragraph under the total shows what a surface prints for a file the

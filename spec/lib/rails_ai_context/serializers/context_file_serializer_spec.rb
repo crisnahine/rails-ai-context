@@ -141,16 +141,6 @@ RSpec.describe RailsAiContext::Serializers::ContextFileSerializer do
       end
     end
 
-    # AGENTS.md is claimed by whichever of opencode/codex comes first in
-    # ALL_FORMATS, and that order now comes from Install::AiTool. Reordering
-    # that table - alphabetising it, say - would silently hand the file to the
-    # other serializer, and the count assertion above would still pass.
-    it "gives AGENTS.md to opencode rather than codex" do
-      all = described_class::ALL_FORMATS
-
-      expect(all.index(:opencode)).to be < all.index(:codex)
-    end
-
     # The install generator always records a tool selection, and every later
     # `rails ai:context` passes that list here. `.ai-context.json` is not an AI
     # tool and no install menu can offer it, so a selection used to turn the

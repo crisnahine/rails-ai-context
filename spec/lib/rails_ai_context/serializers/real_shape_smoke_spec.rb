@@ -10,6 +10,14 @@ require "tmpdir"
 RSpec.describe "Serializers against a real introspected context" do
   let(:context) { IntrospectedFixture.context }
 
+  # What the Introspector does after the sections reaches the fixture too: the
+  # schema placeholder resolved to the app's database, the Rails version read
+  # from the fixture's lockfile rather than typed in.
+  it "is the context the Introspector itself hands every surface" do
+    expect(context[:schema]).to include(adapter: "SQLite", adapter_source: "static_parse")
+    expect(context).to include(rails_version: "7.2.2", tier: "static")
+  end
+
   [
     RailsAiContext::Serializers::RootFile,
     RailsAiContext::Serializers::MarkdownSerializer,
@@ -19,7 +27,7 @@ RSpec.describe "Serializers against a real introspected context" do
       output = klass.new(context).call
       expect(output).to be_a(String)
       expect(output).not_to be_empty
-      # A section that resolved names the fixture's five models. A key no
+      # A section that resolved names the fixture's seven models. A key no
       # introspector emits empties the section instead of failing, so the
       # count is what says the read landed.
       expect(output).to match(/Models[ :(]+7/) unless klass == RailsAiContext::Serializers::JsonSerializer
@@ -105,7 +113,8 @@ RSpec.describe "Serializers against a real introspected context" do
     # Seeded through the shared cache the tools already read, so the tool runs
     # over the same fixture context as the serializers above with nothing
     # stubbed. spec_helper clears that cache in a config-level before(:each),
-    # so the seeding has to be a before hook, not an around one.
+    # which runs inside the around hook above, so the seeding sits in the
+    # example body.
     it "rails_get_controllers leaves it out of the listing and the count" do
       cache = RailsAiContext::Tools::BaseTool::SHARED_CACHE
       cache[:context] = context.deep_dup

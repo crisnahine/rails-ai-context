@@ -469,12 +469,14 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
       # The name is benign, so only the post-realpath check catches it; the
       # directory loop has to render that refusal rather than search on.
       it "rejects a concern file symlinked to a sensitive path" do
-        skip "symlinks unavailable" unless File.respond_to?(:symlink?)
-
         secret = File.join(model_concerns_dir, "buried.key")
         File.write(secret, "should-never-leak-from-symlink")
         link = File.join(model_concerns_dir, "secret_helper.rb")
-        File.symlink(secret, link)
+        begin
+          File.symlink(secret, link)
+        rescue NotImplementedError, SystemCallError
+          skip "symlinks unavailable"
+        end
 
         text = described_class.call(name: "secret_helper").content.first[:text]
         expect(text).to match(/not allowed/)
@@ -716,7 +718,8 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
                    "class DigestMailer\n  include BulkMailSettingsConcern\nend\n")
 
         text = described_class.call(name: "BulkMailSettingsConcern").content.first[:text]
-        expect(text).not_to include("_No models or controllers found")
+        expect(text).to include("DigestMailer")
+        expect(text).not_to include("includes this concern._")
       end
 
       it "picks up a non-stock app/*/concerns directory too" do
@@ -742,6 +745,20 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
         text = described_class.call(type: "other").content.first[:text]
         expect(text).to include("Auditable")
         expect(text).not_to include("Searchable")
+      end
+
+      it "names the configured concern paths when none of them exists" do
+        allow(RailsAiContext.configuration).to receive(:concern_paths).and_return(%w[lib/concerns])
+
+        text = described_class.call.content.first[:text]
+        expect(text).to eq("No concern directories found. Searched: lib/concerns")
+      end
+
+      it "says an empty concern_paths searched nothing" do
+        allow(RailsAiContext.configuration).to receive(:concern_paths).and_return([])
+
+        text = described_class.call.content.first[:text]
+        expect(text).to eq("No concern directories found: `concern_paths` is set to an empty list, so no directory was searched.")
       end
 
       it "still filters models and controllers the way it always did" do
@@ -816,10 +833,6 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
       end
     end
   end
-  # An app inflection makes a directory segment an acronym, so the constant
-  # the file declares is not the one the path camelizes to. Listing the
-  # camelized path named a constant the app does not have, and the two
-  # spellings answered under two names.
   context "on an app that keeps its concerns in app/concerns" do
     before do
       FileUtils.mkdir_p(File.join(tmpdir, "app", "concerns"))
@@ -975,9 +988,6 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
     end
   end
 
-  # A LiquidDroppable can define nothing of its own: every method and the
-  # `include Enumerable` belong to nested Drop classes, which the answer
-  # credited to the concern.
   # `include Pagy::Backend if defined?(Pagy::Backend)` was listed as an include
   # outright, on an app whose pagy has no Backend.
   context "on a concern whose includes are conditional" do
@@ -999,6 +1009,46 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
 
       expect(text).to include("**Includes:** Bogus::Backend (only `if defined?(Bogus::Backend)`; not mixed in here: `Bogus::Backend` is not defined), " \
                               "Comparable (only `unless ENV[\"NO_COMPARE\"]`; mixed in here)")
+    end
+
+    # The name is written inside its module, so Ruby resolves it there first.
+    it "resolves a conditional include through the module it is written in" do
+      admin_dir = File.join(controller_concerns_dir, "admin")
+      FileUtils.mkdir_p(admin_dir)
+      File.write(File.join(admin_dir, "paginatable.rb"), <<~RUBY)
+        module Admin
+          module Paginatable
+            extend ActiveSupport::Concern
+            include Helpers if defined?(Helpers)
+          end
+        end
+      RUBY
+      stub_const("Admin::Helpers", Module.new)
+      stub_const("Admin::Paginatable", Module.new { include Admin::Helpers })
+
+      text = described_class.call(name: "Admin::Paginatable").content.first[:text]
+
+      expect(text).to include("**Includes:** Helpers (only `if defined?(Helpers)`; mixed in here)")
+    end
+
+    it "reads a rooted conditional include from the top level only" do
+      admin_dir = File.join(controller_concerns_dir, "admin")
+      FileUtils.mkdir_p(admin_dir)
+      File.write(File.join(admin_dir, "paginatable.rb"), <<~RUBY)
+        module Admin
+          module Paginatable
+            extend ActiveSupport::Concern
+            include Helpers
+            include ::Helpers if defined?(::Helpers)
+          end
+        end
+      RUBY
+      stub_const("Admin::Helpers", Module.new)
+      stub_const("Admin::Paginatable", Module.new { include Admin::Helpers })
+
+      text = described_class.call(name: "Admin::Paginatable").content.first[:text]
+
+      expect(text).to include("Helpers (only `if defined?(::Helpers)`; not mixed in here: `::Helpers` is not defined)")
     end
 
     it "names each condition alone on the static tier" do
@@ -1048,6 +1098,9 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
     end
   end
 
+  # A LiquidDroppable can define nothing of its own: every method and the
+  # `include Enumerable` belong to nested Drop classes, which the answer
+  # credited to the concern.
   context "on a concern whose nested classes carry the methods and includes" do
     before do
       File.write(File.join(model_concerns_dir, "liquid_droppable.rb"), <<~RUBY)
@@ -1432,6 +1485,10 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
     end
   end
 
+  # An app inflection makes a directory segment an acronym, so the constant
+  # the file declares is not the one the path camelizes to. Listing the
+  # camelized path named a constant the app does not have, and the two
+  # spellings answered under two names.
   describe "a concern whose namespace the path does not camelize to" do
     before do
       FileUtils.mkdir_p(File.join(model_concerns_dir, "sdg"))
@@ -1578,6 +1635,14 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
     # The pre-parse filter skips a file naming neither the class nor its key;
     # these shapes name them only partly and still wire the validator.
     it "finds the namespaced and hash-rocket wirings" do
+      FileUtils.mkdir_p(File.join(validator_dir, "checks"))
+      File.write(File.join(validator_dir, "checks", "zip_code_validator.rb"), <<~RUBY)
+        module Checks
+          class ZipCodeValidator < ActiveModel::Validator
+            def validate(record); end
+          end
+        end
+      RUBY
       File.write(File.join(tmpdir, "app", "models", "order.rb"), <<~RUBY)
         class Order < ApplicationRecord
           validates_with Checks::ZipCodeValidator
@@ -1589,8 +1654,64 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
         end
       RUBY
 
-      expect(described_class.call(name: "ZipCodeValidator").content.first[:text]).to include("- Order")
+      expect(described_class.call(name: "Checks::ZipCodeValidator").content.first[:text]).to include("- Order")
       expect(described_class.call(name: "EmailValidator").content.first[:text]).to include("- Account")
+    end
+
+    # Ruby never resolves Checks::ZipCodeValidator to the top-level class, so
+    # a model naming the one does not use the other.
+    it "does not credit a validator with a wiring of a same-named one in another namespace" do
+      File.write(File.join(tmpdir, "app", "models", "order.rb"), <<~RUBY)
+        class Order < ApplicationRecord
+          validates_with Checks::ZipCodeValidator
+        end
+      RUBY
+      File.write(File.join(tmpdir, "app", "models", "shipment.rb"), <<~RUBY)
+        module Logistics
+          class Shipment < ApplicationRecord
+            validates_with ZipCodeValidator
+          end
+        end
+      RUBY
+
+      text = described_class.call(name: "ZipCodeValidator").content.first[:text]
+
+      expect(text).to include("- Logistics::Shipment")
+      expect(text).not_to include("- Order")
+    end
+
+    # A bare name reaches the nearest scope that holds it; a rooted one only the top level.
+    it "credits each of two same-named validators with the wirings Ruby resolves to it" do
+      FileUtils.mkdir_p(File.join(validator_dir, "checks"))
+      File.write(File.join(validator_dir, "checks", "zip_code_validator.rb"), <<~RUBY)
+        module Checks
+          class ZipCodeValidator < ActiveModel::Validator
+            def validate(record); end
+          end
+        end
+      RUBY
+      FileUtils.mkdir_p(File.join(tmpdir, "app", "models", "checks"))
+      File.write(File.join(tmpdir, "app", "models", "order.rb"), "class Order < ApplicationRecord\nend\n")
+      File.write(File.join(tmpdir, "app", "models", "checks", "order.rb"), <<~RUBY)
+        module Checks
+          class Order < ApplicationRecord
+            validates_with ZipCodeValidator
+          end
+        end
+      RUBY
+      File.write(File.join(tmpdir, "app", "models", "checks", "refund.rb"), <<~RUBY)
+        module Checks
+          class Refund < ApplicationRecord
+            validates_with ::ZipCodeValidator
+          end
+        end
+      RUBY
+
+      top = described_class.call(name: "ZipCodeValidator").content.first[:text]
+      nested = described_class.call(name: "Checks::ZipCodeValidator").content.first[:text]
+
+      expect(top).to include("## Validated By (1)\n- Checks::Refund")
+      expect(nested).to include("## Validated By (1)\n- Checks::Order")
     end
 
     it "names the model that wires an EachValidator by its option key" do
@@ -1677,6 +1798,40 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
       expect(text).not_to include("**Type:** model concern")
     end
 
+    # `validates` looks a key up from the model with const_get, so `zip_code:`
+    # never reaches Checks::ZipCodeValidator; "checks/zip_code" does.
+    it "credits a namespaced validator only to the option key that resolves to it" do
+      FileUtils.mkdir_p(File.join(validator_dir, "checks"))
+      File.write(File.join(validator_dir, "checks", "postal_validator.rb"), <<~RUBY)
+        module Checks
+          class PostalValidator < ActiveModel::EachValidator
+            def validate_each(record, attribute, value); end
+          end
+        end
+      RUBY
+      File.write(File.join(tmpdir, "app", "models", "shipment.rb"), <<~RUBY)
+        class Shipment < ApplicationRecord
+          validates :zip, postal: true
+        end
+      RUBY
+      File.write(File.join(tmpdir, "app", "models", "invoice.rb"), <<~RUBY)
+        class Invoice < ApplicationRecord
+          validates :zip, "checks/postal": true
+        end
+      RUBY
+      File.write(File.join(tmpdir, "app", "models", "parcel.rb"), <<~RUBY)
+        class Parcel < ApplicationRecord
+          validates :zip, :"Checks::Postal" => true
+        end
+      RUBY
+
+      text = described_class.call(name: "Checks::PostalValidator").content.first[:text]
+
+      expect(text).to include("- Invoice")
+      expect(text).to include("- Parcel")
+      expect(text).not_to include("- Shipment")
+    end
+
     # `presence:` names ActiveModel's own validator, which the model's
     # ancestry reaches before any app class, so an app PresenceValidator is
     # not what `validates :x, presence: true` runs.
@@ -1720,7 +1875,7 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
       text = described_class.call.content.first[:text]
 
       expect(text).to include("## Validators (2)")
-      expect(text).not_to include("## Model Concerns (2)")
+      expect(text).to include("## Model Concerns (1)")
     end
   end
 
@@ -1890,7 +2045,6 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
     end
 
     it "reads the concern's file once and walks its mixins once to answer it" do
-      path = File.join(model_concerns_dir, "shop3.rb")
       reads = 0
       walks = 0
       allow(RailsAiContext::SafeFile).to receive(:read).and_wrap_original do |original, file, *rest|
@@ -1905,7 +2059,6 @@ RSpec.describe RailsAiContext::Tools::GetConcern do
       described_class.call(name: "Shop3::Helpers")
 
       # The second of each is the includer search, which reads every file under app/.
-      expect(File.exist?(path)).to be(true)
       expect([ reads, walks ]).to eq([ 2, 2 ])
     end
 

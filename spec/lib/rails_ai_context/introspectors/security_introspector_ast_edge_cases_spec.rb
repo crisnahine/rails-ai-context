@@ -11,6 +11,12 @@ RSpec.describe RailsAiContext::Introspectors::SecurityIntrospector, "AST edge ca
 
   after(:context) { expect(ApplicationController.ancestors).not_to include(ActionController::API) }
 
+  # The policy files below are written after boot, so the policies they set are stubbed in.
+  before do
+    allow(Rails.application.config).to receive(:content_security_policy).and_return(ActionDispatch::ContentSecurityPolicy.new)
+    allow(Rails.application.config).to receive(:permissions_policy).and_return(ActionDispatch::PermissionsPolicy.new)
+  end
+
   describe "CSP with multiple directives on separate lines" do
     let(:init_path) { File.join(Rails.root, "config/initializers/content_security_policy.rb") }
 
@@ -51,10 +57,40 @@ RSpec.describe RailsAiContext::Introspectors::SecurityIntrospector, "AST edge ca
       expect(connect[:value]).to include("wss://example.com")
     end
 
-    it "returns report_only as boolean" do
+    it "reports report_only false when the file never sets it" do
       result = introspector.call
       csp = result[:content_security_policy]
-      expect(csp[:report_only]).to eq(true).or(eq(false))
+      expect(csp[:report_only]).to eq(false)
+    end
+  end
+
+  describe "CSP report_only assignment" do
+    let(:init_path) { File.join(Rails.root, "config/initializers/content_security_policy.rb") }
+
+    after { FileUtils.rm_f(init_path) }
+
+    def write_csp(assignment)
+      FileUtils.mkdir_p(File.dirname(init_path))
+      File.write(init_path, <<~RUBY)
+        Rails.application.configure do
+          config.content_security_policy { |policy| policy.default_src :self }
+          #{assignment}
+        end
+      RUBY
+    end
+
+    it "reads report_only from the config Rails holds" do
+      write_csp("config.content_security_policy_report_only = Rails.env.production?")
+      allow(Rails.application.config).to receive(:content_security_policy_report_only).and_return(true)
+
+      expect(introspector.call[:content_security_policy][:report_only]).to eq(true)
+    end
+
+    it "reads report_only as false when config holds false, whatever the file assigns" do
+      write_csp("config.content_security_policy_report_only = true")
+      allow(Rails.application.config).to receive(:content_security_policy_report_only).and_return(false)
+
+      expect(introspector.call[:content_security_policy][:report_only]).to eq(false)
     end
   end
 
@@ -121,6 +157,21 @@ RSpec.describe RailsAiContext::Introspectors::SecurityIntrospector, "AST edge ca
       })
 
       expect(introspector.call[:csrf]).to include(default: "enabled")
+    end
+
+    # A skip with only: keeps the callback for every other action, so protection stays on.
+    it "reads protection as enabled with the scope when the file skips the callback for some actions" do
+      File.write(app_controller, <<~RUBY)
+        class ApplicationController < ActionController::Base
+          skip_before_action :verify_authenticity_token, only: :webhook
+        end
+      RUBY
+      stub_const("ApplicationController", Class.new(ActionController::Base) {
+        protect_from_forgery with: :exception
+        skip_before_action :verify_authenticity_token, only: :webhook
+      })
+
+      expect(introspector.call[:csrf]).to include(default: "enabled", skipped_for: "only: :webhook")
     end
   end
 
@@ -229,6 +280,21 @@ RSpec.describe RailsAiContext::Introspectors::SecurityIntrospector, "AST edge ca
       autoload_application_controller("class ApplicationController < ActionController::Base\n  include MissingConcern\n  skip_forgery_protection\nend\n")
 
       expect(introspector.call[:csrf]).to include(default: "skipped (skip_forgery_protection present)")
+    end
+
+    it "reads protection as enabled when the file skips it only under a condition" do
+      config.default_protect_from_forgery = true
+      autoload_application_controller("class ApplicationController < ActionController::Base\n  include MissingConcern\n  skip_forgery_protection if: :json_request?\nend\n")
+
+      expect(introspector.call[:csrf]).to include(default: "enabled", skipped_for: "if: :json_request?")
+    end
+
+    it "names every conditional skip" do
+      config.default_protect_from_forgery = true
+      autoload_application_controller("class ApplicationController < ActionController::Base\n  include MissingConcern\n" \
+                                      "  skip_before_action :verify_authenticity_token, only: :webhook\n  skip_forgery_protection if: :json_request?\nend\n")
+
+      expect(introspector.call[:csrf]).to include(default: "enabled", skipped_for: "only: :webhook; if: :json_request?")
     end
   end
 

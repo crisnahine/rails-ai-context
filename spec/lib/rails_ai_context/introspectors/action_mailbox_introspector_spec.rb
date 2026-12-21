@@ -115,4 +115,28 @@ RSpec.describe RailsAiContext::Introspectors::ActionMailboxIntrospector do
       expect(result[:mailboxes].map { |m| m.slice(:name, :routed_from) }).to eq([ { name: "SMSMailbox", routed_from: [ "/^sms@/i" ] } ])
     end
   end
+
+  # Without a boot this process never loads the app's frameworks, so defined?(ActionMailbox) said false
+  # next to the mailboxes it listed. config/application.rb says what the app loads.
+  describe "installed without a boot" do
+    def static_installed(application_rb)
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config"))
+        FileUtils.mkdir_p(File.join(dir, "app", "mailboxes"))
+        File.write(File.join(dir, "config", "application.rb"), application_rb)
+        File.write(File.join(dir, "app", "mailboxes", "application_mailbox.rb"),
+                   "class ApplicationMailbox < ActionMailbox::Base\n  routing all: :inbox\nend\n")
+        hide_const("ActionMailbox")
+        described_class.new(RailsAiContext::StaticApp.new(dir)).call[:installed]
+      end
+    end
+
+    it "says installed when config/application.rb requires rails/all" do
+      expect(static_installed("require \"rails/all\"\n")).to be true
+    end
+
+    it "says not installed when config/application.rb picks railties and leaves Action Mailbox out" do
+      expect(static_installed("require \"rails\"\nrequire \"active_record/railtie\"\n")).to be false
+    end
+  end
 end

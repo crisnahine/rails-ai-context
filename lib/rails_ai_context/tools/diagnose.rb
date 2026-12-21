@@ -444,8 +444,12 @@ module RailsAiContext
           klass = Introspectors::EagerLoad.constant(receiver)
           return [ false, nil ] unless klass.is_a?(Module)
 
+          # Private counts as defined, as live_method_defined? counts it: the
+          # error for calling one says so rather than "undefined".
+          defined = class_receiver ? klass.respond_to?(name, true) : klass.method_defined?(name) || klass.private_method_defined?(name)
+          return [ true, nil ] if defined
+
           names = (class_receiver ? klass.public_methods : klass.public_instance_methods).map(&:to_s)
-          return [ true, nil ] if names.include?(name)
 
           [ false, ::DidYouMean::SpellChecker.new(dictionary: names).correct(name).first ]
         rescue StandardError, ScriptError => e
@@ -588,10 +592,9 @@ module RailsAiContext
         def gather_context(parsed, classification, file, line, action)
           lines = []
 
-          ctrl, act = action.split("#", 2) if action
-          if ctrl && act
+          ctrl_class, act = controller_action(action)
+          if ctrl_class
             add_section(lines, "Controller Context", report_error: true) do
-              ctrl_class = ctrl.end_with?("Controller") ? ctrl : "#{ctrl.camelize}Controller"
               compose(GetControllers, controller: ctrl_class, action: act)
             end
           end
@@ -603,7 +606,7 @@ module RailsAiContext
           end
 
           if classification[:type] == :schema_mismatch
-            table = parsed[:message].match(/(?:table|relation)\s+["']?(\w+)["']?/i)&.[](1)
+            table = schema_error_table(parsed[:message])
             add_section(lines, "Schema Context") { compose(GetSchema, table: table) } if table
           end
 
@@ -622,6 +625,29 @@ module RailsAiContext
           end
 
           lines
+        end
+
+        # Where each adapter names the table in a missing table or column
+        # error. A schema-qualified name ("public.widgets", MySQL's
+        # "app_development.widgets") gives the table, never the schema.
+        SCHEMA_ERROR_TABLE = [
+          /relation\s+"(?:\w+\.)?(\w+)"/i,                       # PG: relation "widgets" does not exist
+          /column\s+"?(\w+)"?\."?\w+"?\s+does not exist/i,        # PG: column widgets.sku does not exist
+          /no such table:\s+(?:\w+\.)?(\w+)/i,                   # SQLite
+          /no such column:\s+"?(\w+)"?\.\w+/i,                   # SQLite: no such column: widgets.sku
+          /table\s+(\w+)\s+has no column named/i,                # SQLite insert
+          /table\s+'(?:\w+\.)?(\w+)'\s+doesn't exist/i,          # MySQL
+          /unknown column\s+'(\w+)\.\w+'/i,                     # MySQL: Unknown column 'widgets.sku'
+          /(?:table|relation)\s+["']?(\w+)["']?/i
+        ].freeze
+
+        def schema_error_table(message)
+          SCHEMA_ERROR_TABLE.each do |pattern|
+            if (m = message.to_s.match(pattern))
+              return m[1]
+            end
+          end
+          nil
         end
 
         # A sub-tool's answer as a titled section. An empty answer adds nothing;
@@ -683,24 +709,53 @@ module RailsAiContext
             end
           end
 
-          # RecordNotFound - check if there's a set_* before_action
-          if classification[:type] == :record_not_found && action
-            ctrl, act = action.split("#", 2)
-            if ctrl && act
-              begin
-                ctrl_class = ctrl.end_with?("Controller") ? ctrl : "#{ctrl.camelize}Controller"
-                result = compose(GetControllers, controller: ctrl_class, action: act)
-                text = response_text(result)
-                if text.include?("set_") && text.include?("find")
-                  return "The `set_*` before_action uses `.find` which raises RecordNotFound. " \
-                         "The record with the given ID doesn't exist or doesn't belong to the current user. " \
-                         "Check if the record was deleted or if the user is authorized to access it."
-                end
-              rescue => e; RailsAiContext.debug_fail(e, nil, label: "diagnose specific cause"); end
-            end
+          # RecordNotFound - a set_* before_action that runs for the action and calls .find
+          if classification[:type] == :record_not_found && (filter, call = finding_filter(action))
+            return "The `#{filter}` before_action uses `.#{call}` which raises RecordNotFound. " \
+                   "The record with the given ID doesn't exist or doesn't belong to the current user. " \
+                   "Check if the record was deleted or if the user is authorized to access it."
           end
 
           nil
+        end
+
+        # "posts#show" as the controller class and the action, or nil.
+        def controller_action(action)
+          ctrl, act = action.to_s.split("#", 2)
+          return nil unless ctrl.present? && act.present?
+
+          [ ctrl.end_with?("Controller") ? ctrl : "#{ctrl.camelize}Controller", act ]
+        end
+
+        # The set_* before_action in the action's chain whose def calls find or find_by!, and that call.
+        def finding_filter(action)
+          ctrl_class, act = controller_action(action)
+          return nil unless ctrl_class
+
+          ctx = cached_context
+          root = rails_app.root.to_s
+          lookup = RailsAiContext::Introspectors::ActionPresence.lookup(root, RailsAiContext::Payload.controllers(ctx))
+          own = lookup.call(ctrl_class)
+          resolver = RailsAiContext::Introspectors::ActionResolver
+          chain = RailsAiContext::ActionFilters.for(ctx, ctrl_class, act, source: own, root: root)[:chain]
+          ancestors = nil
+          chain.each do |f|
+            next unless f[:kind].to_s == "before" && f[:name].to_s.start_with?("set_")
+
+            # Ruby finds the def through the controller's ancestors, wherever the filter was declared.
+            ancestors ||= RailsAiContext::Introspectors::ActionPresence.read(
+              root, ctrl_class, own, prefix: ctrl_class.delete_suffix("Controller").underscore, lookup: lookup
+            ).ancestors
+            concern = f[:from_concern] && (path = RailsAiContext::ConcernPaths.find_file(root, f[:from_concern])) && safe_read(path)
+            # A class or module it could not read may hold the def Ruby runs, so the lookup stops there.
+            owners = [ *ancestors, [ concern, f[:from_concern] ] ].take_while(&:first)
+            body = owners.lazy.filter_map { |source, owner| resolver.method_body(source, f[:name].to_s, owner: owner) }.first
+            call = body && RailsAiContext::RubySource.code_only(body[:code])[/\.(find(?:_by!)?)(?![\w?!])/, 1]
+            return [ f[:name].to_s, call ] if call
+          end
+          nil
+        rescue => e
+          RailsAiContext.debug_fail(e, nil, label: "diagnose specific cause")
         end
 
         def gather_git_context(file, file_refs)

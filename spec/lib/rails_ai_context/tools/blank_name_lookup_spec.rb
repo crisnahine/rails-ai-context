@@ -17,7 +17,7 @@ RSpec.describe "a blank name given to a by-name lookup" do
     FileUtils.mkdir_p(File.join(tmpdir, "app", "services"))
     File.write(File.join(tmpdir, "app", "services", "notify_service.rb"), "class NotifyService\n  def call; end\nend\n")
     allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
-    RailsAiContext::Tools::BaseTool.reset_all_caches! if RailsAiContext::Tools::BaseTool.respond_to?(:reset_all_caches!)
+    RailsAiContext::Tools::BaseTool.reset_all_caches!
   end
 
   after { FileUtils.remove_entry(tmpdir) }
@@ -34,8 +34,6 @@ RSpec.describe "a blank name given to a by-name lookup" do
   }.each do |tool, (param, kind)|
     [ "", "   " ].each do |blank|
       it "#{tool.tool_name} answers #{param}: #{blank.inspect} as blank" do
-        tool.reset_cache!
-
         text = tool.call(**{ param => blank }).content.first[:text]
 
         expect(text).to eq("The #{kind} name is blank. Give one, or omit `#{param}` to list them all.")

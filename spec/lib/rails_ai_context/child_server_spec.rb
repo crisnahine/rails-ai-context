@@ -94,7 +94,9 @@ RSpec.describe RailsAiContext::ChildServer do
   it "stops reading quietly where passing a line on finds the client gone" do
     child = described_class.new({}, [ RbConfig.ruby, "-e", "$stdout.sync = true; puts '{\"jsonrpc\":\"2.0\",\"method\":\"x\"}'; sleep 1" ],
                                 chdir: Dir.pwd) { raise Errno::EPIPE }
-    Timeout.timeout(10) { sleep 0.1 until child.gone? }
+    stopped = Queue.new
+    child.on_exit { |reason| stopped << reason }
+    Timeout.timeout(10) { stopped.pop }
 
     expect($stderr.string).not_to include("terminated with exception")
   ensure

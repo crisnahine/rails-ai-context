@@ -10,6 +10,15 @@ module RailsAiContext
     ERB_SENTINEL = "__rails_ai_context_erb__"
     # `ENV["X"].presence || "mysql2"`: the literal is what runs with the variable unset.
     ERB_DEFAULT = /\|\|\s*(["'])([\w.-]+)\1\s*\z/
+    # Tokens that open and close a block whose values neutralize_erb cannot pick a branch for.
+    # A modifier `if` lexes as KEYWORD_IF_MODIFIER and `while x do` as KEYWORD_DO_LOOP, so neither counts.
+    BLOCK_OPENERS = %i[KEYWORD_IF KEYWORD_UNLESS KEYWORD_WHILE KEYWORD_UNTIL KEYWORD_CASE KEYWORD_FOR
+                       KEYWORD_BEGIN KEYWORD_DO KEYWORD_DO_BLOCK KEYWORD_DO_LAMBDA KEYWORD_DEF KEYWORD_CLASS KEYWORD_MODULE
+                       LAMBDA_BEGIN].freeze
+    BLOCK_CLOSERS = %i[KEYWORD_END BRACE_RIGHT].freeze
+    NOT_CODE = %i[COMMENT NEWLINE EOF].freeze
+    # `key: value` with a plain or quoted value; an alias, an anchor or a block scalar is left as written.
+    BLOCK_VALUE = /^([ \t]*(?:-[ \t]+)?[^\s#:-][^:\n]*:[ \t]+)(?![*&|>#])\S.*$/
     # ActiveRecord.protocol_adapters' defaults.
     URL_SCHEME_ADAPTERS = { "postgres" => "postgresql", "mysql" => "mysql2", "sqlite" => "sqlite3" }.freeze
 
@@ -153,11 +162,52 @@ module RailsAiContext
     end
 
     # An output tag becomes an unknown marker, other tags go, and both keep their
-    # newlines so the rest of the file parses at its written indentation.
+    # newlines so the rest of the file parses at its written indentation. A value
+    # inside a block (`<% if %>`, `<% each do %>`), or on a line a code tag cuts into,
+    # is unknown too: every branch stays in the text, and the one YAML keeps need not be the one that runs.
     def neutralize_erb(content)
-      content.gsub(RailsAiContext::ErbSource::TAG) do |tag|
-        (tag.start_with?("<%=") ? ERB_SENTINEL + erb_default(Regexp.last_match(1).to_s).to_s : "") + ("\n" * tag.count("\n"))
+      depth = 0
+      last = 0
+      line = 0
+      cut_lines = []
+      out = +""
+      content.scan(RailsAiContext::ErbSource::TAG) do
+        match = Regexp.last_match
+        text = in_block(content[last...match.begin(0)], depth)
+        out << text
+        line += text.count("\n")
+        tag, code = match[0], match[1].to_s
+        if tag.start_with?("<%=")
+          out << ERB_SENTINEL + erb_default(code).to_s
+        elsif !RailsAiContext::ErbSource.comment?(code)
+          change, runs = block_change(code)
+          cut_lines << line if runs && out[((out.rindex("\n") || -1) + 1)..].match?(/\S/)
+          depth = [ depth + change, 0 ].max
+        end
+        out << ("\n" * tag.count("\n"))
+        line += tag.count("\n")
+        last = match.end(0)
       end
+      out << in_block(content[last..], depth)
+      return out if cut_lines.empty?
+
+      lines = out.lines
+      cut_lines.each { |index| lines[index] = in_block(lines[index], 1) }
+      lines.join
+    end
+
+    # [net blocks the code opens, whether it holds code at all], from Prism's tokens.
+    def block_change(code)
+      cut = AstCache.nesting_cut(code)
+      tokens = Prism.lex(cut ? code.byteslice(0, cut) : code, version: AstCache::NEWEST_GRAMMAR).value.map { |token, _| token.type }
+      # prism 2 splits BRACE_LEFT into _HASH and _ARGUMENT kinds.
+      opened = tokens.count { |type| BLOCK_OPENERS.include?(type) || type.start_with?("BRACE_LEFT") }
+      # Text past a nesting cut goes unread, so its block counts as left open.
+      [ opened - tokens.count { |type| BLOCK_CLOSERS.include?(type) } + (cut ? 1 : 0), tokens.any? { |type| !NOT_CODE.include?(type) } ]
+    end
+
+    def in_block(text, depth)
+      depth.positive? ? text.gsub(BLOCK_VALUE) { "#{Regexp.last_match(1)}#{ERB_SENTINEL}" } : text
     end
 
     def erb_default(code)

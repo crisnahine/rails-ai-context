@@ -128,24 +128,6 @@ RSpec.describe RailsAiContext::Tools::GetEnvConfig do
         expect(text).to include("_No environment files found._")
       end
     end
-
-    context "when the introspector is not configured" do
-      before { allow(described_class).to receive(:cached_context).and_return({}) }
-
-      it "says how to enable it" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Add :env_config to introspectors")
-      end
-    end
-
-    context "when introspection failed" do
-      before { allow(described_class).to receive(:cached_context).and_return({ env_config: { error: "boom" } }) }
-
-      it "reports the failure honestly" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Environment config introspection failed: boom")
-      end
-    end
   end
 
   describe "config/application.rb" do

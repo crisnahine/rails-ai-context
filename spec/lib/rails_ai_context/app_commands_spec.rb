@@ -73,8 +73,13 @@ RSpec.describe RailsAiContext::AppCommands do
       expect(described_class.setup(@root)).to eq("bin/rails db:create db:migrate")
     end
 
-    it "names none without a database config or bin/rails" do
+    it "names no setup for bin/rails without a database config" do
       touch("bin/rails")
+      expect(described_class.setup(@root)).to be_nil
+    end
+
+    it "names no setup for a database config without bin/rails" do
+      touch("config/database.yml")
       expect(described_class.setup(@root)).to be_nil
     end
   end

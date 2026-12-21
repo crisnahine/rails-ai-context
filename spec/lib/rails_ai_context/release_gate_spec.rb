@@ -26,10 +26,12 @@ RSpec.describe "the release workflow" do
   end
 
   # release.yml grants itself contents: write and id-token: write for the
-  # publish. A called workflow that states nothing inherits them on every one
-  # of the 21 test legs, which run third-party gem code.
-  it "runs the unit matrix with no more than read access" do
-    expect(workflow("unit-matrix.yml")["jobs"]["test"]["permissions"]).to eq("contents" => "read")
+  # publish. A called workflow that states nothing inherits them on every
+  # test leg, Linux and the macOS and Windows ones, which run third-party gem code.
+  it "runs every unit matrix job with no more than read access" do
+    jobs = workflow("unit-matrix.yml")["jobs"]
+
+    expect(jobs.transform_values { |job| job["permissions"] }).to eq(jobs.keys.to_h { |name| [ name, { "contents" => "read" } ] })
   end
 
   it "installs ripgrep before the steps that run the specs" do
@@ -75,10 +77,36 @@ RSpec.describe "the release workflow" do
     expect(matrix["exclude"]).not_to include("ruby" => ruby, "rails" => rails)
   end
 
+  # The MCP registry lists the release's mcpb, so the release packs it from the
+  # mcpb folder a PR can review, never from a file an older release holds.
+  it "packs the mcpb from the mcpb folder, stamped and validated before the upload" do
+    script = workflow("release.yml")["jobs"]["publish"]["steps"].map { |step| step["run"].to_s }.join("\n")
+    stamp = script.index("mcpb/manifest.json")
+    validate = script.index("validate mcpb/manifest.json")
+    pack = script.index("pack mcpb rails-ai-context-mcp.mcpb")
+    upload = script.index("upload \"$TAG\" rails-ai-context-mcp.mcpb")
+
+    expect(script).not_to include("gh release download")
+    expect([ stamp, validate, pack, upload ]).to all(be_an(Integer))
+    expect([ stamp, validate, pack, upload ]).to eq([ stamp, validate, pack, upload ].sort)
+  end
+
   # Without this step every CI leg would install ripgrep, run no examples and pass.
   it "runs the specs on the per-commit path" do
     ci_only = matrix_steps.select { |step| step["if"].to_s.include?("!inputs.release_gate") }
 
     expect(ci_only.map { |step| step["run"].to_s }).to include("bundle exec rspec")
+  end
+
+  # The macOS and Windows legs are a job of their own, so the checks above,
+  # which read the test job, say nothing about them.
+  it "runs the specs on the macOS and Windows legs, on both paths" do
+    steps = workflow("unit-matrix.yml")["jobs"]["os"]["steps"]
+    ci_only, release_only = steps.select { |step| step["if"].to_s.include?("inputs.release_gate") }
+      .partition { |step| step["if"].to_s.include?("!inputs.release_gate") }
+      .map { |group| group.map { |step| step["run"].to_s } }
+
+    expect(ci_only).to include(a_string_starting_with("bundle exec rspec"))
+    expect(release_only).to include(a_string_starting_with("bundle exec rspec"))
   end
 end

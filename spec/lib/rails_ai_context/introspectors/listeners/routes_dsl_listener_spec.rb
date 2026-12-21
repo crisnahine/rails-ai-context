@@ -31,6 +31,82 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RoutesDslListener do
     expect(records).to all(include(controller: "posts", restful: true))
   end
 
+  # Rails draws a scope inside a resource whose outer scope and own `as:` are both empty.
+  it "reads a scope inside a resource named with empty as: options" do
+    records = route_records('Rails.application.routes.draw do
+      scope as: "" do
+        resources :posts, as: "" do
+          scope "x" do
+            get "y", to: "a#b"
+          end
+        end
+      end
+    end')
+    expect(records.map { |r| [ r[:verb], r[:path], r[:action] ] }).to include(
+      [ "GET", "/x/posts/:_id/y", "b" ], [ "GET", "/posts", "index" ], [ "GET", "/posts/new", "new" ], [ "DELETE", "/posts/:id", "destroy" ]
+    )
+  end
+
+  # The names RouteSet#draw gives on Rails 7.0 to 8.1: a scope joins an empty name with "_", a route drops empty parts.
+  describe "route names under an empty as: or shallow_prefix:" do
+    def names(source)
+      route_records("Rails.application.routes.draw do\n#{source}\nend").filter_map { |r| [ r[:verb], r[:path], r[:name] ] if r[:name] }
+    end
+
+    it "names a resource's routes and its member, collection and new routes without the empty name, each name once" do
+      expect(names(<<~RUBY)).to contain_exactly(
+        resources :posts, as: "" do
+          member { get :preview }
+          collection { get :search }
+          get :draft, on: :new
+          get :peek, on: :member
+        end
+        resource :profile, as: "" do
+          get :export
+        end
+      RUBY
+        [ "GET", "/posts/:id/preview", "preview" ], [ "GET", "/posts/search", "search__index" ], [ "GET", "/posts/new/draft", "draft_new" ],
+        [ "GET", "/posts/:id/peek", "peek" ], [ "GET", "/posts", "_index" ], [ "GET", "/posts/new", "new" ], [ "GET", "/posts/:id/edit", "edit" ],
+        [ "GET", "/profile/export", "export" ]
+      )
+    end
+
+    it "keeps the empty name's underscore in the prefix of the routes nested under it" do
+      expect(names(<<~RUBY)).to include([ "GET", "/x/posts/:_id/y", "__y" ])
+        scope as: "" do
+          resources :posts, as: "" do
+            scope "x" do
+              get "y", to: "a#b"
+            end
+          end
+        end
+      RUBY
+      shallow = names('resources :articles, shallow: true, shallow_prefix: "" do resources :comments end')
+      expect(shallow).to include([ "GET", "/articles/:article_id/comments", "_article_comments" ], [ "GET", "/comments/:id", "comment" ],
+                                 [ "GET", "/articles/:article_id/comments/new", "new__article_comment" ])
+      expect(names('resources :posts do scope as: "" do get "foo" end end')).to include([ "GET", "/posts/:post_id/foo", "_post_foo" ])
+    end
+
+    it "joins a resource's own shallow_prefix: nil onto the outer prefix with its underscore" do
+      expect(names('namespace :o do resources :items, shallow_prefix: nil, shallow: true do resources :parts end end')).to include(
+        [ "GET", "/o/items/:id", "o__item" ], [ "GET", "/o/parts/:id", "o__part" ], [ "GET", "/o/items", "o_items" ]
+      )
+      expect(names('namespace :o do resources :items, shallow_prefix: nil do resources :parts, shallow: true end end')).to include(
+        [ "GET", "/o/items/:id", "o_item" ], [ "GET", "/o/parts/:id", "o__part" ]
+      )
+      expect(names('resources :items, shallow_prefix: nil, shallow: true do resources :parts end')).to include([ "GET", "/parts/:id", "part" ])
+    end
+
+    it "lets a member route named with an empty as: take the resource's own name" do
+      expect(names(<<~RUBY)).to include([ "GET", "/posts/:id/preview", "post" ], [ "GET", "/posts/search", "posts" ])
+        resources :posts do
+          get :preview, on: :member, as: ""
+          collection { get :search, as: "" }
+        end
+      RUBY
+    end
+  end
+
   # Rails' Resource#default_actions: an api_only route set draws no new or
   # edit, so an API app's static answer listed helpers that do not exist.
   describe "an api_only app" do
@@ -1077,6 +1153,36 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RoutesDslListener do
     expect(results.none? { |r| r[:type] == :route }).to be(true)
   end
 
+  # Devise's devise_for takes `options[:as] ||= @scope[:as]`; the expectations are what
+  # Devise::Mapping gives over ActionDispatch::Routing::RouteSet#draw on Rails 7.0, 7.2 and 8.1.
+  it "names a devise_for's mappings by its own as, else the enclosing scope's" do
+    {
+      'scope as: "shop" do devise_for :buyers end' => [ [ "shop/buyers" ], [ "shop_buyer" ] ],
+      'namespace :admin do devise_for :admins end' => [ [ "admin/admins" ], [ "admin_admin" ] ],
+      'scope as: "shop" do devise_for :buyers, as: "store" end' => [ [ "store/buyers" ], [ "store_buyer" ] ],
+      'namespace :api do namespace :v1 do devise_for :users end end' => [ [ "api_v1/users" ], [ "api_v1_user" ] ],
+      'namespace :api do scope as: nil do devise_for :keys end end' => [ [ "api_/keys" ], [ "api__key" ] ],
+      'namespace :admin do devise_for :admins, as: nil, singular: :boss end' => [ [ "admin/admins" ], [ "boss" ] ],
+      'resources :accounts do devise_for :owners end' => [ [ "owners" ], [ "owner" ] ],
+      'resources :accounts do resources :teams do devise_for :owners end end' => [ [ "account/owners" ], [ "account_owner" ] ],
+      'resources :accounts do scope as: "x" do devise_for :ys end end' => [ [ "x/ys" ], [ "x_y" ] ],
+      'resources :accounts, shallow: true do resources :teams do member do devise_for :ys end end end' => [ [ "ys" ], [ "y" ] ],
+      'scope as: "" do devise_for :empties end' => [ [ "empties" ], [ "empty" ] ],
+      'with_options as: "w" do devise_for :ys end' => [ [ "w/ys" ], [ "w_y" ] ]
+    }.each do |source, (paths, scopes)|
+      record = routes_for(source).find { |r| r[:macro] == :devise_for }
+      expect([ source, record[:scoped_paths], record[:scopes] ]).to eq([ source, paths, scopes ])
+    end
+  end
+
+  it "names no devise_for mapping whose as the source does not spell" do
+    [ "devise_for :users, as: AUTH_SCOPE", "scope as: PREFIX do devise_for :users end",
+      "devise_for :users, as: scope_name", "namespace :admin do scope as: PREFIX do devise_for :users end end" ].each do |source|
+      record = routes_for(source).find { |r| r[:macro] == :devise_for }
+      expect([ source, record[:scoped_paths], record[:scopes] ]).to eq([ source, nil, nil ])
+    end
+  end
+
   it "honors path: and controller: overrides on resources" do
     records = route_records('resources :posts, path: "articles", controller: "articles", only: [:index]')
     expect(records.first).to include(path: "/articles", controller: "articles")
@@ -1210,6 +1316,33 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RoutesDslListener do
       get "/admin/settings"
     end')
     expect(results.none? { |r| r[:type] == :route }).to be(true)
+  end
+
+  # Live (actionpack 8.0.5.2): x_y, k_y, c_y, b_y, w, and only GET /posts.
+  it "reads a ** of a literal hash or of a constant holding one, and a with_options constant" do
+    {
+      'namespace :admin, **{ as: "x" } do get "y", to: "a#b" end' => [ [ "/admin/y", "x_y" ] ],
+      "OPTS = { as: \"k\" }.freeze\nnamespace :admin, **OPTS do get \"y\", to: \"a#b\" end" => [ [ "/admin/y", "k_y" ] ],
+      'namespace :admin, as: :b, **{ as: :c } do get "y", to: "a#b" end' => [ [ "/admin/y", "c_y" ] ],
+      'namespace :admin, **{ as: :c }, as: :b do get "y", to: "a#b" end' => [ [ "/admin/y", "b_y" ] ],
+      "W = { as: :w }\nwith_options W do get \"y\", to: \"a#b\" end" => [ [ "/y", "w" ] ],
+      "resources :posts, **{ only: [:index] }" => [ [ "/posts", "posts" ] ]
+    }.each do |source, expected|
+      expect([ source, route_records(source).map { |r| [ r[:path], r[:name] ] } ]).to eq([ source, expected ])
+    end
+    record = route_records('get "p/:id", to: "a#b", **{ constraints: { id: /\d+/ } }').first
+    expect(record[:constraints]).to eq("{id: /\\d+/}")
+  end
+
+  it "records a scope, with_options or root under a ** it cannot read as dynamic" do
+    [ 'namespace :admin, **OPTS do get "y", to: "a#b" end',
+      'scope **OPTS do get "y", to: "a#b" end',
+      'with_options **OPTS do get "y", to: "a#b" end',
+      'with_options opts do get "y", to: "a#b" end',
+      'namespace :admin do root "a#b", **OPTS end' ].each do |source|
+      results = routes_for(source)
+      expect([ source, results.map { |r| r[:type] } ]).to eq([ source, [ :dynamic ] ])
+    end
   end
 
   it "records a with_options block that takes the merger as a parameter as dynamic" do
@@ -1376,7 +1509,8 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RoutesDslListener do
     )
   end
 
-  # What a live RouteSet draws from the same block.
+  # What a live RouteSet draws from the same block without the unnamed line: Rails raises
+  # "Missing :action key" on that line, and the static tier drops that one route.
   it "routes to the controller a scope names, as Rails does" do
     records = route_records(<<~RUBY)
       Rails.application.routes.draw do
@@ -2165,7 +2299,7 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RoutesDslListener do
       expect(results.map { |r| [ r[:type], r[:macro] ] }).to eq([ %i[dynamic get] ] * 5 + [ %i[dynamic add_z], %i[dynamic get], %i[dynamic get] ])
     end
 
-    # A live RouteSet draws /admin/items, /staff/items and /home, then /a, /a/extra, /b, /b/extra, then /a, /b.
+    # A live RouteSet draws /admin/items, /staff/items and /home, then /a, /a/extra, /b, /b/extra, then /a/extra, /b/extra for PAGES = %w[a b].
     it "walks the body of a loop it does not unroll, so a call into a method of the file counts" do
       results = routes_for('Rails.application.routes.draw do
         def section(name)
@@ -2374,7 +2508,8 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RoutesDslListener do
       end
     end
 
-    # A live RouteSet draws /az and /bz for each of these: the string ends up changed through what holds it.
+    # A live RouteSet draws a changed path for each of these (/az and /bz, or /z twice for the index write):
+    # the string ends up changed through what holds it.
     it "does not unroll a block that changes its variable through an alias, a holder, a block or a lambda" do
       bodies = [
         'y = true ? x : "q"; y << "z"', 'y = x || "q"; y << "z"', 'y = x.presence || "q"; y << "z"',
@@ -2509,6 +2644,95 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RoutesDslListener do
         [ "things", "GET", "/things", "things#index" ],
         [ "a", "GET", "/a", "b#d" ]
       ])
+    end
+
+    it "gives a namespace with as: nil no name prefix, and one with path: nil no path" do
+      routes = drawn(<<~RUBY)
+        Rails.application.routes.draw do
+          namespace :admin, as: nil do
+            resources :posts, only: :index
+          end
+          namespace :ops, path: nil do
+            resources :jobs, only: :index
+          end
+        end
+      RUBY
+
+      expect(routes).to eq([
+        [ "posts", "GET", "/admin/posts", "admin/posts#index" ],
+        [ "ops_jobs", "GET", "/jobs", "ops/jobs#index" ]
+      ])
+    end
+
+    it "claims no _index suffix for a resource whose as: is a constant" do
+      routes = drawn(<<~RUBY)
+        Rails.application.routes.draw do
+          resources :photos, as: NAME, only: %i[index show]
+        end
+      RUBY
+
+      expect(routes.map(&:first)).to eq([ "[INFERRED]", "[INFERRED]" ])
+    end
+
+    # Rails' merge_as_scope gives "parent_" for a nil `as` under a named scope, on 7.0 to 8.1.
+    it "keeps the outer name and an underscore for as: nil under a named scope, and the shallow prefix likewise" do
+      routes = drawn(<<~RUBY)
+        Rails.application.routes.draw do
+          namespace :api do
+            namespace :admin, as: nil do
+              resources :posts, only: :index
+              resources :boards, only: [], shallow: true do
+                resources :notes, only: :show
+              end
+            end
+            scope as: nil do
+              resources :tags, only: :index
+              resources :lists, only: [], shallow: true do
+                resources :cards, only: :show
+              end
+            end
+            namespace :a, as: nil do
+              namespace :b, as: nil do
+                resources :pins, only: :index
+              end
+            end
+          end
+          namespace :top, as: nil do
+            namespace :inner do
+              resources :xs, only: :index
+            end
+          end
+          scope as: nil do
+            resources :items, only: :index
+          end
+        end
+      RUBY
+
+      expect(routes.map { |name, _, path| [ name, path ] }).to eq([
+        [ "api__posts", "/api/admin/posts" ],
+        [ "api__note", "/api/admin/notes/:id" ],
+        [ "api__tags", "/api/tags" ],
+        [ "api__card", "/api/cards/:id" ],
+        [ "api___pins", "/api/a/b/pins" ],
+        [ "inner_xs", "/top/inner/xs" ],
+        [ "items", "/items" ]
+      ])
+    end
+
+    it "keeps the outer name and an underscore for scope as: nil in a resource's block" do
+      routes = drawn(<<~RUBY)
+        Rails.application.routes.draw do
+          namespace :api do
+            resources :boards, only: [] do
+              scope as: nil do
+                get :x
+              end
+            end
+          end
+        end
+      RUBY
+
+      expect(routes.map { |name, _, path| [ name, path ] }).to eq([ [ "api__board_x", "/api/boards/:board_id/x" ] ])
     end
 
     # Rails 8.1's namespace fills a nil module: with the namespace's name; before 8.1 an explicit nil means no module.

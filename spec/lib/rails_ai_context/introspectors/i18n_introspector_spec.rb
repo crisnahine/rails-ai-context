@@ -192,6 +192,19 @@ RSpec.describe RailsAiContext::Introspectors::I18nIntrospector do
       expect(result[:available_locales]).to eq(%w[en])
     end
 
+    it "does not count an engine's locales again through a directory link" do
+      result = static_result("en.yml" => "en:\n  hello: Hello\n") do |dir|
+        FileUtils.mkdir_p(File.join(dir, "shared", "alpha", "config", "locales"))
+        FileUtils.touch(File.join(dir, "shared", "alpha", "alpha.gemspec"))
+        File.write(File.join(dir, "shared", "alpha", "config", "locales", "en.yml"), "en:\n  a: A\n")
+        FileUtils.mkdir_p(File.join(dir, "components"))
+        File.symlink("../shared/alpha", File.join(dir, "components", "alpha"))
+      end
+
+      expect(result[:in_repo_locale_dirs]).to eq(1)
+      expect(result[:in_repo_locale_files]).to eq(1)
+    end
+
     # A plugin with locales may have no app/ at all.
     it "counts a plugin's locale files when the plugin has no app directory" do
       result = static_result("en.yml" => "en:\n  hello: Hello\n") do |dir|
@@ -569,6 +582,13 @@ RSpec.describe RailsAiContext::Introspectors::I18nIntrospector do
       expect(result[:default_locale]).to eq("de")
       expect(result[:locale_coverage]).to be_empty
       expect(result[:locales_without_translations]).to be_empty
+    end
+
+    it "reads a hyphenated default_locale written as a quoted symbol" do
+      result = static_result("en.yml" => "en:\n  hello: Hello\n", "zh-CN.yml" => "zh-CN:\n  hello: Ni hao\n") do |dir|
+        File.write(File.join(dir, "config", "application.rb"), "config.i18n.default_locale = :\"zh-CN\"\n")
+      end
+      expect(result[:default_locale]).to eq("zh-CN")
     end
 
     it "honours a bare I18n.default_locale in an initializer" do

@@ -26,7 +26,9 @@ module RailsAiContext
     }.freeze
 
     # Column types only one database has, as schema.rb and migrations write
-    # them. A table with jsonb columns is not on MySQL or SQLite.
+    # them. A table with jsonb columns is not on MySQL or SQLite. A MySQL dump
+    # writes its sized text and blob columns as `t.text "bio", size: :long`, and
+    # only MySQL has unsigned columns, so the readers' size: and unsigned: say MySQL too.
     POSTGRES_ONLY_TYPES = %w[jsonb hstore inet cidr citext tsvector ltree macaddr interval].freeze
     MYSQL_ONLY_TYPES = %w[tinytext mediumtext longtext tinyblob mediumblob longblob].freeze
 
@@ -124,7 +126,7 @@ module RailsAiContext
 
       columns = schema[:tables].values.flat_map { |table| table.is_a?(Hash) ? Array(table[:columns]) : [] }
       postgres = columns.any? { |c| c[:array] || POSTGRES_ONLY_TYPES.include?(c[:type].to_s) }
-      mysql = columns.any? { |c| MYSQL_ONLY_TYPES.include?(c[:type].to_s) }
+      mysql = columns.any? { |c| MYSQL_ONLY_TYPES.include?(c[:type].to_s) || c[:unsigned] == true || c[:size] }
       return nil if postgres == mysql
 
       postgres ? "PostgreSQL" : "MySQL"

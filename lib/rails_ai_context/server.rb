@@ -25,7 +25,7 @@ module RailsAiContext
 
     # All built-in tools, auto-discovered from Tools::BaseTool subclasses.
     # Kept as a class method (not a constant) so auto-registration works.
-    # Legacy constant accessor preserved for backwards compatibility.
+    # The old Server::TOOLS constant is served by const_missing below.
     def self.builtin_tools
       Tools::BaseTool.registered_tools
     end
@@ -37,7 +37,7 @@ module RailsAiContext
       if name == :TOOLS
         unless @tools_deprecation_warned
           @tools_deprecation_warned = true
-          $stderr.puts "[rails-ai-context] DEPRECATION: Server::TOOLS is deprecated, use Server.builtin_tools instead" if ENV["DEBUG"]
+          $stderr.puts "[rails-ai-context] DEPRECATION: Server::TOOLS is deprecated, use Server.builtin_tools instead"
         end
         return builtin_tools
       end
@@ -127,20 +127,20 @@ module RailsAiContext
       RunCache.around do
         names = builtin_tools.map(&:tool_name)
         names |= Tools::GetConfig::SECTIONS.map(&:tool_name) unless get_config_replaced?(config)
-        config.skip_tools.select { |name| names.include?(name) && skipped?(name, config) }.uniq
+        config.skipped_tool_names.select { |name| names.include?(name) && skipped?(name, config) }
       end
     end
 
     # rails_get_config is off once skip_tools turns every section off, or
     # lists it while a custom tool claims the name.
     def self.skipped?(name, config = RailsAiContext.configuration)
-      return config.skip_tools.include?(name) unless name == "rails_get_config"
+      return config.skipped_tool_names.include?(name) unless name == "rails_get_config"
 
       Tools::GetConfig.sections_on(config).empty? || get_config_replaced?(config)
     end
 
     def self.get_config_replaced?(config)
-      config.skip_tools.include?("rails_get_config") &&
+      config.skipped_tool_names.include?("rails_get_config") &&
         resolve_custom_tools(config).any? { |tool| tool_label(tool) == "rails_get_config" }
     end
     private_class_method :get_config_replaced?
@@ -213,8 +213,7 @@ module RailsAiContext
 
     def self.active_tools(config)
       tools = builtin_tools
-      skip = config.skip_tools
-      return tools if skip.empty?
+      return tools if config.skipped_tool_names.empty?
 
       tools.reject { |t| skipped?(t.tool_name, config) }
     end
@@ -398,7 +397,11 @@ module RailsAiContext
       def call_tool(request, *rest, **options, &block)
         Server.with_custom_tools(@custom_tools) do
           name = request[:name]
-          next super(request, *rest, **options, &block) if tools.key?(name)
+          if tools.key?(name)
+            # A BaseTool checks the files itself (SafeCall); a custom tool may read the same cached context.
+            Tools::BaseTool.refresh_if_files_changed! unless tools[name].is_a?(Class) && tools[name] <= Tools::BaseTool
+            next super(request, *rest, **options, &block)
+          end
           next skipped_call(name) if @skipped_tools.include?(name)
 
           section = Tools::GetConfig.retired_section(name)

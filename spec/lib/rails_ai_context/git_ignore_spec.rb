@@ -63,8 +63,14 @@ RSpec.describe RailsAiContext::GitIgnore do
       end
     end
 
-    def ignored?(path)
-      described_class.for_tree(@root).ignored?(path)
+    # Whether the walk search_code runs leaves the file out, from `start` as search_code passes it.
+    def ignored?(path, start: nil)
+      full = File.join(@root, path)
+      FileUtils.mkdir_p(File.dirname(full))
+      FileUtils.touch(full)
+      walked = []
+      described_class.for_tree(@root).each_file(*start) { |_, relative| walked << relative }
+      !walked.include?(path)
     end
 
     it "scopes a nested .gitignore to its own directory" do
@@ -79,7 +85,7 @@ RSpec.describe RailsAiContext::GitIgnore do
       FileUtils.mkdir_p(File.join(@root, ".config"))
       File.write(File.join(@root, ".config", ".gitignore"), "local.rb\n")
 
-      expect(ignored?(".config/local.rb")).to be true
+      expect(ignored?(".config/local.rb", start: File.join(File.realpath(@root), ".config"))).to be true
       expect(ignored?("config/local.rb")).to be false
     end
 

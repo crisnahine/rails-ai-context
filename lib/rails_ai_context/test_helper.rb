@@ -53,15 +53,22 @@ module RailsAiContext
       response
     end
 
-    # Assert that a tool is registered and discoverable.
+    # Assert that the server serves a tool. A custom tool is served in tests only
+    # when the gem's group includes test, so config.custom_tools is applied there.
     #
     #   assert_tool_findable("rails_get_schema")
     #   assert_tool_findable(MyApp::CustomTool)
     #
     def assert_tool_findable(name_or_class)
-      tool_class = resolve_tool(name_or_class)
-      label = name_or_class.is_a?(Class) ? name_or_class.name : name_or_class
-      _test_assert tool_class, "Expected tool '#{label}' to be registered, but it was not found"
+      if name_or_class.is_a?(Class)
+        # A class is findable when the server serves it under its own name, not merely because it exists.
+        found = RailsAiContext::Server.served_tool(name_or_class.tool_name).equal?(name_or_class)
+        label = name_or_class.name
+      else
+        found = resolve_tool(name_or_class)
+        label = name_or_class
+      end
+      _test_assert found, "Expected tool '#{label}' to be registered, but it was not found"
     end
 
     # Assert the response text includes the expected string.
@@ -100,29 +107,24 @@ module RailsAiContext
     def resolve_tool(name_or_class)
       return name_or_class if name_or_class.is_a?(Class) && name_or_class < MCP::Tool
 
-      name = name_or_class.to_s
-      found = all_tools.find do |t|
-        t.tool_name == name ||
-          t.tool_name == "rails_#{name}" ||
-          t.tool_name == "rails_get_#{name}" ||
-          t.tool_name == "get_#{name}"
+      # The tool the MCP server and the CLI serve under the name, so skip_tools,
+      # a custom tool that replaces a built-in and a turned-off section apply here too.
+      RailsAiContext::CLI::ToolRunner.candidate_names(name_or_class.to_s).each do |candidate|
+        found = RailsAiContext::Server.served_tool(candidate)
+        return found if found
       end
-      found || RailsAiContext::CLI::ToolRunner.candidate_names(name)
-        .filter_map { |candidate| RailsAiContext::Tools::GetConfig.retired_section(candidate) }.first&.renderer
-    end
-
-    def all_tools
-      tools = RailsAiContext::Tools::BaseTool.registered_tools
-      tools + RailsAiContext::Server.resolve_custom_tools
+      nil
     end
 
     def available_tool_names
-      all_tools.map(&:tool_name)
+      RailsAiContext::Server.exposed_tools.map(&:tool_name)
     end
 
-    # Framework-agnostic assert: works with both RSpec and Minitest
+    # Framework-agnostic assert: works with both RSpec and Minitest.
+    # Minitest::Spec has an expect of its own (an alias of _), so RSpec is
+    # told apart by its matchers, not by expect.
     def _test_assert(condition, message = nil)
-      if respond_to?(:expect)
+      if respond_to?(:expect) && respond_to?(:be_truthy)
         # RSpec
         expect(condition).to be_truthy, message
       elsif respond_to?(:assert)

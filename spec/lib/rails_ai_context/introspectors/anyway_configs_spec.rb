@@ -6,14 +6,8 @@ require "tmpdir"
 RSpec.describe RailsAiContext::Introspectors::AnywayConfigs do
   around { |example| Dir.mktmpdir { |dir| @root = File.realpath(dir); example.run } }
 
-  def write(rel, body)
-    path = File.join(@root, rel)
-    FileUtils.mkdir_p(File.dirname(path))
-    File.write(path, body)
-  end
-
   it "reads each class's attributes with the env names it reads, its own macros only" do
-    write("app/configs/c_config.rb", <<~RUBY)
+    write_file(@root, "app/configs/c_config.rb", <<~RUBY)
       class CConfig < ::Anyway::Config
         config_name :my_service
         attr_config :url
@@ -34,7 +28,7 @@ RSpec.describe RailsAiContext::Introspectors::AnywayConfigs do
 
   # anyway_config cannot infer a name for Billing::PaymentConfig, so it names no env variable.
   it "keeps a nested class's macros out of the class around it" do
-    write("config/configs/payment_config.rb", <<~RUBY)
+    write_file(@root, "config/configs/payment_config.rb", <<~RUBY)
       module Billing
         class PaymentConfig < ApplicationConfig
           attr_config :api_key, timeout: 30
@@ -56,7 +50,7 @@ RSpec.describe RailsAiContext::Introspectors::AnywayConfigs do
   end
 
   it "reads a class built with Class.new and a block" do
-    write("app/configs/d_config.rb", <<~RUBY)
+    write_file(@root, "app/configs/d_config.rb", <<~RUBY)
       DConfig = Class.new(Anyway::Config) do
         attr_config :host
       end

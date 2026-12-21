@@ -2,7 +2,6 @@
 
 require "spec_helper"
 require "json"
-require "yaml"
 
 RSpec.describe RailsAiContext::McpConfigGenerator do
   let(:tools) { %i[claude cursor copilot opencode codex] }
@@ -762,11 +761,32 @@ RSpec.describe RailsAiContext::McpConfigGenerator do
       # A json before 2.9 stops at a trailing comma; a later one reads it, so
       # the comma is named only where the file has one.
       it "names a trailing comma as the likely stop only where the file has one" do
+        stub_const("JSON::VERSION", "2.20.0")
         error = JSON::ParserError.new("unexpected character at line 1 column 9")
 
         expect(described_class.parse_problem(error, %({"a": 1,}))).to eq("it does not parse as JSON at line 1 column 9 (a trailing comma?)")
         expect(described_class.parse_problem(error, %({"a": 1 "b"}))).to eq("it does not parse as JSON at line 1 column 9")
         expect(described_class.parse_problem(error, %({"a": ",}"}))).to eq("it does not parse as JSON at line 1 column 9")
+      end
+
+      it "leaves out the location of a json that numbers each line after the first one too low" do
+        error = JSON::ParserError.new("expected ',' or '}' after object value, got: '\"y\":' at line 2 column 23")
+
+        stub_const("JSON::VERSION", "2.19.9")
+        expect(described_class.parse_problem(error, %({"x": 1 "y": 2}))).to eq("it does not parse as JSON")
+        stub_const("JSON::VERSION", "2.20.0")
+        expect(described_class.parse_problem(error, %({"x": 1 "y": 2}))).to eq("it does not parse as JSON at line 2 column 23")
+      end
+
+      it "says where a commented config stopped parsing, not that it holds comments" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, ".vscode"))
+          File.write(File.join(dir, ".vscode/mcp.json"), %({\n  // mine\n  "servers": { "x": 1 "y": 2 }\n}\n))
+
+          result = described_class.new(tools: [ :copilot ], output_dir: dir, tool_mode: :mcp, standalone: true).call
+
+          expect(result[:reasons][File.join(dir, ".vscode/mcp.json")]).to match(/\Ait does not parse as JSON( at line 3,? column \d+)?, so it is left/)
+        end
       end
 
       it "reads a // inside a string as no comment" do
@@ -1100,6 +1120,27 @@ RSpec.describe RailsAiContext::McpConfigGenerator do
       end
     end
 
+    # ADR 0005: a workspace-named entry counts as the gem's only when it runs
+    # rails-ai-context serve; any other is somebody's own, in JSON as in TOML.
+    it "keeps a workspace-named entry that runs rails ai:serve, in a JSON config as in Codex's" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, ".codex"))
+        File.write(File.join(dir, ".mcp.json"), JSON.generate("mcpServers" => {
+          "rails-ai-context-a" => { "command" => "bundle", "args" => %w[exec rails ai:serve --app-path a] }
+        }))
+        File.write(File.join(dir, ".codex/config.toml"),
+                   %([mcp_servers.rails-ai-context-a]\ncommand = "bundle"\nargs = ["exec", "rails", "ai:serve", "--app-path", "a"]\n))
+
+        result = generate(dir, tools: %i[claude codex])
+
+        expect(JSON.parse(File.read(File.join(dir, ".mcp.json")))["mcpServers"]["rails-ai-context-a"])
+          .to eq("command" => "bundle", "args" => %w[exec rails ai:serve --app-path a])
+        expect(File.read(File.join(dir, ".codex/config.toml"))).to include(%(args = ["exec", "rails", "ai:serve", "--app-path", "a"]))
+        expect(result[:notes].values).to all(eq("kept rails-ai-context-a, which starts the gem's server with a command of its own, in place of the gem's"))
+        expect(result[:notes].size).to eq(2)
+      end
+    end
+
     # Re-running init after an app went away, or after an app with the same
     # folder name arrived and renamed this one, leaves no entry behind that
     # can only fail or doubles another.
@@ -1270,14 +1311,13 @@ RSpec.describe RailsAiContext::McpConfigGenerator do
     it "leaves a config with comments, or one that does not parse as JSON, alone" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, ".vscode"))
-        jsonc = %({\n  // mine\n  "servers": { "github": { "url": "https://api.example/mcp" }, },\n}\n)
+        jsonc = %({\n  // mine\n  "servers": { "github": { "url": "https://api.example/mcp" } }\n}\n)
         File.write(File.join(dir, ".vscode/mcp.json"), jsonc)
 
         result = generate(dir, tools: [ :copilot ])
 
         expect(result[:failed]).to eq([ File.join(dir, ".vscode/mcp.json") ])
         expect(File.read(File.join(dir, ".vscode/mcp.json"))).to eq(jsonc)
-        # json 3 refuses the comment json 2 passed over: named for it either way.
         expect(result[:reasons][File.join(dir, ".vscode/mcp.json")]).to include("it holds comments")
 
         File.write(File.join(dir, ".vscode/mcp.json"), %({\n  "servers": { "github": { "url": "https://api.example/mcp" } }\n  "inputs": []\n}\n))
@@ -1632,25 +1672,20 @@ RSpec.describe RailsAiContext::McpConfigGenerator do
       end
     end
 
-    def write(path, content)
-      FileUtils.mkdir_p(File.dirname(File.join(@dir, path)))
-      File.write(File.join(@dir, path), content)
-    end
-
     def entry(app_path)
       { "command" => "rails-ai-context", "args" => [ "serve", "--app-path", app_path ] }
     end
 
     it "is the app's own config first" do
-      write("work/a/.mcp.json", "{}")
-      write("work/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context-a" => entry("a") }))
+      write_file(@dir, "work/a/.mcp.json", "{}")
+      write_file(@dir, "work/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context-a" => entry("a") }))
       expect(described_class.serving_config(File.join(@dir, "work/a"), :claude)).to eq(File.join(@dir, "work/a/.mcp.json"))
     end
 
     it "is a workspace's one or two levels up whose entry names the app" do
-      write("work/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context-b" => entry("group/b") }))
-      write("work/.codex/config.toml", %([mcp_servers.rails-ai-context-a]\ncommand = "rails-ai-context"\nargs = ["serve", "--app-path", "a"]\n))
-      write("work/opencode.json", JSON.generate("mcp" => { "rails-ai-context-a" => { "type" => "local", "command" => [ "rails-ai-context", "serve", "--app-path=a" ] } }))
+      write_file(@dir, "work/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context-b" => entry("group/b") }))
+      write_file(@dir, "work/.codex/config.toml", %([mcp_servers.rails-ai-context-a]\ncommand = "rails-ai-context"\nargs = ["serve", "--app-path", "a"]\n))
+      write_file(@dir, "work/opencode.json", JSON.generate("mcp" => { "rails-ai-context-a" => { "type" => "local", "command" => [ "rails-ai-context", "serve", "--app-path=a" ] } }))
 
       expect(described_class.serving_config(File.join(@dir, "work/group/b"), :claude)).to eq(File.join(@dir, "work/.mcp.json"))
       expect(described_class.serving_config(File.join(@dir, "work/a"), :codex)).to eq(File.join(@dir, "work/.codex/config.toml"))
@@ -1658,21 +1693,21 @@ RSpec.describe RailsAiContext::McpConfigGenerator do
     end
 
     it "reads the tool's name for its folder as that folder" do
-      write("work/.cursor/mcp.json", JSON.generate("mcpServers" => {
+      write_file(@dir, "work/.cursor/mcp.json", JSON.generate("mcpServers" => {
         "rails-ai-context-b" => { "command" => "rails-ai-context", "args" => [ "serve", "--app-path", "${workspaceFolder}/group/b" ] }
       }))
       expect(described_class.serving_config(File.join(@dir, "work/group/b"), :cursor)).to eq(File.join(@dir, "work/.cursor/mcp.json"))
     end
 
     it "is nothing when the config above serves other apps, or is no object" do
-      write("work/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context-a" => entry("a") }))
-      write("work/.vscode/mcp.json", "[1, 2]")
+      write_file(@dir, "work/.mcp.json", JSON.generate("mcpServers" => { "rails-ai-context-a" => entry("a") }))
+      write_file(@dir, "work/.vscode/mcp.json", "[1, 2]")
       expect(described_class.serving_config(File.join(@dir, "work/b"), :claude)).to be_nil
       expect(described_class.serving_config(File.join(@dir, "work/a"), :copilot)).to be_nil
     end
 
     it "ignores a server the gem did not write" do
-      write("work/.mcp.json", JSON.generate("mcpServers" => { "mine" => entry("a") }))
+      write_file(@dir, "work/.mcp.json", JSON.generate("mcpServers" => { "mine" => entry("a") }))
       expect(described_class.serving_config(File.join(@dir, "work/a"), :claude)).to be_nil
     end
   end
@@ -1900,6 +1935,20 @@ RSpec.describe RailsAiContext::McpConfigGenerator do
 
         expect(reported).to eq([ [ path, %w[rails-ai-context], { "rails-ai-context-x" => "its command is not one rails-ai-context writes" },
                                    %w[rails-ai-context-x] ] ])
+      end
+    end
+
+    it "takes an HTTP table above a command table out of a Codex config and keeps the user's server below" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, ".codex"))
+        path = File.join(dir, ".codex/config.toml")
+        File.write(path, %([mcp_servers.rails-ai-context-http]\nurl = "http://localhost:6029/mcp"\n\n) +
+                         %([mcp_servers.rails-ai-context]\ncommand = "rails-ai-context"\nargs = ["serve"]\n\n) +
+                         %([mcp_servers.mine]\ncommand = "mine"\nargs = []\n))
+
+        described_class.remove(tools: [ :codex ], output_dir: dir, http_entries: true)
+
+        expect(File.read(path)).to eq(%([mcp_servers.mine]\ncommand = "mine"\nargs = []\n))
       end
     end
 

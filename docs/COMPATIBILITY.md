@@ -18,8 +18,9 @@ document is aspirational.
 - **Ruby:** 3.1 - 4.0 (gemspec: `required_ruby_version >= 3.1.0`, no upper cap)
 - **Rails (railties):** 7.0 - 8.1 (gemspec: `railties >= 7.0, < 9.0`)
 - **mcp gem:** `>= 0.13, < 2.0`
-- **thor:** `>= 1.2, < 3.0` (1.0 and 1.1 fail to load on Ruby 3.1+: they
-  reference `DidYouMean::SPELL_CHECKERS`, which did_you_mean removed)
+- **thor:** `>= 1.5, < 3.0` (1.5 adds the built-in `tree` command; 1.0 and 1.1
+  also fail to load on Ruby 3.1+: they reference `DidYouMean::SPELL_CHECKERS`,
+  which did_you_mean removed)
 - **prism:** `>= 1.4, < 3.0` (CI legs pin 1.4.0 and 2.1.0 exactly on Ruby 3.2 and run the suite against each)
 - **concurrent-ruby:** `>= 1.2, < 3.0`
 - **zeitwerk:** `~> 2.5` (2.5 is what railties 7.0 allows; a CI leg pins 2.5.0 on Rails 7.0 and Ruby 3.1)
@@ -228,188 +229,11 @@ the proof list below the table.
 Proof sources:
 
 1. `spec/e2e/in_gemfile_install_spec.rb`, `standalone_install_spec.rb`,
-   `zero_config_install_spec.rb` (schema, routes, model_details, and controllers
-   exercised across the install-path suite - in-Gemfile, standalone, zero-config);
-   real Rails 8.0 apps in the v5.14.0 release QA (`blog`, `sandbox`); a large
-   open-source app (Rails 8.1, Ruby 3.4) in the v5.25.0 release QA, booted and
-   static tiers, standalone and in-Gemfile installs; the same app again in the
-   v5.26.0 release QA, with packs, in-repo engines, Postgres and concurrent
-   tool calls covered by hand where no lab shape plants them; a private Rails
-   8.0.5.1 API-only app (Ruby 3.4.10, 133 models, 102 controllers, 1630
-   ActiveInteraction services, 516 Sidekiq workers) in the v5.27.0 QA round,
-   booted and static tiers, with every report rebuilt on a minimal Rails
-   8.0.5.1 fixture before it was filed.
-   In the v5.30.0 release QA: 12 open-source apps in the static and
-   failed-boot tiers, and the same private app in every tier and both install
-   paths. In the v5.30.1 release QA: the same private app on PostgreSQL 17
-   with a partitioned table added, booted and static from schema.rb and
-   structure.sql, a Rails 7.2 app whose schema.rb carries no partition marker,
-   and four of the open-source apps answering as before. In the v5.30.2
-   release QA: 14 real apps answered by v5.30.1 and by the release branch side
-   by side, and the lab regressions on SQLite in all three tiers, PostgreSQL
-   and MySQL. In the v5.31.0 release QA: a private Rails 8.0 API app booted
-   and static, and eight of the open-source apps answered by v5.30.2 and by
-   the release branch side by side, every changed answer checked against the
-   app's source; the lab regressions on SQLite in all three tiers, PostgreSQL
-   and MySQL; and the unit suite on Ruby 3.1 with Rails 7.0.
-   In the v5.32.0 release QA: the same private app booted and static, and 13
-   open-source apps answered by v5.31.0 and by the
-   release branch side by side, every changed answer checked against the app's
-   source; 23 small apps built one per project shape (API-only, no Active
-   Record, Mongoid, Sequel, multi-database, engine root and dummy, packs,
-   monorepo, multi-tenant, GraphQL, view-heavy, Rails 6.1 and 7.0, Sorbet,
-   Sinatra and a plain gem); the lab regressions on SQLite in all three tiers,
-   PostgreSQL and MySQL; and the unit suite on Ruby 3.1 with Rails 7.0 through
-   Ruby 4.0 with Rails 8.1.
-   In the v5.32.1 release QA: a PostgreSQL 17 lab on Rails 8.1 and 8.0 with a
-   two-schema search path, answered booted and static from schema.rb and
-   structure.sql side by side; the small apps and the same private app
-   answering as v5.32.0 did; and the unit suite on Ruby 3.1 with Rails 7.0
-   through Ruby 4.0 with Rails 8.1.
-   In the v5.32.2 release QA: `rails_query` on the same private app's
-   PostgreSQL database, with comment markers inside string literals, E strings
-   and dollar quotes, a `#>>` that starts a line, and every spelling of a row
-   limit; the installer's cleanup on a small Rails 8.1 app holding hand-written
-   rule files; and the unit suite on Ruby 3.1 with Rails 7.0 through Ruby 4.0
-   with Rails 8.1.
-   In the v5.33.0 release QA: the release gem in a fresh app on Ruby 3.1 with
-   Rails 7.0 and 7.1, Ruby 3.2 with Rails 8.0, and Rails 8.1 on Ruby 3.3, 3.4
-   and 4.0, each through the standalone and in-Gemfile installs, the rake
-   tasks and all 45 of that release's tools over MCP stdio; a Rails 8.1 app
-   reached through a symlinked path, as macOS spells its temporary folders; a
-   Rails 8.1 and a Rails 7.0 app mounting the engine, six clients calling
-   while a model changed every 0.3 seconds; the pre-commit hook installed and
-   run by real commits in an app's own repository, a monorepo's folder and a
-   submodule; and the unit suite and the E2E harness on Linux, macOS and
-   Windows.
-   In the v5.34.0 release QA: the 21 apps of the v5.33.0 acceptance run
-   (12 open-source apps, a private app and the small blogs), 11 booted
-   and 10 static, their answers compared with v5.33.0's,
-   and their strong params and model tables compared again after the last
-   fix; a fresh Rails 8.1 and a fresh Rails 7.0 app through the install,
-   `ai:context` twice, `zeitwerk:check` with the engine mounted, MCP over the
-   mounted HTTP endpoint and stdio, and the standalone CLI; an app that loads
-   a gem before `bundler/setup`; and the unit suite and the E2E harness on
-   Linux, macOS and Windows.
-   In the v5.34.1 release QA: the gem built from the release commit and its
-   file list read, and the unit suite and the E2E harness on Linux, macOS and
-   Windows; the code is v5.34.0's.
-   In the v5.35.0 release QA: every copy-paste prompt in `docs/PROMPTS.md`
-   pasted into Claude Code (`claude -p`) and Codex CLI (`codex exec`) and the
-   result checked on disk, 40 scenarios in fresh Rails 8.1 apps, an app that
-   cannot boot, a mountable engine, a Docker container and a copy of a
-   private production app; each AI tool's MCP config started the way its
-   client starts it; and the unit suite and the E2E harness on Linux, macOS
-   and Windows.
-   In the v5.35.1 release QA: `rails_query` through its tool call on real
-   PostgreSQL 16, MySQL 8.0 and 8.4 and MariaDB 10.6 and 11.4 servers, through
-   mysql2 and Trilogy, on Rails 7.0, 8.0 and 8.1, now a CI job of its own;
-   files of statements sent through the tool on each server and on SQLite
-   before and after each fix, with every changed answer traced to its fix;
-   the tool's own checks timed on Ruby 3.4 for statements up to a megabyte
-   and on Ruby 3.1 for statements of 50 kilobytes; and the unit suite and the
-   E2E harness on Linux, macOS and Windows.
-   In the v5.35.2 closing review: the statement files of the v5.35.1 QA sent
-   through the tool again on PostgreSQL 16, MySQL 8.4, MariaDB 11.4 and SQLite,
-   on the v5.35.1 code and on the fixed code, with every changed answer traced
-   to its fix; and for each fix an example that fails on the v5.35.1 code, on a
-   real server where the fix is a server's.
-   In the v5.36.0 release QA: for each fix an example that fails on the v5.35.2
-   code, on a real server where the fix is a server's; `rails_query` through
-   its tool call in CI on PostgreSQL 16, MySQL 8.0 and 8.4 and MariaDB 10.6 and
-   11.4 on Rails 7.0 (mysql2), 8.0 and 8.1 (mysql2 and Trilogy), and on
-   PostgreSQL 13, 14, 15, 17 and 18 on Rails 8.0; and the unit suite and the
-   E2E harness on Linux, macOS and Windows.
-   In the v5.36.1 release QA: every issue repro of 5.36.0 run again on the
-   published code on PostgreSQL 13 to 18, MySQL 8.0 and 8.4 and MariaDB 10.6
-   and 11.4, the booted and static mailer lists compared on one app, and the
-   unit suite and the E2E harness on Linux, macOS and Windows.
-   In the v5.36.2 release QA: each fix's example failing on the v5.36.1 code;
-   the issues' repros run through the CLI on a minimal app on the v5.36.1 code
-   and on the fix; the static answers of 13 corpus apps compared between the
-   two; MariaDB 10.6 and 11.4 through mysql2 built against MariaDB's client
-   library on Linux; `rails_runtime_info` against a real Sidekiq and Redis; and
-   the unit suite and the E2E harness on Linux, macOS and Windows.
-   In the v5.36.3 release QA: each fix's example failing on the v5.36.2 code;
-   the issues' repros run through the CLI on a minimal app, and on copies of two
-   large apps (both in the static tier, one also booted) against counts taken
-   from their files; the introspector, tool and integration specs on Ruby 3.1
-   with Rails 7.0 and 7.2, Ruby 3.3 with Rails 7.1, Ruby 3.4 with Rails 8.0 and
-   8.1, and Ruby 4.0 with Rails 8.1; and the unit suite and the E2E harness on
-   Linux, macOS and Windows.
-   In the v5.36.4 release QA: the update check run as the installed binary on
-   Ruby 3.1, 3.3, 3.4 and 4.0 against rubygems.org, through a terminal and over
-   MCP stdio on a fixture app, a large private app booted and another in the
-   static tier, with the app's pinned json and net-http still loaded; the
-   suite on prism 1.4.0 and on prism main under Ruby 3.2 and 3.4; and the unit
-   suite and the E2E harness on Linux, macOS and Windows.
-   In the v5.36.5 release QA: each fix's example failing on the code before
-   it; the advice `rails_migration_advisor` writes run as real migrations
-   under strong_migrations 1.8 to 2.8 and Active Record 7.0 to 8.1 against
-   PostgreSQL 13, 16 and 17, MySQL 8.0 and 8.4, MariaDB 10.6 and 11.4 and
-   SQLite, for bigint, integer, unsigned, serial and uuid keys; its answers on
-   three corpus apps in the static tier; the unit suite on Ruby 3.1 to 4.0
-   with Rails 7.0 to 8.1 on macOS, with seeds 1, 27377 and 90210 and defined
-   order; and the unit suite and the E2E harness on Linux, macOS and Windows.
-   In the v5.36.6 release QA: each fix's example failing on the code before
-   it; the models section (associations, validations, enums, scopes and
-   concerns of every model) and the answers of `rails_migration_advisor`,
-   `rails_dependency_graph`, `rails_analyze_feature` and
-   `rails_performance_check` on eleven open-source and private apps, one of
-   them on Mongoid, in the static tier, compared with v5.36.5 and every
-   changed answer checked against the app's source; and the unit suite and
-   the E2E harness on Linux, macOS and Windows.
-   In the v5.36.7 release QA: each fix's example failing on the code before
-   it; the `rails_query` gate and its reads run against live PostgreSQL 17,
-   MySQL 9.6 and MariaDB 13 for the dollar-quote and `--` comment readings,
-   with each server confirmed to read the text the way the gate does; the
-   security, gate, redaction and database specs on Rails 7.0 (Ruby 3.1), 7.1,
-   7.2 and 8.1 against live PostgreSQL; and the unit suite and the E2E harness
-   on Linux, macOS and Windows.
-   In the v5.36.8 release QA: each fix's example failing on the code before
-   it; `rails_read_logs` against Active Record 8.0's own logs from live
-   PostgreSQL 16, MySQL 8.4 and MariaDB 13 for inline values, binds and the
-   errors that repeat a row, and against a JSON logger's lines; the static-tier
-   settings reader, `rails_search_code`, `rails_get_config` and
-   `rails_review_changes` on five open-source apps and two private ones with
-   `--no-boot`, compared with v5.36.7 and every changed answer checked; the
-   touched specs on Rails 7.0 (Ruby 3.1) and on prism 1.4; and the unit suite
-   and the E2E harness on Linux, macOS and Windows.
-   In the v5.36.9 release QA: each fix's example failing on the code before
-   it; `doctor`'s plugin checks against what Claude Code 2.1.308 and 2.1.309
-   do with the same settings (marketplaces, enabled plugins, server command
-   and URL rules, managed files and `managed-mcp.json`), and the plugin's
-   launcher under Ruby 2.6 and 3.1; `rails_read_logs` and `rails_query` on
-   plural secret names and code lists, compared with v5.36.8 in a booted
-   SQLite app; the QA ladder on the SQLite labs in every tier, the E2E harness
-   and one large open-source app, booted; the unit suite on Ruby 3.4 and on
-   Rails 7.0 (Ruby 3.1); and the unit suite and the E2E harness on Linux,
-   macOS and Windows.
-   In the v5.37.0 release QA: each fix's example failing on the code before
-   it; every answer that changed from v5.36.9 on copies of three large
-   open-source apps, three small sample apps and one private app, static and
-   booted, read against the app's source and this changelog; the schema
-   replay against what PostgreSQL 16, MySQL 8.4, MariaDB 11.4 and SQLite
-   build and Rails dumps from the same migrations; static routes against a
-   live RouteSet on Rails 7.0 and 8.1; views against booted Rails, and
-   constant lookups against Ruby's own; the QA ladder's regression checks in
-   the booted, static and failed-boot tiers and its answer checks; the
-   security advisories' repros; the E2E harness; the unit suite at seeds 1,
-   27377 and 90210 and in defined order, and on Ruby 3.1 to 4.0 with Rails
-   7.0 to 8.1; and the unit suite and the E2E harness on Linux, macOS and
-   Windows.
-   In the v5.38.0 release QA: each fix's example failing on the code before
-   it; the migration replay's key order against SQLite on Rails 7.0 to 8.1
-   and against PostgreSQL 16, MySQL 8.4 and MariaDB 10.6 and 11.4, with the
-   advisor's rollbacks run on each; generated tests run in RSpec and minitest
-   apps with and without factories and fixtures, booted and static, over
-   thirty model shapes; the source redaction over a corpus of more than a
-   thousand credential forms and its cost on Ruby 3.1 and 3.4; the plugin's
-   router on folders of apps, a non-app folder and the gem's own checkout;
-   every answer on one private app and copies of three large open-source
-   apps, booted and static; the unit suite at seeds 1, 27377 and 90210 and
-   in defined order, on Ruby 3.1 to 4.0 with Rails 7.0 to 8.1; and the unit
-   suite and the E2E harness on Linux, macOS and Windows.
+   `zero_config_install_spec.rb` (schema, routes, model_details, and
+   controllers exercised across the install-path suite - in-Gemfile,
+   standalone, zero-config).
+   The QA run by hand on real apps for each release is listed under
+   [Release QA](#release-qa).
 2. Non-crash coverage for every built-in tool including `get_view` in
    `spec/e2e/in_gemfile_install_spec.rb`'s full-tool sweep; output correctness
    (ivar cross-check, render-form detection, partial interfaces) verified
@@ -618,6 +442,189 @@ Postgres instance in `spec/e2e/postgres_install_spec.rb`, opt-in via
   Saving the file again a second later puts the edit through, and
   `DISABLE_BOOTSNAP_COMPILE_CACHE=1` in the server's environment turns the
   compile cache off for that process.
+
+## Release QA
+
+What each release was run against by hand before it shipped, beside the
+specs the shape matrix names. The private apps it names are not in this
+repository.
+
+- Real Rails 8.0 apps in the v5.14.0 release QA (`blog`, `sandbox`); a large
+  open-source app (Rails 8.1, Ruby 3.4) in the v5.25.0 release QA, booted and
+  static tiers, standalone and in-Gemfile installs; the same app again in the
+  v5.26.0 release QA, with packs, in-repo engines, Postgres and concurrent
+  tool calls covered by hand where no lab shape plants them; a private Rails
+  8.0.5.1 API-only app (Ruby 3.4.10, 133 models, 102 controllers, 1630
+  ActiveInteraction services, 516 Sidekiq workers) in the v5.27.0 QA round,
+  booted and static tiers, with every report rebuilt on a minimal Rails
+  8.0.5.1 fixture before it was filed.
+- In the v5.30.0 release QA: 12 open-source apps in the static and failed-boot
+  tiers, and the same private app in every tier and both install paths.
+- In the v5.30.1 release QA: the same private app on PostgreSQL 17 with a
+  partitioned table added, booted and static from schema.rb and structure.sql,
+  a Rails 7.2 app whose schema.rb carries no partition marker, and four of the
+  open-source apps answering as before.
+- In the v5.30.2 release QA: 14 real apps answered by v5.30.1 and by the
+  release branch side by side, and the lab regressions on SQLite in all three
+  tiers, PostgreSQL and MySQL.
+- In the v5.31.0 release QA: a private Rails 8.0 API app booted and static,
+  and eight of the open-source apps answered by v5.30.2 and by the release
+  branch side by side, every changed answer checked against the app's source;
+  the lab regressions on SQLite in all three tiers, PostgreSQL and MySQL; and
+  the unit suite on Ruby 3.1 with Rails 7.0.
+- In the v5.32.0 release QA: the same private app booted and static, and 13
+  open-source apps answered by v5.31.0 and by the release branch side by side,
+  every changed answer checked against the app's source; 23 small apps built
+  one per project shape (API-only, no Active Record, Mongoid, Sequel,
+  multi-database, engine root and dummy, packs, monorepo, multi-tenant,
+  GraphQL, view-heavy, Rails 6.1 and 7.0, Sorbet, Sinatra and a plain gem);
+  the lab regressions on SQLite in all three tiers, PostgreSQL and MySQL; and
+  the unit suite on Ruby 3.1 with Rails 7.0 through Ruby 4.0 with Rails 8.1.
+- In the v5.32.1 release QA: a PostgreSQL 17 lab on Rails 8.1 and 8.0 with a
+  two-schema search path, answered booted and static from schema.rb and
+  structure.sql side by side; the small apps and the same private app
+  answering as v5.32.0 did; and the unit suite on Ruby 3.1 with Rails 7.0
+  through Ruby 4.0 with Rails 8.1.
+- In the v5.32.2 release QA: `rails_query` on the same private app's
+  PostgreSQL database, with comment markers inside string literals, E strings
+  and dollar quotes, a `#>>` that starts a line, and every spelling of a row
+  limit; the installer's cleanup on a small Rails 8.1 app holding hand-written
+  rule files; and the unit suite on Ruby 3.1 with Rails 7.0 through Ruby 4.0
+  with Rails 8.1.
+- In the v5.33.0 release QA: the release gem in a fresh app on Ruby 3.1 with
+  Rails 7.0 and 7.1, Ruby 3.2 with Rails 8.0, and Rails 8.1 on Ruby 3.3, 3.4
+  and 4.0, each through the standalone and in-Gemfile installs, the rake tasks
+  and all 45 of that release's tools over MCP stdio; a Rails 8.1 app reached
+  through a symlinked path, as macOS spells its temporary folders; a Rails 8.1
+  and a Rails 7.0 app mounting the engine, six clients calling while a model
+  changed every 0.3 seconds; the pre-commit hook installed and run by real
+  commits in an app's own repository, a monorepo's folder and a submodule; and
+  the unit suite and the E2E harness on Linux, macOS and Windows.
+- In the v5.34.0 release QA: the 21 apps of the v5.33.0 acceptance run (12
+  open-source apps, a private app and the small blogs), 11 booted and 10
+  static, their answers compared with v5.33.0's, and their strong params and
+  model tables compared again after the last fix; a fresh Rails 8.1 and a
+  fresh Rails 7.0 app through the install, `ai:context` twice,
+  `zeitwerk:check` with the engine mounted, MCP over the mounted HTTP endpoint
+  and stdio, and the standalone CLI; an app that loads a gem before
+  `bundler/setup`; and the unit suite and the E2E harness on Linux, macOS and
+  Windows.
+- In the v5.34.1 release QA: the gem built from the release commit and its
+  file list read, and the unit suite and the E2E harness on Linux, macOS and
+  Windows; the code is v5.34.0's.
+- In the v5.35.0 release QA: every copy-paste prompt in `docs/PROMPTS.md`
+  pasted into Claude Code (`claude -p`) and Codex CLI (`codex exec`) and the
+  result checked on disk, 40 scenarios in fresh Rails 8.1 apps, an app that
+  cannot boot, a mountable engine, a Docker container and a copy of a private
+  production app; each AI tool's MCP config started the way its client starts
+  it; and the unit suite and the E2E harness on Linux, macOS and Windows.
+- In the v5.35.1 release QA: `rails_query` through its tool call on real
+  PostgreSQL 16, MySQL 8.0 and 8.4 and MariaDB 10.6 and 11.4 servers, through
+  mysql2 and Trilogy, on Rails 7.0, 8.0 and 8.1, now a CI job of its own;
+  files of statements sent through the tool on each server and on SQLite
+  before and after each fix, with every changed answer traced to its fix; the
+  tool's own checks timed on Ruby 3.4 for statements up to a megabyte and on
+  Ruby 3.1 for statements of 50 kilobytes; and the unit suite and the E2E
+  harness on Linux, macOS and Windows.
+- In the v5.35.2 closing review: the statement files of the v5.35.1 QA sent
+  through the tool again on PostgreSQL 16, MySQL 8.4, MariaDB 11.4 and SQLite,
+  on the v5.35.1 code and on the fixed code, with every changed answer traced
+  to its fix; and for each fix an example that fails on the v5.35.1 code, on a
+  real server where the fix is a server's.
+- In the v5.36.0 release QA: for each fix an example that fails on the v5.35.2
+  code, on a real server where the fix is a server's; `rails_query` through
+  its tool call in CI on PostgreSQL 16, MySQL 8.0 and 8.4 and MariaDB 10.6 and
+  11.4 on Rails 7.0 (mysql2), 8.0 and 8.1 (mysql2 and Trilogy), and on
+  PostgreSQL 13, 14, 15, 17 and 18 on Rails 8.0; and the unit suite and the
+  E2E harness on Linux, macOS and Windows.
+- In the v5.36.1 release QA: every issue repro of 5.36.0 run again on the
+  published code on PostgreSQL 13 to 18, MySQL 8.0 and 8.4 and MariaDB 10.6
+  and 11.4, the booted and static mailer lists compared on one app, and the
+  unit suite and the E2E harness on Linux, macOS and Windows.
+- In the v5.36.2 release QA: each fix's example failing on the v5.36.1 code;
+  the issues' repros run through the CLI on a minimal app on the v5.36.1 code
+  and on the fix; the static answers of 13 corpus apps compared between the
+  two; MariaDB 10.6 and 11.4 through mysql2 built against MariaDB's client
+  library on Linux; `rails_runtime_info` against a real Sidekiq and Redis; and
+  the unit suite and the E2E harness on Linux, macOS and Windows.
+- In the v5.36.3 release QA: each fix's example failing on the v5.36.2 code;
+  the issues' repros run through the CLI on a minimal app, and on copies of
+  two large apps (both in the static tier, one also booted) against counts
+  taken from their files; the introspector, tool and integration specs on Ruby
+  3.1 with Rails 7.0 and 7.2, Ruby 3.3 with Rails 7.1, Ruby 3.4 with Rails 8.0
+  and 8.1, and Ruby 4.0 with Rails 8.1; and the unit suite and the E2E harness
+  on Linux, macOS and Windows.
+- In the v5.36.4 release QA: the update check run as the installed binary on
+  Ruby 3.1, 3.3, 3.4 and 4.0 against rubygems.org, through a terminal and over
+  MCP stdio on a fixture app, a large private app booted and another in the
+  static tier, with the app's pinned json and net-http still loaded; the suite
+  on prism 1.4.0 and on prism main under Ruby 3.2 and 3.4; and the unit suite
+  and the E2E harness on Linux, macOS and Windows.
+- In the v5.36.5 release QA: each fix's example failing on the code before it;
+  the advice `rails_migration_advisor` writes run as real migrations under
+  strong_migrations 1.8 to 2.8 and Active Record 7.0 to 8.1 against PostgreSQL
+  13, 16 and 17, MySQL 8.0 and 8.4, MariaDB 10.6 and 11.4 and SQLite, for
+  bigint, integer, unsigned, serial and uuid keys; its answers on three corpus
+  apps in the static tier; the unit suite on Ruby 3.1 to 4.0 with Rails 7.0 to
+  8.1 on macOS, with seeds 1, 27377 and 90210 and defined order; and the unit
+  suite and the E2E harness on Linux, macOS and Windows.
+- In the v5.36.6 release QA: each fix's example failing on the code before it;
+  the models section (associations, validations, enums, scopes and concerns of
+  every model) and the answers of `rails_migration_advisor`,
+  `rails_dependency_graph`, `rails_analyze_feature` and
+  `rails_performance_check` on eleven open-source and private apps, one of
+  them on Mongoid, in the static tier, compared with v5.36.5 and every changed
+  answer checked against the app's source; and the unit suite and the E2E
+  harness on Linux, macOS and Windows.
+- In the v5.36.7 release QA: each fix's example failing on the code before it;
+  the `rails_query` gate and its reads run against live PostgreSQL 17, MySQL
+  9.6 and MariaDB 13 for the dollar-quote and `--` comment readings, with each
+  server confirmed to read the text the way the gate does; the security, gate,
+  redaction and database specs on Rails 7.0 (Ruby 3.1), 7.1, 7.2 and 8.1
+  against live PostgreSQL; and the unit suite and the E2E harness on Linux,
+  macOS and Windows.
+- In the v5.36.8 release QA: each fix's example failing on the code before it;
+  `rails_read_logs` against Active Record 8.0's own logs from live PostgreSQL
+  16, MySQL 8.4 and MariaDB 13 for inline values, binds and the errors that
+  repeat a row, and against a JSON logger's lines; the static-tier settings
+  reader, `rails_search_code`, `rails_get_config` and `rails_review_changes`
+  on five open-source apps and two private ones with `--no-boot`, compared
+  with v5.36.7 and every changed answer checked; the touched specs on Rails
+  7.0 (Ruby 3.1) and on prism 1.4; and the unit suite and the E2E harness on
+  Linux, macOS and Windows.
+- In the v5.36.9 release QA: each fix's example failing on the code before it;
+  `doctor`'s plugin checks against what Claude Code 2.1.308 and 2.1.309 do
+  with the same settings (marketplaces, enabled plugins, server command and
+  URL rules, managed files and `managed-mcp.json`), and the plugin's launcher
+  under Ruby 2.6 and 3.1; `rails_read_logs` and `rails_query` on plural secret
+  names and code lists, compared with v5.36.8 in a booted SQLite app; the QA
+  ladder on the SQLite labs in every tier, the E2E harness and one large
+  open-source app, booted; the unit suite on Ruby 3.4 and on Rails 7.0 (Ruby
+  3.1); and the unit suite and the E2E harness on Linux, macOS and Windows.
+- In the v5.37.0 release QA: each fix's example failing on the code before it;
+  every answer that changed from v5.36.9 on copies of three large open-source
+  apps, three small sample apps and one private app, static and booted, read
+  against the app's source and this changelog; the schema replay against what
+  PostgreSQL 16, MySQL 8.4, MariaDB 11.4 and SQLite build and Rails dumps from
+  the same migrations; static routes against a live RouteSet on Rails 7.0 and
+  8.1; views against booted Rails, and constant lookups against Ruby's own;
+  the QA ladder's regression checks in the booted, static and failed-boot
+  tiers and its answer checks; the security advisories' repros; the E2E
+  harness; the unit suite at seeds 1, 27377 and 90210 and in defined order,
+  and on Ruby 3.1 to 4.0 with Rails 7.0 to 8.1; and the unit suite and the E2E
+  harness on Linux, macOS and Windows.
+- In the v5.38.0 release QA: each fix's example failing on the code before it;
+  the migration replay's key order against SQLite on Rails 7.0 to 8.1 and
+  against PostgreSQL 16, MySQL 8.4 and MariaDB 10.6 and 11.4, with the
+  advisor's rollbacks run on each; generated tests run in RSpec and minitest
+  apps with and without factories and fixtures, booted and static, over thirty
+  model shapes; the source redaction over a corpus of more than a thousand
+  credential forms and its cost on Ruby 3.1 and 3.4; the plugin's router on
+  folders of apps, a non-app folder and the gem's own checkout; every answer
+  on one private app and copies of three large open-source apps, booted and
+  static; the unit suite at seeds 1, 27377 and 90210 and in defined order, on
+  Ruby 3.1 to 4.0 with Rails 7.0 to 8.1; and the unit suite and the E2E
+  harness on Linux, macOS and Windows.
 
 <br>
 

@@ -111,9 +111,6 @@ RSpec.describe RailsAiContext::Introspectors::DeclaredConstant do
     end
   end
 
-  # A file that declares only a module names a constant too, and the path
-  # camelization is wrong for it in exactly the way it is wrong for a class:
-  # an app inflection only changes case.
   describe ".own_line_count" do
     let(:source) { "module Jobs\n  class Base\n    def a; end\n  end\n\n  class Scheduled < Base\n    class Inner\n    end\n  end\nend\n" }
 
@@ -127,6 +124,9 @@ RSpec.describe RailsAiContext::Introspectors::DeclaredConstant do
     end
   end
 
+  # A file that declares only a module names a constant too, and the path
+  # camelization is wrong for it in exactly the way it is wrong for a class:
+  # an app inflection only changes case.
   describe ".resolve over a file declaring only a module" do
     it "answers the module the file declares, not the camelized path" do
       source = "module ActivityPub\n  module ActorFields\n  end\nend\n"

@@ -5,16 +5,12 @@ module RailsAiContext
     class GetAutoload < BaseTool
       tool_name "rails_get_autoload"
       section_renderer!
-      description "Get autoloading setup: Zeitwerk autoloaders with collapsed/ignored dirs, autoload/eager-load paths, and custom inflections. " \
-        "Use when: debugging NameError/unloaded-constant issues, naming a file or class to match Zeitwerk rules, or checking custom inflections."
 
       # Framework path lists run long; enough rows to cover an app's own paths
       # plus the Rails defaults under them.
       MAX_PATHS_SHOWN = 40
 
       input_schema(properties: {})
-
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
       def self.call(server_context: nil)
         fetch_section(:autoload, subject: "Autoload introspection") do |autoload|

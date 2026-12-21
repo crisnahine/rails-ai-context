@@ -55,6 +55,11 @@ RSpec.describe "E2E: MCP-only install", type: :e2e do
     it "`rails ai:doctor` raises no context-file warning" do
       result = @cli.run([ "bin/rails", "ai:doctor" ])
 
+      # Doctor#run reports a check that raises on stderr and moves on, so the
+      # warning's absence alone would also pass a doctor that crashed.
+      expect(result.success?).to be(true), result.to_s
+      expect(result.output).to include("AI Readiness Score")
+      expect(result.output).not_to match(/Doctor check \w+ failed/)
       expect(result.output).not_to include("No context files generated")
     end
 

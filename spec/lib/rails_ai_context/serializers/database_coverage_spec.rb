@@ -23,15 +23,11 @@ RSpec.describe "database counts across every generated file" do
   let(:database_line) { "- Database: PostgreSQL - 1 table; analytics: SQLite - 2 tables" }
   let(:migrations_line) { "- Migrations: 1 total, 0 pending; analytics: 3 total, 1 pending" }
 
-  {
-    "the root file" => RailsAiContext::Serializers::RootFile
-  }.each do |file, klass|
-    it "#{file} counts every database's tables and migrations" do
-      expect(klass.new(context).call).to include(database_line, migrations_line)
-    end
+  it "the root file counts every database's tables and migrations" do
+    expect(RailsAiContext::Serializers::RootFile.new(context).call).to include(database_line, migrations_line)
   end
 
-  # The overview rule files, and .cursorrules, which CursorRulesSerializer writes too.
+  # The overview rule file each rules serializer writes with root files off.
   {
     "ClaudeRulesSerializer" => RailsAiContext::Serializers::ClaudeRulesSerializer,
     "CursorRulesSerializer" => RailsAiContext::Serializers::CursorRulesSerializer,

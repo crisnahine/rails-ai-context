@@ -54,10 +54,7 @@ RSpec.describe RailsAiContext::SelectList do
   end
 
   it "reads a MySQL string a backslash escapes a quote in as one string, no predicate in it" do
-    expect(types(%q("x\" = y" AS a, 'p    expect(types("k = 1 AS a, k IS NULL AS b", :sqlite)).to eq([ [ "a", nil ], [ "b", nil ] ])
-  end
-end
- OR q' AS b), :mysql).map(&:last)).to eq([ nil, "string" ])
+    expect(types(%q("x\" = y" AS a, 'p OR q' AS b), :mysql).map(&:last)).to eq([ nil, "string" ])
   end
 
   it "leaves a predicate untyped on SQLite, which gives an expression column no type" do

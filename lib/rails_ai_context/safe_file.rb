@@ -118,7 +118,7 @@ module RailsAiContext
       # invalid, and the first regex over it raises ArgumentError. scrub
       # guarantees every consumer gets valid UTF-8.
       File.read(path, encoding: "UTF-8", invalid: :replace, undef: :replace).scrub("?")
-    rescue Errno::ENOENT, Errno::EACCES, Errno::EISDIR, Errno::ENAMETOOLONG, SystemCallError
+    rescue SystemCallError
       nil
     end
   end

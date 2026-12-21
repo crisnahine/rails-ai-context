@@ -13,9 +13,14 @@ module RailsAiContext
         GemLock.for(root).rails_version
       end
 
-      # An unknown version takes the newest rules.
+      # An unknown version takes the newest rules. A plain boundary takes its own prereleases
+      # (8.0 means 8.0.a and on), the way Rails' gem_version checks write it.
       def at_least?(version, release)
-        version.nil? || Gem::Version.new(version) >= Gem::Version.new(release)
+        return true if version.nil?
+
+        boundary = Gem::Version.new(release)
+        boundary = Gem::Version.new("#{release}.a") unless boundary.prerelease?
+        Gem::Version.new(version) >= boundary
       end
     end
   end

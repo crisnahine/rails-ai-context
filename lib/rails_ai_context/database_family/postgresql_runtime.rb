@@ -175,9 +175,9 @@ module RailsAiContext
         []
       end
 
-      # A bare name folds to lower case and a quoted one does not, so both spellings are asked for.
+      # A bare name folds ASCII to lower case, every letter in a single-byte encoding, and a quoted one does not, so each spelling is asked for.
       def schemas_named(conn, names)
-        asked = (names | names.map(&:downcase)).map { |name| conn.quote(name) }.join(", ")
+        asked = (names | names.map { |name| name.downcase(:ascii) } | names.map(&:downcase)).map { |name| conn.quote(name) }.join(", ")
         conn.select_values(
           "SELECT nspname FROM pg_namespace WHERE nspname IN (#{asked}) AND nspname !~ '^pg_' " \
           "AND nspname <> 'information_schema' AND nspname <> ALL (current_schemas(false))"
@@ -220,13 +220,14 @@ module RailsAiContext
       end
 
       # A stored generated column is a plain column to the plan, so its expression is read here.
-      def generated_columns(conn, _schemas = [])
+      def generated_columns(conn, schemas = [])
         return {} if conn.database_version < 12_00_00
 
         DatabaseFamily.keep_expressions({}, conn.select_rows(
           "SELECT c.relname, a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a " \
-          "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum " \
-          "WHERE a.attgenerated <> '' AND NOT a.attisdropped"
+          "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace " \
+          "JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum " \
+          "WHERE a.attgenerated <> '' AND NOT a.attisdropped AND #{in_schemas(conn, schemas)}"
         ))
       end
 

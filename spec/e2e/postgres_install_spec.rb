@@ -113,9 +113,12 @@ RSpec.describe "E2E: Postgres adapter", type: :e2e do
   describe "rails_query tool against Postgres" do
     it "executes a simple SELECT and returns the result" do
       result = @cli.cli_tool("query", [ "--sql", "SELECT id, title, body FROM posts LIMIT 5" ])
-      # No rows in the test DB, but the query should execute without error.
-      expect(result.status.signaled?).to be(false)
-      expect(result.exit_status).to be < 2
+      # The table may be empty or hold the MCP block's seeded row (the order
+      # is random), so the answer is either "_Query returned 0 rows._" or a
+      # table ending "_N rows returned._". A static-tier refusal also exits 0,
+      # so only that line shows the SELECT ran.
+      expect(result.success?).to be(true), result.to_s
+      expect(result.stdout).to match(/^_(Query returned 0 rows|\d+ rows? returned)\._/), result.to_s
     end
 
     it "blocks pg_read_file via BLOCKED_FUNCTIONS regex" do

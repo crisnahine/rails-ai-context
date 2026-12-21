@@ -112,8 +112,8 @@ RSpec.describe RailsAiContext::Tools::Onboard do
     end
   end
 
-  # metrics71 keeps its analytics in a SQLite database beside a PostgreSQL
-  # primary, and the overview counted the primary's tables alone. A default
+  # An app that keeps its analytics in a SQLite database beside a PostgreSQL
+  # primary had the overview count the primary's tables alone. A default
   # Rails 8 app's queue, cache and cable databases are the framework's own.
   describe "an app with more than one database" do
     let(:schema) do
@@ -127,8 +127,15 @@ RSpec.describe RailsAiContext::Tools::Onboard do
       }
     end
 
+    around do |example|
+      Dir.mktmpdir("rac_multi") do |dir|
+        @root = Pathname.new(dir)
+        example.run
+      end
+    end
+
     before do
-      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(Dir.mktmpdir("rac_multi"))))
+      allow(described_class).to receive(:rails_app).and_return(double(root: @root))
       allow(described_class).to receive(:cached_context).and_return({
         app_name: "Metrics", models: {}, schema: schema,
         multi_database: { databases: [ { name: "primary", adapter: "postgresql" }, { name: "analytics", adapter: "sqlite3" },
@@ -251,6 +258,30 @@ RSpec.describe RailsAiContext::Tools::Onboard do
         expect(text).to include("Procfile: not found.", "Procfile.dev: present.")
       end
     end
+
+    it "reads the app as the devops introspector does when the section did not run" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "Procfile"), "# web: bin/rails server\n")
+        File.write(File.join(dir, "Procfile.dev"), "web: bin/rails server\n")
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
+        allow(described_class).to receive(:cached_context).and_return({ app_name: "App", models: {} })
+
+        text = described_class.call(detail: "full").content.first[:text]
+
+        expect(text).to include("Dockerfile: not found.", "Procfile: not found.", "Procfile.dev: present.")
+      end
+    end
+
+    it "leaves the section out when the section did not run and the app has no devops files" do
+      Dir.mktmpdir do |dir|
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
+        allow(described_class).to receive(:cached_context).and_return({ app_name: "App", models: {} })
+
+        text = described_class.call(detail: "full").content.first[:text]
+
+        expect(text).not_to include("## Deployment & DevOps")
+      end
+    end
   end
 
   describe "the app's custom rake tasks" do
@@ -360,7 +391,15 @@ RSpec.describe RailsAiContext::Tools::Onboard do
                           gems: { notable_gems: [ { name: "omniauth", version: "1.9.2", category: "auth" } ] })
 
       expect(text).to include("Authentication via omniauth (1.9.2).")
-      expect(text).to include("2 policy classes in app/policies.")
+      expect(text).to include("2 policy classes, no Pundit or Action Policy gem.")
+    end
+
+    it "names every authentication gem the gem introspector reports, and keeps policies to authorization" do
+      text = onboard_with(auth: { authentication: {}, authorization: {} },
+                          gems: { notable_gems: [ { name: "webauthn", version: "3.4.1", category: "auth" },
+                                                  { name: "pundit", version: "2.4.0", category: "auth" } ] })
+
+      expect(text).to include("Authentication via webauthn (3.4.1).", "Authorization via pundit.")
     end
 
     it "names the Devise model and its modules" do
@@ -397,7 +436,7 @@ RSpec.describe RailsAiContext::Tools::Onboard do
     it "includes app name in output" do
       result = described_class.call
       text = result.content.first[:text]
-      expect(text).to include("Welcome")
+      expect(text).to start_with("# Welcome to #{Rails.application.class.module_parent_name}\n")
     end
 
     it "summary returns a paragraph without section headers" do
@@ -698,6 +737,16 @@ RSpec.describe RailsAiContext::Tools::Onboard do
       expect(text).not_to include("Sidekiq::Web** at")
     end
 
+    it "lists the locales from the i18n introspector's available_locales" do
+      allow(described_class).to receive(:cached_context).and_return({
+        app_name: "TestApp",
+        i18n: { default_locale: "en", available_locales: %w[en fr] }
+      })
+      text = described_class.call(detail: "full").content.first[:text]
+      expect(text).to include("## Internationalization")
+      expect(text).to include("Locales: en, fr.")
+    end
+
     it "renders real-time features from the introspector's own keys" do
       allow(described_class).to receive(:cached_context).and_return({
         app_name: "TestApp",
@@ -713,12 +762,29 @@ RSpec.describe RailsAiContext::Tools::Onboard do
       expect(text).to include("Turbo Stream templates: 1.")
     end
 
-    # bazaar has one broadcasts_refreshes and three broadcast_*_to calls, and
-    # read as one broadcast point; its BankTransfer, a Payment subclass,
-    # was left out of the payment models.
+    it "counts turbo_stream templates from the view sections when the turbo section did not run" do
+      allow(described_class).to receive(:cached_context).and_return({
+        app_name: "TestApp",
+        view_templates: { templates: { "posts/create.turbo_stream.erb" => { lines: 1, partials: [] },
+                                       "posts/index.html.erb" => { lines: 3, partials: [] } } }
+      })
+      text = described_class.call(detail: "full").content.first[:text]
+      expect(text).to include("## Real-Time Features")
+      expect(text).to include("Turbo Stream templates: 1.")
+    end
+
+    it "counts turbo_stream templates from the views section's file names" do
+      allow(described_class).to receive(:cached_context).and_return({
+        app_name: "TestApp",
+        views: { templates: { "posts" => [ "create.turbo_stream.erb", "destroy.turbo_stream.erb", "index.html.erb" ] } }
+      })
+      text = described_class.call(detail: "full").content.first[:text]
+      expect(text).to include("Turbo Stream templates: 2.")
+    end
+
     it "counts every broadcast point and names a payment model's subclasses" do
       allow(described_class).to receive(:cached_context).and_return({
-        app_name: "Bazaar", gems: { notable_gems: [] },
+        app_name: "Shop", gems: { notable_gems: [] },
         models: { "Payment" => {}, "CardPayment" => { parent_model: "Payment" }, "BankTransfer" => { parent_model: "Payment" }, "User" => {} },
         turbo: { model_broadcasts: [ { model: "Product" } ],
                  explicit_broadcasts: [ { method: "broadcast_prepend_to" }, { method: "broadcast_prepend_to" }, { method: "broadcast_remove_to" } ] }
@@ -728,6 +794,23 @@ RSpec.describe RailsAiContext::Tools::Onboard do
 
       expect(text).to include("Turbo Stream broadcasts: 4 broadcast points (1 model macro, 3 broadcast calls).")
       expect(text).to include("Payment-related models: Payment, CardPayment, BankTransfer.")
+    end
+
+    it "counts one Turbo Frame and one Turbo Stream in the singular" do
+      allow(described_class).to receive(:cached_context).and_return({
+        app_name: "T", models: {}, turbo: { turbo_frames: [ { id: "a" } ], turbo_streams: [ "x" ] }
+      })
+
+      expect(described_class.call(detail: "standard").content.first[:text]).to include("Hotwire: 1 Turbo Frame, 1 Turbo Stream.")
+    end
+
+    it "names every payment gem the gem table lists, by its category" do
+      allow(described_class).to receive(:cached_context).and_return({
+        app_name: "Shop", models: {},
+        gems: { notable_gems: [ { name: "pay", version: "8.3.0", category: "payments" }, { name: "plaid", version: "30.0.0", category: "payments" } ] }
+      })
+
+      expect(described_class.call(detail: "full").content.first[:text]).to include("Payment gems: pay, plaid.")
     end
 
     it "names a payment model by a whole word of its name, never by letters inside another word" do
@@ -740,6 +823,16 @@ RSpec.describe RailsAiContext::Tools::Onboard do
       text = described_class.call(detail: "full").content.first[:text]
 
       expect(text).to include("Payment-related models: PaymentPlan, Billing::Invoice, Subscription, Plan.")
+    end
+
+    it "words each architecture key in the stack the way rails_get_conventions does" do
+      allow(described_class).to receive(:cached_context).and_return({
+        app_name: "Shop", models: {}, gems: { notable_gems: [] },
+        conventions: { architecture: %w[api_only hotwire] }
+      })
+
+      expect(described_class.call(detail: "full").content.first[:text])
+        .to include("Architecture: API-only mode (no views/assets), Hotwire (Turbo + Stimulus).")
     end
 
     context "summary" do
@@ -761,6 +854,60 @@ RSpec.describe RailsAiContext::Tools::Onboard do
         expect(text).to include("Hotwire + Phlex frontend")
       end
 
+      it "says the app has no tests rather than naming a framework it does not run" do
+        allow(described_class).to receive(:cached_context).and_return({
+          app_name: "Lab", rails_version: "8.0", ruby_version: "3.4",
+          schema: { adapter: "SQLite", total_tables: 2 }, models: {}, jobs: { jobs: [] },
+          conventions: { architecture: [] }, gems: { notable_gems: [] },
+          tests: { framework: "no tests yet (minitest in the bundle)" }
+        })
+
+        text = described_class.call(detail: "summary").content.first[:text]
+
+        expect(text).to include("no tests yet")
+        expect(text).not_to include("tested with")
+      end
+
+      it "names no guessed domain, only the app" do
+        allow(described_class).to receive(:cached_context).and_return({
+          app_name: "Acme",
+          rails_version: "8.0",
+          ruby_version: "3.4",
+          schema: { adapter: "SQLite", total_tables: 4 },
+          models: { "Message" => { associations: [] }, "User" => { associations: [] } },
+          jobs: { jobs: [] },
+          conventions: { architecture: [] },
+          gems: { notable_gems: [] },
+          tests: { framework: "minitest" }
+        })
+
+        text = described_class.call(detail: "summary").content.first[:text]
+
+        expect(text).to include("**Acme** is a Rails 8.0 / Ruby 3.4 app -")
+        expect(text).not_to include("messaging")
+      end
+
+      it "shows actual table count instead of adapter name" do
+        allow(described_class).to receive(:cached_context).and_return({
+          app_name: "TestApp",
+          rails_version: "8.0",
+          ruby_version: "3.4",
+          schema: { adapter: "static_parse", total_tables: 25 },
+          models: {},
+          jobs: { jobs: [] },
+          conventions: { architecture: [] },
+          gems: { notable_gems: [] },
+          tests: { framework: "minitest" }
+        })
+        result = described_class.call(detail: "summary")
+        text = result.content.first[:text]
+
+        expect(text).to include("25 tables")
+        expect(text).not_to include("static_parse")
+      end
+    end
+
+    context "the standard Testing section" do
       it "names the rspec command when the app runs both suites" do
         allow(described_class).to receive(:cached_context).and_return({
           app_name: "MyApp",
@@ -778,20 +925,6 @@ RSpec.describe RailsAiContext::Tools::Onboard do
 
         expect(text).to include("bundle exec rspec")
         expect(text).not_to include("rails test")
-      end
-
-      it "says the app has no tests rather than naming a framework it does not run" do
-        allow(described_class).to receive(:cached_context).and_return({
-          app_name: "Lab", rails_version: "8.0", ruby_version: "3.4",
-          schema: { adapter: "SQLite", total_tables: 2 }, models: {}, jobs: { jobs: [] },
-          conventions: { architecture: [] }, gems: { notable_gems: [] },
-          tests: { framework: "no tests yet (minitest in the bundle)" }
-        })
-
-        text = described_class.call(detail: "summary").content.first[:text]
-
-        expect(text).to include("no tests yet")
-        expect(text).not_to include("tested with")
       end
 
       # One factory file commonly defines several factories, and the count
@@ -836,44 +969,6 @@ RSpec.describe RailsAiContext::Tools::Onboard do
         text = described_class.call(detail: "standard").content.first[:text]
 
         expect(text).to include("Data setup: Fabrication (3 fabricators in 2 files).")
-      end
-
-      it "names no guessed domain, only the app" do
-        allow(described_class).to receive(:cached_context).and_return({
-          app_name: "Acme",
-          rails_version: "8.0",
-          ruby_version: "3.4",
-          schema: { adapter: "SQLite", total_tables: 4 },
-          models: { "Message" => { associations: [] }, "User" => { associations: [] } },
-          jobs: { jobs: [] },
-          conventions: { architecture: [] },
-          gems: { notable_gems: [] },
-          tests: { framework: "minitest" }
-        })
-
-        text = described_class.call(detail: "summary").content.first[:text]
-
-        expect(text).to include("**Acme** is a Rails 8.0 / Ruby 3.4 app -")
-        expect(text).not_to include("messaging")
-      end
-
-      it "shows actual table count instead of adapter name" do
-        allow(described_class).to receive(:cached_context).and_return({
-          app_name: "TestApp",
-          rails_version: "8.0",
-          ruby_version: "3.4",
-          schema: { adapter: "static_parse", total_tables: 25 },
-          models: {},
-          jobs: { jobs: [] },
-          conventions: { architecture: [] },
-          gems: { notable_gems: [] },
-          tests: { framework: "minitest" }
-        })
-        result = described_class.call(detail: "summary")
-        text = result.content.first[:text]
-
-        expect(text).to include("25 tables")
-        expect(text).not_to include("static_parse")
       end
     end
 
@@ -935,17 +1030,18 @@ RSpec.describe RailsAiContext::Tools::Onboard do
 
         expect(text).not_to include(RailsAiContext::Tools::GetJobPattern::NOT_COVERED)
       end
+    end
 
-      it "leaves the caveat off when jobs were found" do
-        allow(described_class).to receive(:cached_context).and_return({
-          app_name: "TestApp",
-          jobs: { jobs: [ { name: "ImportJob" } ], mailers: [], channels: [] }
-        })
+    # The async section of an app that has ActiveJob jobs states no limit.
+    it "leaves the caveat off when jobs were found" do
+      allow(described_class).to receive(:cached_context).and_return({
+        app_name: "TestApp",
+        jobs: { jobs: [ { name: "ImportJob" } ], mailers: [], channels: [] }
+      })
 
-        text = described_class.call(detail: "standard").content.first[:text]
+      text = described_class.call(detail: "standard").content.first[:text]
 
-        expect(text).not_to include(RailsAiContext::Tools::GetJobPattern::NOT_COVERED)
-      end
+      expect(text).not_to include(RailsAiContext::Tools::GetJobPattern::NOT_COVERED)
     end
 
     context "route count parity with rails_get_routes" do
@@ -987,7 +1083,7 @@ RSpec.describe RailsAiContext::Tools::Onboard do
     it "renders the full walkthrough in FULL_SECTIONS order" do
       expect(headings("full")).to eq(
         [ "Stack", "Data Model", "Key Flows", "Background Jobs & Async", "Frontend", "Real-Time Features",
-          "Deployment & DevOps", "Testing", "Getting Started", "Rake Tasks" ]
+          "Deployment & DevOps", "Internationalization", "Testing", "Getting Started", "Rake Tasks" ]
       )
     end
   end

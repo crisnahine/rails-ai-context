@@ -29,7 +29,7 @@ RSpec.describe RailsAiContext::Serializers::ToolGuideHelper do
       RailsAiContext.configuration.tool_mode = :cli
       result = helper.tool_call("rails_get_schema(table:\"users\")", "rails 'ai:tool[schema]' table=users")
       expect(result).to include("rails 'ai:tool[schema]'")
-      expect(result).not_to include("MCP:")
+      expect(result).not_to include("rails_get_schema")
     end
 
     # The configuration refuses an unknown mode, so this is a stand-in for a
@@ -38,7 +38,7 @@ RSpec.describe RailsAiContext::Serializers::ToolGuideHelper do
       allow(helper).to receive(:tool_mode).and_return(:unknown)
       result = helper.tool_call("rails_get_schema(table:\"users\")", "rails 'ai:tool[schema]' table=users")
       expect(result).to include("rails_get_schema")
-      expect(result).not_to include("CLI:")
+      expect(result).not_to include("ai:tool[schema]")
     end
   end
 
@@ -102,7 +102,9 @@ RSpec.describe RailsAiContext::Serializers::ToolGuideHelper do
     before { allow(helper).to receive(:exposed_tools).and_return([ custom, RailsAiContext::Tools::GetModelDetails ]) }
 
     it "is listed, and no step or rule gives it the built-in's arguments" do
-      expect(helper.tools_name_list.join("\n")).to include("`rails_get_schema`")
+      RailsAiContext.configuration.tool_mode = :cli
+      expect(helper.tools_name_list.join("\n")).to include("`schema`")
+      RailsAiContext.configuration.tool_mode = :mcp
       expect(helper.served?("rails_get_schema")).to be(false)
       expect(helper.served?("rails_get_model_details")).to be(true)
       expect(helper.tools_rules_section.join("\n")).to include("`rails_get_model_details(model:\"X\")`")
@@ -111,17 +113,26 @@ RSpec.describe RailsAiContext::Serializers::ToolGuideHelper do
   end
 
   describe "#tools_name_list" do
-    it "returns a compact list of all tool names" do
+    before { RailsAiContext.configuration.tool_mode = :cli }
+
+    it "returns a compact list of all command names" do
       lines = helper.tools_name_list
       text = lines.join("\n")
-      expect(text).to include("rails_get_context")
-      expect(text).to include("rails_diagnose")
-      expect(text).to include("rails_session_context")
+      expect(text).to include("`context`")
+      expect(text).to include("`diagnose`")
+      expect(text).to include("`session_context`")
+      expect(text).not_to include("rails_get_context")
     end
 
-    it "includes a count header" do
+    it "includes a count header and how to run one" do
       lines = helper.tools_name_list
       expect(lines.first).to match(/All \d+ tools/)
+      expect(lines[1]).to start_with("Run one as `")
+    end
+
+    it "lists nothing in :mcp mode, where the client lists the tools" do
+      RailsAiContext.configuration.tool_mode = :mcp
+      expect(helper.tools_name_list).to eq([])
     end
   end
 
@@ -162,12 +173,21 @@ RSpec.describe RailsAiContext::Serializers::ToolGuideHelper do
     it "assembles a compact guide without the full table" do
       lines = helper.render_tools_guide_compact
       text = lines.join("\n")
-      expect(text).to include("Tools (#{RailsAiContext::Server::TOOLS.size})")
+      expect(text).to include("Tools (#{RailsAiContext::Server.exposed_tools.size})")
       expect(text).to include("power tool")
       # An MCP client lists the tools itself.
-      expect(text).not_to include("All #{RailsAiContext::Server::TOOLS.size} tools")
+      expect(text).not_to include("All #{RailsAiContext::Server.exposed_tools.size} tools")
       expect(text).not_to include("| MCP |")
       expect(text).not_to include("| CLI |")
+    end
+
+    # The model mode returns no controller, routes or views, so the line says what each mode returns.
+    it "says what each rails_get_context mode returns" do
+      text = helper.render_tools_guide_compact.join("\n")
+
+      expect(text).to include("controller and action: source, model, routes and views; " \
+                              "model: details, schema and tests; feature: the feature analysis and schema tables")
+      expect(text).not_to include("schema + model + controller + routes + views")
     end
 
     it "includes the anti-hallucination protocol by default" do
@@ -362,15 +382,22 @@ RSpec.describe RailsAiContext::Serializers::ToolGuideHelper do
 
   describe "#tool_call_inline" do
     it "returns the MCP call alone in :mcp mode" do
-      result = helper.tool_call_inline("rails_get_context", "model:\"Post\"", "context", "model=Post")
+      result = helper.tool_call_inline("rails_get_context", "model:\"Post\"", "model=Post")
       expect(result).to eq("`rails_get_context(model:\"Post\")`")
     end
 
     it "returns only CLI in :cli mode" do
       RailsAiContext.configuration.tool_mode = :cli
-      result = helper.tool_call_inline("rails_get_context", "model:\"Post\"", "context", "model=Post")
+      result = helper.tool_call_inline("rails_get_context", "model:\"Post\"", "model=Post")
       expect(result).to include("rails 'ai:tool[context]'")
       expect(result).not_to include("rails_get_context(model:")
+    end
+
+    it "runs the command tool_ref names for the same tool in :cli mode" do
+      RailsAiContext.configuration.tool_mode = :cli
+      %w[rails_get_model_details rails_migration_advisor rails_validate].each do |name|
+        expect(helper.tool_call_inline(name, "", "x=1")).to eq(helper.tool_ref(name, nil, "x=1"))
+      end
     end
   end
 end

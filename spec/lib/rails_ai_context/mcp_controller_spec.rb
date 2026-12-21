@@ -1,15 +1,13 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-# The controller reaches MCP::Server through Server#build but never requires
-# the SDK itself, so running this file alone leaves MCP undefined.
-require "mcp"
 require "timeout"
 
 RSpec.describe RailsAiContext::McpController do
   # McpController inherits from ActionController::API.
-  # We test the engine transport's memoization, double-checked locking,
-  # and the #handle instance method at the unit level (no routing required).
+  # We test the engine transport's memoization and its build under one
+  # mutex, the #handle instance method at the unit level, and whole requests
+  # through the app's executor.
 
   # Before as well as after: this file asserts the transport gets built, so it
   # must not inherit one that another file left memoized.

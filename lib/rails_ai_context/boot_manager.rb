@@ -29,6 +29,12 @@ module RailsAiContext
     # degrade path can name the mode without parsing message text.
     class BootExitError < BootError; end
 
+    # Raised only by guard's own timer. Rescuing Timeout::Error would also
+    # catch an initializer's Net::OpenTimeout or Net::ReadTimeout and call it
+    # a slow boot. Not a StandardError, so an app's `rescue => e` cannot
+    # swallow it, the same as the stdlib's own timer.
+    class BootDeadline < Exception; end # rubocop:disable Lint/InheritException
+
     DEFAULT_TIMEOUT = 60
 
     # A stdio server's client is waiting for the answer to `initialize`, and
@@ -152,7 +158,7 @@ module RailsAiContext
     # hooks on it still run.
     def self.guard(timeout: DEFAULT_TIMEOUT, announce_exit: true)
       OutputGuard.quarantine_stdout do
-        Timeout.timeout(timeout) { yield }
+        Timeout.timeout(timeout, BootDeadline) { yield }
       end
       Result.new(status: :booted)
     rescue SystemExit => e
@@ -164,8 +170,8 @@ module RailsAiContext
       # twice.
       $stderr.puts "[rails-ai-context] App called exit(#{e.status}) during boot." if announce_exit
       raise
-    rescue Timeout::Error
-      # Timeout::Error's own message ("execution expired") names neither the
+    rescue BootDeadline
+      # The timer's own message ("execution expired") names neither the
       # app nor the configured limit - wrap it so a slow-booting app produces
       # actionable guidance instead of a cryptic stdlib message.
       Result.new(status: :failed, error: BootTimeoutError.new("Boot did not finish within #{timeout}s"))

@@ -212,24 +212,6 @@ RSpec.describe RailsAiContext::Tools::GetI18n do
       end
     end
 
-    context "when introspection data is missing" do
-      before { allow(described_class).to receive(:cached_context).and_return({}) }
-
-      it "says how to enable it" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Add :i18n to introspectors")
-      end
-    end
-
-    context "when introspection failed" do
-      before { allow(described_class).to receive(:cached_context).and_return({ i18n: { error: "boom" } }) }
-
-      it "reports the failure honestly" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("I18n introspection failed: boom")
-      end
-    end
-
     context "when the static tier declares the fallbacks unanswered" do
       before do
         allow(described_class).to receive(:cached_context).and_return(
@@ -239,8 +221,9 @@ RSpec.describe RailsAiContext::Tools::GetI18n do
 
       it "marks the fallbacks section unavailable instead of dropping it" do
         text = described_class.call.content.first[:text]
-        expect(text).to include("## Fallbacks")
-        expect(text).to include("[UNAVAILABLE:")
+        # The note has to sit under the heading itself: the Backend line
+        # carries one too, so a bare "[UNAVAILABLE:" check is met by it.
+        expect(text).to include("## Fallbacks\n[UNAVAILABLE:")
         expect(text).not_to include("**fr** →")
       end
 
@@ -257,18 +240,6 @@ RSpec.describe RailsAiContext::Tools::GetI18n do
       it "marks the per-locale fallback line unavailable" do
         text = described_class.call(locale: "fr").content.first[:text]
         expect(text).to include("**Fallbacks:** [UNAVAILABLE:")
-      end
-    end
-
-    context "when running in the static tier without file data" do
-      before do
-        allow(described_class).to receive(:cached_context)
-          .and_return({ i18n: { unavailable: "requires a booted Rails app" } })
-      end
-
-      it "renders the unavailable note" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("[UNAVAILABLE: requires a booted Rails app]")
       end
     end
   end

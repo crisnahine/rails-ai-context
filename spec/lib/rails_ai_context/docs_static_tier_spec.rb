@@ -24,8 +24,15 @@ RSpec.describe "docs/COMPATIBILITY.md operating tiers" do
   end
 
   it "names every files-only introspector and no others" do
-    keys_for(:files_only).each do |key|
-      expect(doc).to include("`#{key}`"), "docs/COMPATIBILITY.md never names the files-only introspector #{key}"
+    files_only = keys_for(:files_only)
+    section = flat[/\*\*files-only\*\*.*?\*\*alternate-source\*\*/].to_s
+
+    expect(section).to include("(#{files_only.size})")
+    files_only.each do |key|
+      expect(section).to include("`#{key}`"), "the files-only list omits #{key}"
+    end
+    (map.keys.map(&:to_s) - files_only).each do |key|
+      expect(section).not_to include("`#{key}`"), "#{key} is not files-only but is listed as files-only"
     end
   end
 

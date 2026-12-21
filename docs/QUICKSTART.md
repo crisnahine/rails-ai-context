@@ -26,11 +26,7 @@ rails generate rails_ai_context:install
 The generator asks two questions:
 
 1. **Which AI tools do you use?** - Claude Code, Cursor, GitHub Copilot, OpenCode, Codex CLI, or all. There is no "none" choice: an empty answer, or one with no valid number, takes the default (all five on a first install, the recorded selection on a re-run).
-2. **What should rails-ai-context write?** - MCP config + context files (default), context files only (CLI mode), or MCP config only
-
-The third answer is MCP-only: the server and the CLI answer in full, and your
-own `CLAUDE.md`, `AGENTS.md` and rules files are left alone. Non-interactively
-that is `--mcp-only`.
+2. **What should rails-ai-context write?** - MCP config + context files (default), context files only (CLI mode), or MCP config only (the server and the CLI answer in full, and your own `CLAUDE.md`, `AGENTS.md` and rules files are left alone)
 
 Three more prompts appear only when they apply:
 

@@ -33,7 +33,7 @@ module RailsAiContext
             enum: CATEGORIES.keys + %w[all],
             description: "Filter by issue category (default: all)"
           },
-          detail: RailsAiContext::DetailLevel.schema("Level of detail: summary (counts), standard (issues + suggestions), full (+ code context)")
+          detail: RailsAiContext::DetailLevel.schema("Level of detail: summary (counts), standard (issues + suggestions), full (+ the controller, association and column behind each finding outside N+1)")
         }
       )
 
@@ -47,7 +47,7 @@ module RailsAiContext
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
       def self.call(model: nil, category: "all", detail: "standard", server_context: nil)
-        fetch_section(:performance, unusable_message: "No performance data available. Ensure :performance introspector is enabled.") do |data|
+        fetch_section(:performance, subject: "Performance introspection", unusable_message: "No performance data available. Ensure :performance introspector is enabled.") do |data|
           model = model.to_s.strip if model
 
           # Validate model exists if specified
@@ -91,12 +91,9 @@ module RailsAiContext
               lines << "- #{label}: #{items.size}#{counts}"
             end
           else
-            CATEGORIES.each do |name, (key, _, title)|
-              next unless category == "all" || category == name
-
-              lines.concat(
-                title ? render_section(title, data[key], model, detail) : render_n_plus_one_section(data[key], model)
-              )
+            kept.each do |name, items|
+              title = CATEGORIES[name][2]
+              lines.concat(title ? render_section(title, items, detail) : render_n_plus_one_section(items))
             end
           end
 
@@ -105,7 +102,10 @@ module RailsAiContext
             scoped << "for #{model}" if model && !model.empty?
             scoped << "in category '#{category}'" if category != "all"
 
-            if scoped.empty?
+            if scoped.empty? && unchecked.any?
+              lines << "No performance issues detected in the databases checked. The ones under Not checked " \
+                "were not read and may still have issues."
+            elsif scoped.empty?
               lines << "No performance issues detected. Your app looks good!"
             else
               lines << "No issues found #{scoped.join(' ')}. Other categories or models may still have issues - " \
@@ -125,30 +125,30 @@ module RailsAiContext
           return [] unless items&.any?
 
           filter_lower = model_filter.downcase
-          table_form = begin
-            model_filter.underscore.pluralize.downcase
-          rescue => e
-            RailsAiContext.debug_fail(e, filter_lower, label: "filter_items")
-          end
+          tables = [ model_table(model_filter), filter_lower, model_filter.underscore ].map(&:downcase)
           items.select { |i|
-            (i[:model]&.downcase == filter_lower) ||
-            (i[:table]&.downcase == table_form) ||
-            (i[:table]&.downcase == filter_lower) ||
-            (i[:table]&.downcase == model_filter.underscore.downcase)
+            (i[:model]&.downcase == filter_lower) || tables.include?(i[:table]&.downcase)
           }
+        end
+
+        # A missing index finding names only its table. The models section holds
+        # the table each model reads (self.table_name, a prefix, a namespace);
+        # the name Rails derives is the guess only where it does not.
+        def model_table(model_filter)
+          Introspectors::TableName.of_model(model_filter, Payload.models(cached_context)).table&.to_s ||
+            model_filter.underscore.pluralize
         end
 
         RISK_ORDER = { "high" => 0, "medium" => 1, "low" => 2 }.freeze
         RISK_BADGES = { "high" => "[HIGH]", "medium" => "[MEDIUM]", "low" => "[low]" }.freeze
 
-        def render_n_plus_one_section(items, model_filter)
-          return [] unless items&.any?
-
-          filtered = filter_items(items, model_filter)
-          return [] if filtered.empty?
+        # Both renderers take the rows call already filtered into `kept`, so
+        # the total and the sections count the same rows.
+        def render_n_plus_one_section(items)
+          return [] if items.empty?
 
           # Sort by risk: high → medium → low
-          sorted = filtered.sort_by.with_index { |item, i| [ RISK_ORDER[item[:risk].to_s] || 99, i ] }
+          sorted = items.sort_by.with_index { |item, i| [ RISK_ORDER[item[:risk].to_s] || 99, i ] }
 
           lines = [ "## N+1 Query Risks (#{sorted.size})#{risk_summary_counts(sorted)}", "" ]
 
@@ -181,15 +181,12 @@ module RailsAiContext
           " (#{[ "#{name} database", Payload.named_scope_words(cached_context, name) ].compact.join(", ")})"
         end
 
-        def render_section(title, items, model_filter, detail)
-          return [] unless items&.any?
+        def render_section(title, items, detail)
+          return [] if items.empty?
 
-          filtered = filter_items(items, model_filter)
-          return [] if filtered.empty?
+          lines = [ "## #{title} (#{items.size})", "" ]
 
-          lines = [ "## #{title} (#{filtered.size})", "" ]
-
-          filtered.each do |item|
+          items.each do |item|
             lines << "- **#{item[:model] || item[:table] || "Unknown"}**#{database_tag(item[:database])}"
             lines << "  #{item[:suggestion]}" if item[:suggestion]
             if RailsAiContext::DetailLevel.full?(detail)
@@ -207,10 +204,7 @@ module RailsAiContext
         def risk_summary_counts(items)
           return "" unless items&.any? { |i| i[:risk] }
           counts = items.group_by { |i| i[:risk].to_s }
-          parts = []
-          parts << "#{counts["high"]&.size || 0} high" if counts["high"]
-          parts << "#{counts["medium"]&.size || 0} medium" if counts["medium"]
-          parts << "#{counts["low"]&.size || 0} low" if counts["low"]
+          parts = RISK_ORDER.keys.filter_map { |level| "#{counts[level].size} #{level}" if counts[level] }
           parts.any? ? " (#{parts.join(", ")})" : ""
         end
       end

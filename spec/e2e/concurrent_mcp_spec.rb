@@ -2,17 +2,17 @@
 
 require_relative "e2e_helper"
 
-# Concurrent MCP stdio sessions - spawns N independent `rails-ai-context
-# serve` subprocesses against the same Rails app and verifies they each
-# answer their own requests without cross-talk. Each subprocess has its
-# own stdin/stdout pair and its own SHARED_CACHE state - but since they
-# all introspect the same Rails app, their tools/list responses must be
+# Concurrent MCP stdio sessions - spawns two independent `rails-ai-context
+# serve` subprocesses against the same Rails app and verifies each one
+# starts and answers while the other runs. Each subprocess has its own
+# stdin/stdout pair and its own SHARED_CACHE state - but since they all
+# introspect the same Rails app, their tools/list responses must be
 # identical.
 #
-# Catches race conditions in: registry initialization, cache population,
-# and any global state that leaks across processes. Two clients in
-# parallel is enough to expose almost every shared-state bug a third or
-# fourth client would hit.
+# The processes share no memory and no pipe, so this cannot see an
+# in-process race or an answer reaching the wrong client. What it catches
+# is what they do share: the app's files on disk, and a tool registry
+# that comes out different on two boots.
 RSpec.describe "E2E: concurrent MCP stdio clients", type: :e2e do
   before(:all) do
     # Read-only spec - reuse the shared in-Gemfile fixture.
@@ -50,12 +50,7 @@ RSpec.describe "E2E: concurrent MCP stdio clients", type: :e2e do
 
     begin
       # Initialize each, then fetch tools/list in parallel.
-      clients.each do |c|
-        c.request("initialize", {
-          protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0" }
-        })
-        c.notify("notifications/initialized")
-      end
+      clients.each(&:initialize!)
 
       tool_lists = clients.map do |client|
         Thread.new { client.list_tools.dig("result", "tools").map { |t| t["name"] }.sort }
@@ -68,19 +63,14 @@ RSpec.describe "E2E: concurrent MCP stdio clients", type: :e2e do
     end
   end
 
-  it "two parallel clients can call the same tool simultaneously without cross-talk" do
+  it "two parallel clients can call the same tool simultaneously" do
     clients = Array.new(2) { E2E::McpStdioClient.new(@builder).start! }
 
     begin
-      clients.each do |c|
-        c.request("initialize", {
-          protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0" }
-        })
-        c.notify("notifications/initialized")
-      end
+      clients.each(&:initialize!)
 
-      # Both call rails_get_schema in parallel. The response id must match
-      # each client's own request id (cross-talk would swap them).
+      # Both call rails_get_schema in parallel: each must get a full answer
+      # while the other process reads the same app.
       results = clients.map do |client|
         Thread.new { client.call_tool("rails_get_schema") }
       end.map(&:value)

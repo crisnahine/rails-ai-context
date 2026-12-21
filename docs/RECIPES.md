@@ -2,7 +2,7 @@
 
 # Recipes
 
-**Real-world workflows that show how AI + ground truth changes everything.**
+**Real-world workflows that give your AI the app's facts before it writes code.**
 
 [Quickstart](QUICKSTART.md) · [Tools Reference](TOOLS.md) · [Custom Tools](CUSTOM_TOOLS.md) · [FAQ](FAQ.md)
 
@@ -33,7 +33,7 @@
 ## Adding a column to an existing table
 
 > [!TIP]
-> This is the #1 place AI goes wrong. Without schema access, it guesses column names and types.
+> Without schema access, AI guesses column names and types.
 
 **Ask your AI:** "Add a `subscription_tier` column to the users table"
 
@@ -80,7 +80,7 @@ AI sees `subscription_status` already exists - asks before proceeding instead of
 
 **Ask your AI:** "The create action in PostsController is failing"
 
-```bash
+```
 rails_get_controllers(controller: "PostsController", action: "create")
 # → Source code + inherited before_action filters + strong params + render paths
 
@@ -150,7 +150,7 @@ AI scaffolds the feature matching your app's actual patterns - not generic Rails
 ## Tracing a method across the codebase
 
 > [!TIP]
-> `search_code` with `match_type: "trace"` is the single most powerful tool. Use it first when investigating anything.
+> To follow one method through the code, start with `search_code` and `match_type: "trace"`.
 
 **Ask your AI:** "Where is `publishable?` used?"
 
@@ -191,7 +191,7 @@ AI scaffolds the feature matching your app's actual patterns - not generic Rails
 
 </details>
 
-One call. Definition + source + every caller grouped by file and labelled by type + tests. **Replaces 4-5 sequential file reads.**
+One call. Definition + source + every caller grouped by file and labelled by type + tests. No need to open each file in turn.
 
 ---
 
@@ -199,7 +199,7 @@ One call. Definition + source + every caller grouped by file and labelled by typ
 
 **Ask your AI:** "Walk me through this app"
 
-```bash
+```
 rails_onboard(detail: "full")
 # → Narrative walkthrough: stack, models, key patterns, conventions, deployment
 
@@ -216,7 +216,7 @@ rails_get_config(section: "gems")
 
 **Ask your AI:** "Write tests for the Order model"
 
-```bash
+```
 rails_get_test_info(model: "Order")
 # → Existing test files, fixtures, factory definitions
 
@@ -227,7 +227,7 @@ rails_generate_test(file: "app/models/order.rb")
 # → Test scaffolding using YOUR framework (RSpec/Minitest) and YOUR patterns (fixtures/factories)
 ```
 
-AI generates tests that actually run, using your test helper setup, your factory definitions, your assertion style.
+AI starts from scaffolding in your test helper setup, your factory definitions and your assertion style. Fill in the `TODO` lines it leaves, both comments and `skip` calls: the records that fail a validation, the scope's test data, and placeholder values your validations may reject.
 
 ---
 
@@ -235,7 +235,7 @@ AI generates tests that actually run, using your test helper setup, your factory
 
 **Ask your AI:** "The dashboard view is broken"
 
-```bash
+```
 rails_get_view(path: "dashboard/index.html.erb")
 # → Template source with ivars, Turbo frames, Stimulus controllers, partial locals
 
@@ -252,7 +252,7 @@ rails_get_stimulus(controller: "chart")
 
 **Ask your AI:** "Review the changes in this branch"
 
-```bash
+```
 rails_review_changes(ref: "HEAD~3")
 # → Per-file context + structural warnings
 
@@ -269,7 +269,7 @@ rails_performance_check()
 
 **Ask your AI:** "How many users signed up this month?"
 
-```bash
+```
 rails_query(sql: "SELECT COUNT(*) FROM users WHERE created_at > '2026-04-01'")
 # → Runs with: regex pre-filter, SET TRANSACTION READ ONLY, 5s timeout, row limit, column redaction
 # → Password columns automatically redacted
@@ -277,7 +277,7 @@ rails_query(sql: "SELECT COUNT(*) FROM users WHERE created_at > '2026-04-01'")
 
 **Ask your AI:** "Explain why this query is slow"
 
-```bash
+```
 rails_query(sql: "SELECT * FROM orders JOIN users ON ...", explain: true)
 # → Query plan with index usage, full table scan warnings
 ```
@@ -288,7 +288,7 @@ rails_query(sql: "SELECT * FROM orders JOIN users ON ...", explain: true)
 
 **Ask your AI:** "What does the Searchable concern do?"
 
-```bash
+```
 rails_get_concern(name: "Searchable")
 # → Methods (including class_methods block), source code, which models include it
 
@@ -302,9 +302,12 @@ rails_search_code(pattern: "include Searchable", match_type: "any")
 
 **Ask your AI:** "What components do we have?"
 
-```bash
+```
 rails_get_component_catalog(detail: "standard")
-# → ViewComponent/Phlex: props, slots, previews, sidecar assets, usage examples
+# → ViewComponent/Phlex: props and slots
+
+rails_get_component_catalog(detail: "full")
+# → + previews, sidecar assets, usage examples
 
 rails_get_config(section: "frontend")
 # → React/Vue/Svelte, Hotwire, TypeScript, Vite/Webpacker
@@ -316,7 +319,7 @@ rails_get_config(section: "frontend")
 
 **Ask your AI:** "Check the app health"
 
-```bash
+```
 rails_runtime_info(detail: "full")
 # → DB pool stats, table sizes, pending migrations, cache stats, queue depth
 
@@ -333,7 +336,7 @@ rails_security_scan()
 
 When AI makes multiple tool calls in a conversation, `rails_session_context` tracks what's been queried:
 
-```bash
+```
 # First question: "Tell me about users"
 rails_get_schema(table: "users")
 rails_get_model_details(model: "User")
@@ -385,7 +388,7 @@ Your custom rules (coding style, PR conventions, team preferences) stay. The gem
 
 1. **Start with `detail:"summary"`** - get the lay of the land before drilling down
 2. **Use `analyze_feature` first** - it's the best starting point for any feature work
-3. **`search_code` with `match_type:"trace"`** - the single most powerful tool for understanding code flow
+3. **`search_code` with `match_type:"trace"`** - for following one method through the code
 4. **Don't read files directly** - let tools give you the structured, verified data
 5. **Re-query after edits** - earlier tool output may be stale after you make changes
 

@@ -103,6 +103,32 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
       expect(rendered_from("posts/post")).to eq("## Rendered From (1)\n- `app/views/posts/show.html.erb:3`")
     end
 
+    it "reads a name a controller declares with helper_method as no local, in ERB and jbuilder" do
+      FileUtils.mkdir_p(File.join(@root, "app/controllers"))
+      FileUtils.mkdir_p(File.join(@root, "app/views/shared"))
+      File.write(File.join(@root, "app/controllers/application_controller.rb"),
+                 "class ApplicationController < ActionController::Base\n  helper_method :current_user\n  def current_user; end\nend\n")
+      File.write(File.join(@root, "app/views/shared/_byline.html.erb"), "<%= current_user.name %> <%= post.title %>\n")
+      File.write(File.join(@root, "app/views/shared/_by_json.json.jbuilder"), "json.author current_user.name\njson.title post.title\n")
+
+      expect(described_class.call(partial: "shared/byline", detail: "summary").content.first[:text]).to include("**Locals:** post\n")
+      expect(described_class.call(partial: "shared/by_json", detail: "summary").content.first[:text]).to include("**Locals:** post\n")
+    end
+
+    it "reads a helper_method a gem declares on the running controller as no local, booted" do
+      with_fake_gem do |gem_dir|
+        base = Class.new(ActionController::Base)
+        base.class_eval("helper_method :current_member\ndef current_member; end", File.join(gem_dir, "lib/members.rb"), 4)
+        stub_const("ApplicationController", base)
+        allow(RailsAiContext::Tools::GetHelperMethods).to receive(:booted_app?).and_return(true)
+        allow(RailsAiContext::Tools::GetHelperMethods).to receive(:built_context).and_return({})
+        FileUtils.mkdir_p(File.join(@root, "app/views/shared"))
+        File.write(File.join(@root, "app/views/shared/_member.html.erb"), "<%= current_member.name %> <%= post.title %>\n")
+
+        expect(described_class.call(partial: "shared/member", detail: "summary").content.first[:text]).to include("**Locals:** post\n")
+      end
+    end
+
     it "credits a form builder rendered bare to the form partial beside the view, as Rails looks a bare name up" do
       FileUtils.mkdir_p(File.join(@root, "app/views/admin/widgets"))
       File.write(File.join(@root, "app/views/admin/widgets/edit.html.erb"), "<%= form_with model: @widget do |form| %>\n<%= render form %>\n<% end %>\n")
@@ -160,6 +186,19 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
       File.write(File.join(@root, "app/views/admin/widgets/_form.html.erb"), "<%= form.text_field :name %>\n")
 
       expect(rendered_from("admin/widgets/form")).to eq("## Rendered From (1)\n- `app/views/admin/widgets/_address_fields.html.erb:2`")
+    end
+
+    it "lists a one-letter local that a render call passes and the magic comment declares" do
+      FileUtils.mkdir_p(File.join(@root, "app/views/admin/widgets"))
+      File.write(File.join(@root, "app/views/admin/widgets/edit.html.erb"),
+                 %(<%= form_with model: @widget, url: "/x" do |f| %><%= render "address_fields", f: f %><% end %>\n))
+      File.write(File.join(@root, "app/views/admin/widgets/_address_fields.html.erb"),
+                 "<%# locals: (f:) %>\n<%= f.text_field :street %>\n")
+
+      expect(described_class.call(partial: "admin/widgets/address_fields", detail: "summary").content.first[:text])
+        .to include("**Locals:** f (1 declared via magic comment)")
+      expect(described_class.call(partial: "admin/widgets/address_fields").content.first[:text])
+        .to include("## Local Variables\n- **f** - calls: text_field")
     end
 
     it "credits fields on a local the view assigns or a plain block binds to the record's partial" do
@@ -330,7 +369,8 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
 
     it "reads the plain partial before a sibling for a locale the app makes available" do
       File.write(File.join(@root, "app/views/posts/_post.es-419.html.erb"), "<%= publicacion.titulo %>\n")
-      allow(described_class).to receive(:cached_context).and_return(i18n: { available_locales: %w[en es-419] })
+      FileUtils.mkdir_p(File.join(@root, "config/locales"))
+      File.write(File.join(@root, "config/locales/es-419.yml"), "es-419:\n  hello: Hola\n")
 
       expect(described_class.call(partial: "posts/post").content.first[:text]).to start_with("# Partial: posts/_post.html.erb")
     end
@@ -549,6 +589,19 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
     end
   end
 
+  describe "the names it reads as no local" do
+    it "holds only names Prism can read as a bare call, the only kind looked up in them" do
+      names = described_class::ERB_NON_LOCALS | described_class::JBUILDER_NON_LOCALS
+      bare = names.select do |name|
+        Prism.parse("#{name}.x").value.statements.body.first.receiver.then do |node|
+          node.is_a?(Prism::CallNode) && node.variable_call?
+        end
+      end
+
+      expect(names.to_a - bare).to eq([])
+    end
+  end
+
   describe "a partial that calls the app's own helpers" do
     around do |example|
       Dir.mktmpdir("partial-interface") do |dir|
@@ -589,10 +642,6 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
     end
   end
 
-  # bazaar's notification partial listed dom_id and mark_read_notification_path
-  # as locals and missed the model that broadcasts it; reviews/review missed
-  # its create.turbo_stream.erb; ledger's jbuilder partial found no local and
-  # no render call at all.
   describe "a partial rendered outside a render call" do
     around do |example|
       Dir.mktmpdir("partial-sites") do |dir|
@@ -654,6 +703,17 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
       expect(text).not_to include("**line**")
       expect(text).to include("- `app/views/api/v1/invoices/index.json.jbuilder:1` - locals: invoice")
       expect(text).to include("- `app/views/api/v1/invoices/show.json.jbuilder:1` - locals: invoice")
+    end
+
+    it "reads what the controller and request give every view as no local, in jbuilder and ERB alike" do
+      File.write(File.join(@root, "app/views/api/v1/invoices/_owner.json.jbuilder"),
+                 "json.uid session[:user_id]\njson.theme cookies[:theme]\njson.notice flash[:notice]\n" \
+                 "json.host headers[\"X\"]\njson.level logger.level\njson.token request_forgery_protection_token\n")
+      File.write(File.join(@root, "app/views/reviews/_row.html.erb"),
+                 "<%= controller.controller_name %>\n<%= headers[\"X\"] %>\n<% logger.info(\"x\") %>\n<%= request_forgery_protection_token %>\n")
+
+      expect(text_for("api/v1/invoices/owner")).not_to include("## Local Variables")
+      expect(text_for("reviews/row")).not_to include("## Local Variables")
     end
 
     it "reads no partial named only in a Ruby comment, in a model or a jbuilder view" do
@@ -1119,7 +1179,7 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
       text = result.content.first[:text]
       expect(text).to include("Local Variables")
       # post.title and post.body are called in the partial
-      expect(text).to include("post")
+      expect(text).to include("- **post** - calls: body, title\n")
     end
 
     it "shows full detail with source code" do
@@ -1227,15 +1287,6 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
       text = result.content.first[:text]
       expect(text).to include("status")
       expect(text).to include("size")
-    end
-
-    it "extracts method calls on locals" do
-      result = described_class.call(partial: "posts/post", detail: "standard")
-      text = result.content.first[:text]
-      # _post.html.erb calls post.title and post.body
-      if text.include?("calls:")
-        expect(text).to match(/title|body/)
-      end
     end
 
     context "when the app is API-only" do

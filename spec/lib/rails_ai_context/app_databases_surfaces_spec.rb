@@ -338,7 +338,7 @@ RSpec.describe "a model whose table the schema dump does not declare, on the sta
 
   it "says the table is missing from db/schema.rb for a model of the primary, and judges no other database" do
     Dir.mktmpdir do |root|
-      { "config/application.rb" => "module Demo\n  class Application < Rails::Application\n  end\nend\n",
+      write_files(root, { "config/application.rb" => "module Demo\n  class Application < Rails::Application\n  end\nend\n",
         "db/schema.rb" => "ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table \"posts\" do |t|\n  end\n  create_table \"sdg_goals\" do |t|\n  end\nend\n",
         "app/models/sdg.rb" => "module SDG\n  def self.table_name_prefix\n    \"sdg_\"\n  end\nend\n",
         "app/models/sdg/goal.rb" => "class SDG::Goal < ApplicationRecord\nend\n",
@@ -364,10 +364,7 @@ RSpec.describe "a model whose table the schema dump does not declare, on the sta
                                  "  archive:\n    adapter: sqlite3\n    database: db/archive.sqlite3\n    migrations_paths: db/archive_migrate\n",
         "db/archive_migrate/20240101000000_create_records.rb" => "class CreateRecords < ActiveRecord::Migration[8.0]\n  def change\n    create_table :records\n  end\nend\n",
         "app/models/archive_record.rb" => "class ArchiveRecord < ApplicationRecord\n  self.abstract_class = true\n  connects_to database: { writing: :archive }\nend\n",
-        "app/models/relic.rb" => "class Relic < ArchiveRecord\nend\n" }.each do |path, source|
-        FileUtils.mkdir_p(File.dirname(File.join(root, path)))
-        File.write(File.join(root, path), source)
-      end
+        "app/models/relic.rb" => "class Relic < ArchiveRecord\nend\n" })
       RailsAiContext.configuration.app_root = root
       allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(2_000)
       texts = RailsAiContext::RunCache.around do
@@ -407,12 +404,9 @@ RSpec.describe "a model whose table the schema dump does not declare, on the sta
 
   def static_answers(files, models)
     Dir.mktmpdir do |root|
-      { "config/application.rb" => "module Demo\n  class Application < Rails::Application\n  end\nend\n",
+      write_files(root, { "config/application.rb" => "module Demo\n  class Application < Rails::Application\n  end\nend\n",
         "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-        "db/schema.rb" => "ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table \"posts\" do |t|\n  end\nend\n" }.merge(files).compact.each do |path, source|
-        FileUtils.mkdir_p(File.dirname(File.join(root, path)))
-        File.write(File.join(root, path), source)
-      end
+        "db/schema.rb" => "ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table \"posts\" do |t|\n  end\nend\n" }.merge(files).compact)
       RailsAiContext.configuration.app_root = root
       RailsAiContext::RunCache.around do
         context = RailsAiContext::Introspector.new(RailsAiContext::StaticApp.new(root)).call
@@ -468,16 +462,13 @@ RSpec.describe "a model whose table the schema dump does not declare, on the sta
 
   it "says so in rails_onboard" do
     Dir.mktmpdir do |root|
-      { "config/application.rb" => "module Demo\n  class Application < Rails::Application\n  end\nend\n",
+      write_files(root, { "config/application.rb" => "module Demo\n  class Application < Rails::Application\n  end\nend\n",
         "db/schema.rb" => "ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table \"posts\" do |t|\n  end\n  create_table \"sdg_goals\" do |t|\n  end\nend\n",
         "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         "app/models/post.rb" => "class Post < ApplicationRecord\nend\n",
         "app/models/sdg.rb" => "module SDG\n  def self.table_name_prefix\n    \"sdg_\"\n  end\nend\n",
         "app/models/sdg/goal.rb" => "class SDG::Goal < ApplicationRecord\nend\n",
-        "app/models/widget.rb" => "class Widget < ApplicationRecord\nend\n" }.each do |path, source|
-        FileUtils.mkdir_p(File.dirname(File.join(root, path)))
-        File.write(File.join(root, path), source)
-      end
+        "app/models/widget.rb" => "class Widget < ApplicationRecord\nend\n" })
       RailsAiContext.configuration.app_root = root
       onboard = RailsAiContext::RunCache.around do
         context = RailsAiContext::Introspector.new(RailsAiContext::StaticApp.new(root)).call

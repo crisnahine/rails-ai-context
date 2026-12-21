@@ -104,7 +104,7 @@ RSpec.describe RailsAiContext::ViewFile do
       formats = %w[
         posts/_post.html.erb posts/_post.json.jbuilder posts/create.turbo_stream.erb
         posts/_post.fr.html+phone.erb posts/_post.erb posts/_post.jbuilder posts/_post.en.erb
-      ].to_h { |name| [ name, described_class.format_of(name) ] }
+      ].to_h { |name| [ name, described_class.format_of(name, nil) ] }
 
       expect(formats).to eq(
         "posts/_post.html.erb" => "html", "posts/_post.json.jbuilder" => "json",
@@ -112,11 +112,51 @@ RSpec.describe RailsAiContext::ViewFile do
         "posts/_post.erb" => nil, "posts/_post.jbuilder" => nil, "posts/_post.en.erb" => nil
       )
     end
+
+    # Rails only finds `index.xls.erb` for `index` when the app registered xls as a format.
+    it "reads a format the app registers itself, and not a locale in any spelling" do
+      names = %w[posts/index.xls.erb posts/index.fr.xls.erb posts/index.es-419.erb posts/index.zh-Hant.erb]
+      expected = {
+        "posts/index.xls.erb" => "xls", "posts/index.fr.xls.erb" => "xls",
+        "posts/index.es-419.erb" => nil, "posts/index.zh-Hant.erb" => nil
+      }
+
+      Mime::Type.register("application/vnd.ms-excel", :xls)
+      expect(names.to_h { |name| [ name, described_class.format_of(name, nil) ] }).to eq(expected)
+    ensure
+      Mime::Type.unregister(:xls)
+    end
+
+    it "takes a segment that is no locale as a format on the static tier, which never sees the app's registrations" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      expect(%w[posts/index.xls.erb posts/index.es-419.erb posts/index.zh-Hant.erb].map { |name| described_class.format_of(name, nil) })
+        .to eq([ "xls", nil, nil ])
+    end
+
+    it "reads a name by the same rule as alternate_of on the static tier, the app's locales left out of the formats" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+
+      expect([ described_class.format_of("posts/index.fr.xls.erb", %w[fr]), described_class.alternate_of("posts/index.fr.xls.erb", %w[fr]) ])
+        .to eq([ "xls", "`fr` locale of `index`" ])
+      expect([ described_class.format_of("posts/index.fil.erb", %w[fil]), described_class.alternate_of("posts/index.fil.erb", %w[fil]) ])
+        .to eq([ nil, "`fil` locale of `index`" ])
+    end
+
+    it "reads a segment no locale list settles as a format, and asks for the list only for such a segment" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      asked = 0
+      locales = -> { asked += 1; %w[fil] }
+
+      expect([ described_class.format_of("posts/index.fil.erb", nil), described_class.alternate_of("posts/index.fil.erb", nil) ]).to eq([ "fil", nil ])
+      expect([ described_class.format_of("posts/index.fr.html.erb", locales), described_class.format_of("posts/index.fil.erb", locales) ]).to eq([ "html", nil ])
+      expect(asked).to eq(1)
+    end
   end
 
   describe ".locate" do
     it "resolves an app/views-relative path with its extension" do
-      result = described_class.locate(@root, "posts/index.html.erb")
+      result = described_class.locate(@root, "posts/index.html.erb", nil)
 
       expect(result.refusal).to be_nil
       expect(result.relative).to eq("posts/index.html.erb")
@@ -124,37 +164,50 @@ RSpec.describe RailsAiContext::ViewFile do
     end
 
     it "accepts the repo-relative spelling too" do
-      expect(described_class.locate(@root, "app/views/posts/index.html.erb").relative).to eq("posts/index.html.erb")
+      expect(described_class.locate(@root, "app/views/posts/index.html.erb", nil).relative).to eq("posts/index.html.erb")
     end
 
     # An agent addresses a template by its logical name. Several formats can
     # exist; the page is the one it almost always means.
     it "resolves an extension-less path, preferring an html format" do
-      expect(described_class.locate(@root, "posts/index").relative).to eq("posts/index.html.erb")
+      expect(described_class.locate(@root, "posts/index", nil).relative).to eq("posts/index.html.erb")
+    end
+
+    it "resolves an extension-less path to the default template, not a locale or variant copy" do
+      File.write(File.join(@root, "app/views/posts/index.de.html.erb"), "<h1>Beitraege</h1>\n")
+      File.write(File.join(@root, "app/views/posts/index.html+phone.erb"), "<h1>Phone</h1>\n")
+
+      expect(described_class.locate(@root, "posts/index", nil).relative).to eq("posts/index.html.erb")
+    end
+
+    it "resolves an extension-less path to a locale copy when that is all there is" do
+      File.write(File.join(@root, "app/views/posts/edit.de.html.erb"), "<h1>Bearbeiten</h1>\n")
+
+      expect(described_class.locate(@root, "posts/edit", nil).relative).to eq("posts/edit.de.html.erb")
     end
 
     it "resolves an extension-less path to the only format there is" do
-      expect(described_class.locate(@root, "posts/show").relative).to eq("posts/show.turbo_stream.erb")
+      expect(described_class.locate(@root, "posts/show", nil).relative).to eq("posts/show.turbo_stream.erb")
     end
 
     it "does not let a same-named directory satisfy the extension-less lookup" do
-      expect(described_class.locate(@root, "posts/index").realpath).to end_with("index.html.erb")
+      expect(described_class.locate(@root, "posts/index", nil).realpath).to end_with("index.html.erb")
     end
 
     it "answers missing for a template that is not there" do
-      expect(described_class.locate(@root, "posts/nope").refusal).to eq(:missing)
+      expect(described_class.locate(@root, "posts/nope", nil).refusal).to eq(:missing)
     end
 
     it "refuses traversal and sensitive names before any stat" do
-      expect(described_class.locate(@root, "../config/master.key").refusal).to eq(:traversal)
-      expect(described_class.locate(@root, "posts/master.key").refusal).to eq(:sensitive)
-      expect(described_class.locate(@root, "master").refusal).to eq(:missing)
+      expect(described_class.locate(@root, "../config/master.key", nil).refusal).to eq(:traversal)
+      expect(described_class.locate(@root, "posts/master.key", nil).refusal).to eq(:sensitive)
+      expect(described_class.locate(@root, "master", nil).refusal).to eq(:missing)
     end
   end
 
   describe ".read" do
     it "returns the template content" do
-      content, result = described_class.read(@root, "posts/index")
+      content, result = described_class.read(@root, "posts/index", nil)
 
       expect(content).to eq("<h1>Posts</h1>\n")
       expect(result.relative).to eq("posts/index.html.erb")
@@ -173,28 +226,44 @@ RSpec.describe RailsAiContext::ViewFile do
     end
   end
 
+  # Rails' path parser reads a segment as a format when it names any registered mime type, an app's own included.
+  context "with a mime type the app registers" do
+    around do |example|
+      Mime::Type.register("text/x-amp-html", :amp)
+      example.run
+    ensure
+      Mime::Type.unregister(:amp)
+    end
+
+    it "reads it as a format in the booted app, and reads no unregistered one there" do
+      expect(described_class.format_of("user_mailer/welcome.amp.erb", nil)).to eq("amp")
+      expect(described_class.alternate_of("posts/show.fr.amp.erb", nil)).to eq("`fr` locale of `show`")
+      expect(described_class.format_of("user_mailer/welcome.wml.erb", nil)).to be_nil
+    end
+  end
+
   describe ".alternate_of" do
     it "names the variant and the locale of the template a file renders for, as Rails parses them" do
-      expect(described_class.alternate_of("posts/show.html+mobile.erb")).to eq("`mobile` variant of `show`")
-      expect(described_class.alternate_of("posts/show.fr.html.erb")).to eq("`fr` locale of `show`")
-      expect(described_class.alternate_of("posts/show.pt-BR.html+phone.erb")).to eq("`pt-BR` locale, `phone` variant of `show`")
-      expect(described_class.alternate_of("posts/show+tablet.erb")).to eq("`tablet` variant of `show`")
+      expect(described_class.alternate_of("posts/show.html+mobile.erb", nil)).to eq("`mobile` variant of `show`")
+      expect(described_class.alternate_of("posts/show.fr.html.erb", nil)).to eq("`fr` locale of `show`")
+      expect(described_class.alternate_of("posts/show.pt-BR.html+phone.erb", nil)).to eq("`pt-BR` locale, `phone` variant of `show`")
+      expect(described_class.alternate_of("posts/show+tablet.erb", nil)).to eq("`tablet` variant of `show`")
     end
 
     # actionview's resolver unions I18n.available_locales with the two-letter form.
     it "reads a locale the app makes available in any spelling" do
       expect(described_class.alternate_of("posts/index.zh-Hant.html.erb", %w[zh-Hant es-419])).to eq("`zh-Hant` locale of `index`")
       expect(described_class.alternate_of("posts/show.es-419.html.erb", %w[zh-Hant es-419])).to eq("`es-419` locale of `show`")
-      expect(described_class.alternate_of("posts/index.zh-Hant.html.erb")).to be_nil
+      expect(described_class.alternate_of("posts/index.zh-Hant.html.erb", nil)).to be_nil
     end
 
     it "leaves a plain template, a format that looks like a locale and an odd name alone" do
-      expect(described_class.alternate_of("posts/show.html.erb")).to be_nil
-      expect(described_class.alternate_of("posts/show.js.erb")).to be_nil
-      expect(described_class.alternate_of("posts/show.erb")).to be_nil
-      expect(described_class.alternate_of("posts/_form.html.erb")).to be_nil
-      expect(described_class.alternate_of("")).to be_nil
-      expect(described_class.alternate_of(nil)).to be_nil
+      expect(described_class.alternate_of("posts/show.html.erb", nil)).to be_nil
+      expect(described_class.alternate_of("posts/show.js.erb", nil)).to be_nil
+      expect(described_class.alternate_of("posts/show.erb", nil)).to be_nil
+      expect(described_class.alternate_of("posts/_form.html.erb", nil)).to be_nil
+      expect(described_class.alternate_of("", nil)).to be_nil
+      expect(described_class.alternate_of(nil, nil)).to be_nil
     end
   end
 

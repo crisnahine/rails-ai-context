@@ -117,22 +117,30 @@ RSpec.describe "route counts across every surface" do
   # by_controller rather than :total_routes, so grepping for the obvious key
   # missed it, and it shipped a whole-table claim with no caveat.
   describe "drift guard" do
-    # Both filter to a subset the caller asked for, so a whole-table caveat
-    # would not be true of the number beside it - the same reason get_routes
-    # gates on `controller.nil?`.
-    FILTERED_ANSWERS = %w[
-      lib/rails_ai_context/vfs.rb
-      lib/rails_ai_context/tools/analyze_feature.rb
-    ].freeze
+    # A file whose count is a subset the caller asked for, where a whole-table
+    # caveat would not be true of the number beside it - the same reason
+    # get_routes gates on `controller.nil?`. Empty today: vfs.rb and
+    # analyze_feature.rb filter, but neither renders a count the pattern
+    # matches, and a stale entry would excuse a whole-table count added later.
+    FILTERED_ANSWERS = [].freeze
 
     it "every file that renders a route count goes through the seam" do
+      # The seam's own file appends suffix inside summary, so it is exempt and
+      # cannot be what keeps the pattern honest.
+      seam = "lib/rails_ai_context/route_coverage.rb"
+      # Any spelling of the count: the table total, the seam's app count, or the
+      # quoted noun whichever helper pluralizes it.
       renders_a_count = Dir.glob("lib/**/*.{rb,rake}").select do |path|
-        File.read(path).match?(/\[:total_routes\]|count_phrase\([^)]*["']app route["']/)
+        File.read(path).match?(/\[:total_routes\]|\bapp_route_count\(|["']app routes?["']/)
       end
-      expect(renders_a_count).not_to be_empty, "the guard's own pattern matched nothing"
+      expect(renders_a_count - [ seam ]).not_to be_empty, "the guard's own pattern matched no file but the seam"
+      expect(FILTERED_ANSWERS - renders_a_count).to be_empty,
+        "these are listed in FILTERED_ANSWERS but render no route count: #{(FILTERED_ANSWERS - renders_a_count).join(', ')}"
 
-      missing = (renders_a_count - FILTERED_ANSWERS).reject do |path|
-        File.read(path).include?("RouteCoverage")
+      # Naming the module is not enough: a file can take its population from
+      # RouteCoverage.app_controllers and still drop the caveat.
+      missing = (renders_a_count - FILTERED_ANSWERS - [ seam ]).reject do |path|
+        File.read(path).include?("RouteCoverage.suffix(")
       end
 
       expect(missing).to be_empty,

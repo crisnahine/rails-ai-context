@@ -26,6 +26,8 @@ module RailsAiContext
             macro:         node.name,
             args:          extract_symbol_args(node),
             values:        extract_arg_values(node),
+            # The positional arguments as written: `values` reads `::Foo` as Foo.
+            arg_nodes:     Array(node.arguments&.arguments).reject { |arg| arg.is_a?(Prism::KeywordHashNode) },
             options:       extract_keyword_options(node),
             option_values: extract_keyword_sources(node),
             option_nodes:  extract_keyword_nodes(node),
@@ -40,7 +42,8 @@ module RailsAiContext
             parent_offset: @enclosing.last&.location&.start_offset,
             location:      node.location.start_line,
             confidence:    confidence_for(node),
-            owner:         @owner_stack.dup
+            owner:         @owner_stack.dup,
+            nesting:       @owner_nesting.dup
           }
           # `base.after_perform :x` declares what `after_perform :x` in the class body does.
           @results.last[:text] = one_line_source(node).then { |text| node.receiver ? text.sub(/\A\w+\s*&?\.\s*/, "") : text } if @call_source.include?(node.name)

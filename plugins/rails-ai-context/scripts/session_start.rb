@@ -48,8 +48,8 @@ begin
     handoff && !requirement.satisfied_by?(Gem::Version.new(handoff.version)) && app_root.bundle_ready?(handoff.env, app)
   end
   # Above several apps the rules hold for each, and the last line says how a call picks one.
-  # On Windows the server serves one app per session, so a folder of apps gets the note an older gem gets.
-  routed = RailsAiContextPlugin.routes? && !(Gem.win_platform? && app_root.target(start).kind == :apps)
+  # On Windows the server serves one app per session, so a folder of apps gets a note naming the --app-path form.
+  routed = !(Gem.win_platform? && app_root.target(start).kind == :apps)
   several = if routed
     target = app_root.target(start)
     exit if target.kind == :none
@@ -85,54 +85,8 @@ rescue ScriptError, StandardError
 end
 
 # Each app's settings as its boot applies them: whether the rules are on, and the tools skip_tools turns off.
-# A release without the gem's reader: a configure block in application.rb or the environment's
-# file runs before the config file loads and an initializer after it, so the last literal wins.
-# shortcut: a literal that ends its statement only, not a value computed at boot; boot the app here if one is ever reported.
-literals = lambda do |app|
-  environment = [ ENV["RAILS_ENV"], ENV["RACK_ENV"] ].find { |name| !name.to_s.empty? } || "development"
-  initializers = File.join(app, "config", "initializers")
-  sources = [ File.join(app, "config", "application.rb"), File.join(app, "config", "environments", "#{environment}.rb"),
-              *Dir.glob("**/*.rb", base: initializers).sort.map { |path| File.join(initializers, path) } ].filter_map do |path|
-    begin
-      File.binread(path).gsub("\r\n", "\n").gsub(/^=begin\b.*?^=end\b/m, "")
-    rescue SystemCallError, IOError
-      nil
-    end
-  end
-  literal = ->(key, value) { sources.flat_map { |text| text.scan(/^[^#\n]*\.#{key}\s*=\s*(#{value})[ \t]*(?:[#;}]|\bend\b|$)/) }.flatten.last }
-  file = begin
-    require "yaml"
-    require "date"
-    YAML.safe_load_file(File.join(app, ".rails-ai-context.yml"), permitted_classes: [ Symbol, Date, Time ], aliases: true)
-  rescue StandardError
-    nil
-  end
-  file = {} unless file.is_a?(Hash)
-
-  switch = literal.("anti_hallucination_rules", "true|false|nil")
-  on = !(%w[false nil].include?(switch) || (switch.nil? && [ file["anti_hallucination_rules"], file[:anti_hallucination_rules] ].include?(false)))
-
-  list = '%[wWiI](?:\[[^\]]*\]|\([^)]*\))|\[[^\]]*\]'
-  names = ->(text) { text.scan(/%[wWiI][\[(]([^\])]*)[\])]|["':](\w+)/).flat_map { |words, name| name ? [ name ] : words.split } }
-  listed = literal.("skip_tools", list)
-  skipped = if listed
-    names.(listed)
-  else
-    # Names alone: an alias-built list nests deep, and its text would run to gigabytes.
-    Array(file["skip_tools"] || file[:skip_tools]).select { |name| name.is_a?(String) || name.is_a?(Symbol) }.map(&:to_s)
-  end
-  # A name appended in place adds to whichever list boot ends up with. Only += and |= go through the setter
-  # that makes a symbol a name; the server never matches one the other forms append.
-  operand = %(#{list}|["']\\w+["']|:\\w+)
-  appended = sources.flat_map do |text|
-    text.scan(/^[^#\n]*\.skip_tools\s*(<<|\+=|\|=|\.(?:push|append|concat)\b)\s*(\((?:[^()]|\([^()]*\))*\)|(?:#{operand})(?:[ \t]*(?:,|<<)\s*(?:#{operand}))*)[ \t]*(?:[#;}]|\bend\b|$)/)
-  end
-  [ on, skipped | appended.flat_map { |op, span| names.(%w[+= |=].include?(op) ? span : span.gsub(/%[iI](?:\[[^\]]*\]|\([^)]*\))|:\w+/, "")) } ]
-end
 stderr = $stderr
 settings = roots.map do |app|
-  next [ *literals.(app), [] ] unless RailsAiContextPlugin.gem_has?("rails_ai_context/unbooted_settings")
-
   begin
     # The gem's loader and the reader warn on stderr, which a hook would show the user.
     $stderr = File.open(File::NULL, "w")
@@ -141,8 +95,9 @@ settings = roots.map do |app|
     # A skip_tools line the reader cannot follow may turn any tool off, so rule 3 then names no section.
     [ read.config.anti_hallucination_rules, read.skip_tools_refusal ? RailsAiContext::Tools::GetConfig::SECTIONS.map(&:tool_name) : read.config.skip_tools,
       read.respond_to?(:notes) ? read.notes : [] ]
+  # Settings the gem cannot read leave the rules on, as they are by default, and may turn any section off.
   rescue ScriptError, StandardError
-    [ *literals.(app), [] ]
+    [ true, %w[rails_get_conventions rails_get_gems], [] ]
   ensure
     $stderr.close unless $stderr.equal?(stderr)
     $stderr = stderr

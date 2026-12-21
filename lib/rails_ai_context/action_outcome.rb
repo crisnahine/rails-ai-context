@@ -10,8 +10,9 @@ module RailsAiContext
     REDIRECTS = %i[redirect_to redirect_back redirect_back_or_to].freeze
     RESPONSES = (REDIRECTS + %i[head render raise respond_with]).freeze
     # The format and verb the test sends: a respond_to block and the
-    # responders gem's respond_with both answer by them.
-    Request = Struct.new(:format, :verb)
+    # responders gem's respond_with both answer by them. `param` is the name
+    # the enclosing respond_to block gives its format object.
+    Request = Struct.new(:format, :verb, :param)
     # A condition on one of these is the scaffold's split between valid and
     # invalid params; the test sends valid ones.
     PERSISTENCE = %i[save save! update update! update_attributes destroy destroy! valid?].freeze
@@ -26,7 +27,7 @@ module RailsAiContext
     #   :conditional, with `status:` and `target:` (source) where they are known
     # @param verb [String] the HTTP verb the test sends
     def of(def_node, methods = {}, format: :html, verb: "get")
-      request = Request.new(format, verb.to_s.downcase)
+      request = Request.new(format, verb.to_s.downcase, :format)
       statements_outcome(statements(def_node.body), methods, [ def_node.name ], request) || { kind: :render }
     end
 
@@ -65,8 +66,9 @@ module RailsAiContext
         end
       when Prism::CallNode
         if node.receiver.nil? && node.name == :respond_to && node.block.is_a?(Prism::BlockNode)
-          statements_outcome(statements(node.block.body), methods, seen, request) || nested(node, methods, seen)
-        elsif format_block?(node)
+          inner = Request.new(request.format, request.verb, RespondToBlock.collector(node.block))
+          statements_outcome(statements(node.block.body), methods, seen, inner) || nested(node, methods, seen)
+        elsif format_block?(node, request)
           node.name == request.format ? (statements_outcome(statements(node.block&.body), methods, seen, request) || { kind: :render }) : nil
         elsif node.receiver.nil? && RESPONSES.include?(node.name) && node.block.nil?
           response(node, request)
@@ -85,9 +87,9 @@ module RailsAiContext
       predicate.is_a?(Prism::CallNode) && !predicate.receiver.nil? && PERSISTENCE.include?(predicate.name)
     end
 
-    # `format.html { ... }` inside a respond_to block.
-    def format_block?(node)
-      node.receiver.is_a?(Prism::LocalVariableReadNode) && node.receiver.name == :format && %i[html json js xml turbo_stream any].include?(node.name)
+    # `format.html { ... }` inside a respond_to block, whatever the block names its parameter.
+    def format_block?(node, request)
+      RespondToBlock.collector?(node.receiver, request.param) && %i[html json js xml turbo_stream any].include?(node.name)
     end
 
     # An answer given somewhere inside a block, a rescue or `x or redirect_to`
@@ -110,7 +112,10 @@ module RailsAiContext
     end
 
     # Branches that all answer alike are one answer; branches that all fall
-    # through are none; anything else depends on the condition.
+    # through are none; anything else depends on the condition. Of one
+    # answer, only what every branch gives is kept: a target or media type
+    # one branch names is not what the test's request gets. A branch that
+    # assumed a save still did, so the answer holds only for valid params.
     def merge(outcomes)
       return nil if outcomes.all?(&:nil?)
       return { kind: :conditional } if outcomes.any?(&:nil?)
@@ -119,7 +124,8 @@ module RailsAiContext
       same = outcomes.all? { |outcome| outcome[:kind] == first[:kind] && outcome[:status] == first[:status] }
       return { kind: :conditional } unless same && first[:kind] != :conditional
 
-      outcomes.all? { |outcome| outcome == first } ? first : first.except(:target)
+      kept = first.select { |key, value| outcomes.all? { |outcome| outcome[key] == value } }
+      outcomes.any? { |outcome| outcome[:assumed_valid] } ? kept.merge(assumed_valid: true) : kept
     end
 
     def branches(node)

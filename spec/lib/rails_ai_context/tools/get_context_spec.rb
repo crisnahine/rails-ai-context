@@ -44,6 +44,18 @@ RSpec.describe RailsAiContext::Tools::GetContext do
         expect(text).to include("Tool #{tool.tool_name} failed: NoMethodError: undefined method 'to_sentence'")
       end
     end
+
+    # A fallback to the plain feature analysis dropped the schema blocks and
+    # answered as if nothing had gone wrong.
+    it "in feature mode's own code is an error result, not the plain feature analysis" do
+      allow(described_class).to receive(:sections).and_raise(TypeError, "no implicit conversion of Symbol into Integer")
+
+      response = described_class.call(feature: "post")
+      text = response.content.first[:text]
+
+      expect(response.error?).to be(true), text
+      expect(text).to include("Tool rails_get_context failed: TypeError: no implicit conversion of Symbol into Integer")
+    end
   end
 
   describe "an action only the running class holds" do
@@ -149,6 +161,101 @@ RSpec.describe RailsAiContext::Tools::GetContext do
       expect(answer(feature: "zzqqxx")).to start_with(
         "No matches found for 'zzqqxx'. No model or controller name holds this keyword.\n\nTry one of your model names: "
       )
+    end
+  end
+
+  describe "what it says it returns" do
+    it "leaves Stimulus and a controller's tests to include, as its description says" do
+      text = described_class.call(controller: "PostsController", action: "index").content.first[:text]
+
+      expect(text).not_to include("# Stimulus Controllers")
+      expect(text).not_to include("# Test Infrastructure")
+      expect(described_class.description).not_to match(/combines .*stimulus, and tests/)
+      expect(described_class.description).to include("come only with include")
+    end
+
+    it "names in its guide row no section model mode leaves out" do
+      text = described_class.call(model: "Post").content.first[:text]
+
+      expect(text).not_to include("# Routes")
+      expect(described_class.guide_row.summary).not_to include("controller + routes + views")
+    end
+
+    it "promises for a feature no scope bodies, which analyze_feature does not print" do
+      feature = described_class.input_schema_value.to_h.dig(:properties, :feature, :description)
+
+      expect(feature).not_to include("scope bodies")
+    end
+  end
+
+  describe "schema hints" do
+    def answer(**params)
+      described_class.call(**params).content.first[:text]
+    end
+
+    def renamed_heading
+      allow(RailsAiContext::Hydrators::HydrationFormatter).to receive(:format).and_wrap_original do |original, *args|
+        original.call(*args).sub("## Schema Hints", "## Model Notes")
+      end
+    end
+
+    {
+      "an action" => { controller: "PostsController", action: "show" },
+      "a controller" => { controller: "PostsController" }
+    }.each do |mode, params|
+      it "come in one block for #{mode}, and it names Post" do
+        text = answer(**params)
+
+        expect(text.scan(/^## Schema Hints$/).size).to eq(1)
+        expect(text.scan(/^### Post \[/).size).to eq(1)
+      end
+
+      it "come in one block for #{mode} whatever the block's heading says" do
+        renamed_heading
+
+        expect(answer(**params).scan(/^## Model Notes$/).size).to eq(1)
+      end
+    end
+
+    # The controller names a model in code no instance variable holds, and
+    # the views hold one the controller never names: one block lists both.
+    it "join for an action what the controller and the views name" do
+      allow(RailsAiContext::Tools::GetControllers).to receive(:call).and_wrap_original do |original, **args|
+        response = original.call(**args)
+        meta = response.meta.to_h.merge(hint_models: response.meta.to_h.fetch(:hint_models, []) + [ "User" ])
+        MCP::Tool::Response.new(response.content, meta: meta)
+      end
+
+      text = answer(controller: "PostsController", action: "show")
+
+      expect(text.scan(/^## Schema Hints$/).size).to eq(1)
+      expect(text).to match(/^### Post \[/)
+      expect(text).to match(/^### User \[/)
+    end
+
+    it "add no block of their own where a section's answer already carries one" do
+      allow(RailsAiContext::Tools::GetView).to receive(:call)
+        .and_return(MCP::Tool::Response.new([ { type: "text", text: "# Views\n\n## Model Notes\n\n### Post" } ], meta: { hydrated: true, hint_models: [ "Post" ] }))
+
+      text = answer(controller: "PostsController", action: "show")
+
+      expect(text).not_to include("## Schema Hints")
+      expect(text.scan(/^## Model Notes$/).size).to eq(1)
+    end
+  end
+
+  describe "a feature's controllers" do
+    it "are those the feature analysis matched, whatever its heading says" do
+      allow(RailsAiContext::Tools::AnalyzeFeature).to receive(:call).and_wrap_original do |original, **args|
+        response = original.call(**args)
+        renamed = response.content.first[:text].gsub("## Controllers", "## Handlers")
+        MCP::Tool::Response.new([ { type: "text", text: renamed } ], meta: response.meta)
+      end
+
+      text = described_class.call(feature: "post").content.first[:text]
+
+      expect(text).to include("## Handlers")
+      expect(text).not_to include("## Related Controllers (by name)")
     end
   end
 
@@ -354,36 +461,39 @@ RSpec.describe RailsAiContext::Tools::GetContext do
   end
 
   describe "controller_action_context" do
+    # The cross-check runs only when the action's source can be read and the
+    # context carries a view_templates section, so both are here: without
+    # them the expectations hold whether render json: is read or not.
     it "does not warn that an ivar rendered via render json: is unused" do
-      allow(described_class).to receive(:cached_context).and_return(api: { api_only: true })
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/controllers"))
+        File.write(File.join(dir, "app/controllers/orders_controller.rb"), <<~RUBY)
+          class OrdersController < ApplicationController
+            def create
+              @order = Order.new(order_params)
+              render json: @order, status: :created
+            end
+          end
+        RUBY
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(dir))
+        allow(described_class).to receive(:cached_context).and_return(
+          api: { api_only: true },
+          controllers: { controllers: { "OrdersController" => {
+            actions: %w[create], file: "app/controllers/orders_controller.rb"
+          } } },
+          view_templates: { templates: {} }
+        )
 
-      ctrl_response = MCP::Tool::Response.new([ { type: "text", text: <<~MD } ])
-        # OrdersController#create
+        base = RailsAiContext::Tools::BaseTool
+        allow(RailsAiContext::Tools::GetControllers).to receive(:call).and_return(base.text_response("# OrdersController#create"))
+        allow(RailsAiContext::Tools::GetRoutes).to receive(:call).and_return(base.empty_response("No routes found."))
+        allow(RailsAiContext::Tools::GetView).to receive(:call).and_return(base.empty_response("No views found for orders."))
 
-        ## Instance Variables
-        - `@order`
+        text = described_class.send(:controller_action_context, "OrdersController", "create")
 
-        ## Source (lines 1-5)
-        ```ruby
-        def create
-          @order = Order.new(order_params)
-          render json: @order, status: :created
-        end
-        ```
-      MD
-      allow(RailsAiContext::Tools::GetControllers).to receive(:call).and_return(ctrl_response)
-
-      route_response = MCP::Tool::Response.new([ { type: "text", text: "No routes found." } ])
-      allow(RailsAiContext::Tools::GetRoutes).to receive(:call).and_return(route_response)
-
-      view_response = MCP::Tool::Response.new([ { type: "text", text: "No views found for orders." } ])
-      allow(RailsAiContext::Tools::GetView).to receive(:call).and_return(view_response)
-
-      text = described_class.send(:controller_action_context, "OrdersController", "create")
-
-      expect(text).not_to include("not used in view")
-      expect(text).not_to include("not rendered in response")
-      expect(text).to include("@order")
+        expect(text).to include("- \u2713 @order - set in controller, used in response")
+        expect(text).not_to include("not rendered in response")
+      end
     end
 
     # A scaffold's `show` is empty and set_post sets @post, so reading the
@@ -538,6 +648,23 @@ RSpec.describe RailsAiContext::Tools::GetContext do
       expect(text).to include("_Note: This action also renders `show`, `edit`,")
     end
 
+    [ "do |f|\n      f.json { render :feed }\n    end", "{ _1.json { render :feed } }", "{ it.json { render :feed } }" ].each do |block|
+      it "ties a render to its format when the respond_to block is #{block.lines.first.strip}" do
+        templates = { "posts/feed.html.erb" => { ivars: %w[banner] }, "posts/feed.json.jbuilder" => { ivars: %w[items] } }
+        text = cross_check(<<~RUBY, "summary", templates: templates)
+          class PostsController < ApplicationController
+            def summary
+              @items = Post.all
+              respond_to #{block}
+            end
+          end
+        RUBY
+
+        expect(text).to include("- ✓ @items - set in controller, used in view")
+        expect(text).not_to include("@banner")
+      end
+    end
+
     it "counts what a method the action calls sets, under a modifier if or before a trailing comment" do
       text = cross_check(<<~RUBY, "show", templates: { "posts/show.html.erb" => { ivars: %w[related comments] } })
         class PostsController < ApplicationController
@@ -560,6 +687,31 @@ RSpec.describe RailsAiContext::Tools::GetContext do
 
       expect(text).to include("- ✓ @related - set by `load_related`, used in view")
       expect(text).to include("- ✓ @comments - set by `load_comments`, used in view")
+    end
+
+    # Read as "no filter sets anything", a failed read told the agent that
+    # the @post set_post sets is not set at all.
+    it "is an error result, not a missing ivar, when reading what the filters set fails" do
+      allow(described_class).to receive(:own_method_body).and_raise(TypeError, "no implicit conversion of Symbol into Integer")
+      source = <<~RUBY
+        class PostsController < ApplicationController
+          before_action :set_post, only: :show
+
+          def show
+          end
+
+          private
+
+          def set_post
+            @post = Post.find(params[:id])
+          end
+        end
+      RUBY
+      text = cross_check(source, "show", templates: { "posts/show.html.erb" => { ivars: %w[post] } },
+                                         filters: [ { kind: "before", name: "set_post", only: %w[show] } ])
+
+      expect(text).to include("Tool rails_get_context failed: TypeError: no implicit conversion of Symbol into Integer")
+      expect(text).not_to include("NOT set in controller")
     end
 
     it "counts what a filter written as private def sets" do

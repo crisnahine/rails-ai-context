@@ -125,160 +125,33 @@ A teammate who has the committed setting runs `claude plugin install
 rails-ai-context --marketplace crisnahine/rails-ai-context --scope local`,
 which leaves the committed file as it is.
 
-- **Where it runs.** Claude Code reads `.claude/settings.json` only from the
-  folder a session starts in, so project scope reaches sessions started in the
-  app's folder. For sessions started in a folder inside the app, or in a
-  monorepo's app folder from the repository's root, enable it with `--scope
-  local` (the git repository's `settings.local.json`) or at user scope. The
-  server then reads the app Claude Code was started in, the app above that
-  folder, or the one app below it, as every command does. At user scope the
-  plugin starts in every project; outside a Rails app its server connects with
-  no tools and tells the session why. A monorepo's root whose `bin/rails`
-  boots an app below it serves that app, and an engine whose code is all in
-  `lib/` serves its `test/dummy` or `spec/dummy` app. On Windows the plugin serves one app
-  per session: in a folder of several apps its server connects with no tools
-  and names each app and the `--app-path` command that runs its tools.
-  Elsewhere a folder that holds several apps
-  serves them all from one server (rails-ai-context 5.38.0 or later): every
-  tool takes an `app` argument naming the app, the session-start rules list
-  the names, and each app's own server starts at the first call that names
-  it, as the `ruby` on `PATH` in that app's folder. Where rbenv's, asdf's or
-  mise's shims are on `PATH`, the shim picks that Ruby by the app's own
-  `.ruby-version` or `.tool-versions`, whatever folder the session started in or
-  pinned: ahead of the first shims folder on `PATH`, the server leaves out
-  each folder under the manager's own `versions/` or `installs/` (where its
-  `exec` or `mise x` put the session's Ruby) and keeps every other folder, such
-  as a system Ruby's `/usr/bin`. It also leaves out the variables that name the
-  session's version. rvm,
-  chruby and `mise activate` without shims pick a Ruby only through a shell
-  hook, which a server's child never runs, so there every app runs the
-  session's Ruby; where an app's version file names another Ruby, the first
-  answer for that app says so. An app whose shim picks another Ruby than the server's gets
-  none of the server's gems, so it needs the gem installed for its own Ruby.
-  The server asks the shim which Ruby it runs once per app, and again at the
-  app's next server start after a version file changes: the app's own or a
-  parent folder's, or the manager's global one (rbenv's `version`, the home
-  folder's `.tool-versions`, mise's global config). Once it has
-  started, the list follows that app's own tools (its custom tools, its
-  `skip_tools`, an older bundled copy's arguments, under a name ending in the
-  app's) and Claude Code reads it again. An app whose server stops is started
-  again at its next call, and the failed call says what it printed last.
-  Resources name the app in the URI (`rails-ai-context://apps/<app>/schema`).
-  Each answer's paths are relative to its app's folder, which the server's
-  instructions name. An older gem serves one app, and in a folder of
-  several it says to start Claude Code in one of them and names the
-  `rails-ai-context --app-path <app> tool <name>` commands meanwhile. On
-  macOS and Linux a local setting written at a git repository's root reaches
-  every session in that repository, the apps' too. On Windows, and where the repository's root
-  is your home folder or belongs to another user, a local setting reaches only
-  sessions started in the folder it was written in. Where `init` at a
-  repository's root wrote an app's own `.mcp.json`, which sessions started in
-  the app read, a `--scope local` install that reaches those sessions runs the
-  plugin beside it; `doctor` names the one to turn off.
+How the plugin finds the app, picks a Ruby and loads its rules is in the
+[Guide](GUIDE.md#the-claude-code-plugin).
+
+- **Where it runs.** Project scope reaches sessions started in the app's
+  folder. For sessions started in a folder inside the app, or in a monorepo's
+  app folder from the repository's root, install with `--scope local` or at
+  user scope. Started in a folder of several apps, one server serves them all
+  and each call names its app (rails-ai-context 5.38.0 or later; on Windows,
+  start Claude Code in one app).
 - **The gem comes first.** The plugin needs rails-ai-context 5.38.0 or later,
   installed for the `ruby` on Claude Code's `PATH` (Ruby 3.1 or later); `gem
-  update rails-ai-context` brings an older one up. A shim version manager
-  (rbenv, asdf, or mise with its shims on `PATH`) picks that Ruby by the folder
-  Claude Code starts in: that folder's `.ruby-version` or `.tool-versions`, or
-  the global one, so a session started above the app runs that folder's Ruby. A
-  shell-hook one (rvm, chruby, `mise activate`) leaves the Ruby of the shell
-  that started Claude Code, and a Claude Code started from the Dock or an IDE
-  may see the system Ruby instead. An app that also has the gem in its Gemfile
-  gets its bundled copy, as with any standalone install, a bundle kept under
-  its own path such as `vendor/bundle` too. A copy from git is the exception:
-  the installed copy serves and the app's boot loads the git copy over it, so
-  point the Gemfile at a release or a `path:` checkout. When the plugin cannot
-  serve, its server still connects, with no tools, and tells the session why,
-  naming the Ruby and the folder: no gem for that Ruby, an older one, a Ruby
-  too old, a bundle Claude Code inherited from `bundle exec` that lacks the
-  gem, no app or an app the gem cannot serve. The same line is the server's
-  stderr, which `claude --debug` shows. From 5.38.0 the gem's own serve
-  refuses the same way whatever stops it, and it keeps an app's bundled copy
-  of any release behind it: a copy that stops before the handshake is
-  answered by the same refusal, with what the copy printed, and one that
-  stops later leaves an error naming that for each request. A start that
-  fails before the plugin's script runs, such as an inherited bundle not
-  installed for that Ruby (Bundler's trace,
-  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#mcp-server-fails-to-start)), is
-  listed as failed in `/mcp`, and Claude Code then skips the server in new
-  sessions for about 15 minutes: reconnect it in `/mcp` once the cause is
-  fixed. A session gets no rules where the server has no tools for them to
-  name, but for a folder of several apps on Windows: there
-  the rules come with a last line naming the
-  `rails-ai-context --app-path <app> tool <name>` commands to run instead.
+  update rails-ai-context` brings an older one up. Where it cannot serve, its
+  server connects with no tools and tells the session why; a start that fails
+  before that shows as failed in `/mcp`. Both are in
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#mcp-server-fails-to-start).
 - **Install the gem, not its setup, for Claude Code.** Where the app's
-  `.claude/settings.json` turns the plugin on, the install generator and
-  `init` write no `.mcp.json` server and say why, and so does `init` in a
-  folder holding one app, where that folder's own `.claude/settings.json`
-  turns it on; it still writes the app's own `.mcp.json` for sessions started
-  in the app, which do not read that folder's settings, and says so. In a
-  folder of several apps whose own `.claude/settings.json` turns it on,
-  `init` writes no Claude Code server either, since the plugin serves each
-  app there, and names the per-app servers an earlier `init` left in
-  `.mcp.json`, which would list every tool twice; `--prune` removes the ones
-  it wrote, and names any you wrote or added a key to, for you to remove. Where
-  only your own settings turn it on, they still write one for the team, and
-  their next step says to turn it off for yourself with `/mcp`.
-- **The plugin or another server, not both.** Claude Code starts the plugin's
-  server and one from `.mcp.json` or `claude mcp add`, an HTTP entry under the
-  gem's name included, as two servers and lists every tool twice. `doctor`
-  reads Claude Code the way a session does, by the folder it started in: that
-  folder's settings and the local settings that reach it (its git
-  repository's, a linked worktree's being its repository's, as "Where it runs"
-  says), every `.mcp.json` from that folder up, the `/mcp` toggles and local
-  servers Claude Code keeps for the repository, the MCP policy in
-  `allowedMcpServers` and `deniedMcpServers` (by name, command or url), and a
-  deployed `managed-mcp.json`, whose servers are then the only ones Claude
-  Code starts, each still subject to `/mcp` and `deniedMcpServers`, and to
-  `allowedMcpServers` where its entry expands a `${VAR}`, and the marketplace
-  policy in `strictKnownMarketplaces` and `blockedMarketplaces`. It follows a
-  `CLAUDE_CONFIG_DIR` set in your settings' `env` block, as Claude Code does.
-  It does not see settings an organization delivers from the Claude console,
-  through MDM or the Windows registry, and it reads the managed settings files
-  as if all of them were in force; where policy comes that way, its MCP
-  verdicts can be wrong. It checks the shape of `enabledPlugins` only, while
-  Claude Code ignores a whole settings file that breaks its schema elsewhere
-  and says so when it starts: fix such a file first. It looks at the app, the
-  folder `doctor` runs in, the folders above the app that hold it alone, and
-  the folders Claude Code keeps projects for. The plugin counts where it is
-  enabled, installed for that project, not turned off in `/mcp` and not
-  blocked by policy; then Claude Code's MCP check passes without a
-  `.mcp.json`, and with no AI tools chosen it checks no other tool's config
-  unless that config is broken. Where the plugin runs only for sessions
-  started in another folder, `doctor` names that folder and what turns it on
-  for this one. Where Claude Code never ran, as on CI, what the plugin needs
-  is a warning, not a failure. Where it runs nowhere, `doctor` names why: not
-  installed (with the install that leaves a committed file alone), a local
-  marketplace folder that is gone, its server turned off in `/mcp`, the MCP or
-  marketplace policy, a managed settings file Claude Code cannot read, or a
-  `CLAUDE_CONFIG_DIR` that is empty or not an absolute path, set in the
-  environment or a settings `env` block (`doctor` names which), which leaves
-  each session reading its own folder's. A second server counts where such a
-  session would start it, and `doctor` names the command that removes it and
-  the folder to run it in: a `.mcp.json` entry comes out where the committed
-  settings turn the plugin on, and is turned off with `/mcp` where only your
-  own settings do.
-- **The rules load once.** The hook skips them where Claude Code already loads
-  the generator's rules for that session: from the app's `CLAUDE.md` or
-  `.claude/rules/rails-mcp-tools.md`, or from its `AGENTS.md` where
-  `CLAUDE.md` imports it or no `CLAUDE.md` is on the way up from the folder
-  the session started in, or from a `CLAUDE.md`, `.claude/CLAUDE.md` or
-  `CLAUDE.local.md` on that way up that carries them, as an engine's above its
-  test/dummy app does (your own `~/.claude/CLAUDE.md` does not count). It
-  skips them too where `.rails-ai-context.yml` or a configure block in
-  `config/application.rb`, the environment's file or an initializer sets
-  `anti_hallucination_rules` to `false` or `nil`; a block's value wins over
-  the file's, as when the app boots. It reads that Ruby without running it, so
-  only a literal that ends its statement counts, and rule 3 leaves out the
-  `rails_get_config` sections `skip_tools` turns off, in the YAML or a literal
-  list, assigned or appended (`=`, `<<` chained or not, `+=`, `|=`, `push`,
-  `append`, `concat`); a symbol appended in place, a Set or a value built at
-  boot is not read, as the server skips none of those either. A session
-  started above the app gets the rules from the hook, and once a file in the
-  app is read, Claude Code also loads that app's `CLAUDE.md`, so such a
-  session can hold them twice. So can a session resumed after the app's
-  `CLAUDE.md` gained the rules (from `init`, `context` or a pull), until
-  `/clear` or a compaction.
+  committed `.claude/settings.json` turns the plugin on, the install generator
+  and `init` write no `.mcp.json` server and say why. Where only your own
+  settings turn it on, they still write one for the team: turn it off for
+  yourself with `/mcp`.
+- **The plugin or another server, not both.** A server from `.mcp.json` or
+  `claude mcp add` runs beside the plugin's and lists every tool twice. Run
+  `doctor`: it names the second server, the command that removes it and the
+  folder to run it in ([what it reads](TROUBLESHOOTING.md#what-doctor-reads-for-the-claude-code-plugin)).
+- **The rules load once.** The hook skips them where the app's `CLAUDE.md`,
+  `AGENTS.md` or rules file already carries them, or where
+  `anti_hallucination_rules` is off.
 - **Windows works the same.** The server starts `ruby` without a shell, so it
   needs no `cmd` wrapper.
 - **One allowlist entry lasts.** The server's command line names no plugin
@@ -287,8 +160,7 @@ which leaves the committed file as it is.
   that ships the same line, too. Where the list admits other stdio servers by
   `serverName`, adding this entry switches every stdio server to matching by
   command, so each of them needs a `serverCommand` entry as well; `doctor`
-  says so. Naming no script also keeps rbenv from picking the Ruby by the
-  plugin's own folder.
+  says so ([why the line](adr/0011-claude-plugin-runs-the-installed-gem.md)).
 
   ```json
   {"serverCommand":["ruby","-e","load File.join(ENV.fetch('CLAUDE_PLUGIN_ROOT'), 'scripts', 'serve.rb')"]}
@@ -297,12 +169,12 @@ which leaves the committed file as it is.
   `mcp__plugin_rails-ai-context_rails-ai-context__<tool>`, so a rule for the
   `.mcp.json` server (`mcp__rails-ai-context`) does not cover them;
   `mcp__plugin_rails-ai-context_rails-ai-context` allows them all.
-- **A slow app's boot.** The plugin's server entry is the plugin's own, so set
-  `RAILS_AI_CONTEXT_BOOT_TIMEOUT` and `MCP_TIMEOUT` in Claude Code's settings
-  `env` (user, project or local) or in the shell that starts Claude Code; see
+- **A slow app's boot.** Set `RAILS_AI_CONTEXT_BOOT_TIMEOUT` and `MCP_TIMEOUT`
+  in Claude Code's settings `env` (user, project or local) or in the shell
+  that starts Claude Code; see
   [TROUBLESHOOTING.md](TROUBLESHOOTING.md#answers-say-boot-did-not-finish-within-20s).
-- **Updates follow this repository.** The plugin's version is the commit it was
-  installed from. Claude Code updates it only with auto-update on (under
+- **Updates follow this repository.** The plugin's version is the commit it
+  was installed from. Claude Code updates it only with auto-update on (under
   `/plugin`, Marketplaces) or `claude plugin update
   rails-ai-context@rails-ai-context`. The server is versioned by the gem: `gem
   update rails-ai-context`, then reconnect the server in `/mcp` or start a new
@@ -312,16 +184,13 @@ which leaves the committed file as it is.
 - **Removing it** from one app is
   `claude plugin disable rails-ai-context@rails-ai-context --scope local` run
   there, which wins over your own and the committed settings for every session
-  the local setting reaches ("Where it runs"). Taking an install out is
-  `claude plugin uninstall rails-ai-context@rails-ai-context --scope <scope>`,
-  with the scope it went in at, run in the folder it was installed from: once for a user install, once
-  per project for a project or local one. A marketplace added from a local
-  folder or file runs the plugin with no install, so there only the disable
-  turns it off. The gem's `uninstall` leaves Claude Code's
-  settings alone and names those commands, one disable per repository whose
-  sessions run the plugin, before it suggests removing the gem, which the
-  plugin runs; where managed settings turn the plugin on, or a deployed
-  `managed-mcp.json` runs the gem, it says to ask whoever manages them.
+  the local setting reaches. Taking an install out is `claude plugin uninstall
+  rails-ai-context@rails-ai-context --scope <scope>`, with the scope it went
+  in at, run in the folder it was installed from: once for a user install,
+  once per project for a project or local one. A marketplace added from a
+  local folder or file runs the plugin with no install, so there only the
+  disable turns it off. The gem's `uninstall` names these commands for you
+  ([Uninstalling](GUIDE.md#uninstalling)).
 
 ### Split rules with `paths:` frontmatter
 

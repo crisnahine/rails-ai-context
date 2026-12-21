@@ -129,7 +129,7 @@ module RailsAiContext
         UnbootedSettings.read(root).context_files
       end
 
-      # @return [Symbol] :updated, :inserted, :unchanged, :conflict, :absent or :unparsed
+      # @return [Symbol] :updated, :inserted, :unchanged, :conflict, :absent, :unparsed or :failed
       def write_context_files(value, root:)
         write_config_line(root, :context_files, value ? true : false)
       end
@@ -137,7 +137,7 @@ module RailsAiContext
       # Only an uncommented line is rewritten - the generated initializer ships
       # a commented-out default that must stay a comment.
       #
-      # @return [Symbol] :updated, :inserted, :unchanged, :conflict, :absent or :unparsed
+      # @return [Symbol] :updated, :inserted, :unchanged, :conflict, :absent, :unparsed or :failed
       def write_tool_mode(mode, root:)
         write_config_line(root, :tool_mode, mode.to_sym)
       end
@@ -154,7 +154,7 @@ module RailsAiContext
       # through the broken file would otherwise be written there as all five.
       #
       # @return [Hash] { tools:, yaml: :created|:updated|:unchanged|:failed,
-      #   initializer: :updated|:inserted|:unchanged|:conflict|:absent|:unparsed|:skipped }
+      #   initializer: :updated|:inserted|:unchanged|:conflict|:absent|:unparsed|:failed|:skipped }
       def write(tools, root:, extra_yaml: {}, initializer: true)
         tools = normalize(tools)
         yaml = write_yaml(tools, root, extra_yaml)
@@ -195,8 +195,11 @@ module RailsAiContext
         write((read(root: root) || []) | addition, root: root)
       end
 
-      # What to say when a single-value key came back :conflict, nil otherwise.
+      # What to say when a single-value key came back :conflict or :failed, nil otherwise.
       def conflict_message(key, status, place: nil)
+        if status == :failed
+          return [ :warn, "Could not read or write #{named(INITIALIZER, place)}, and it takes precedence - set config.#{key} there by hand" ]
+        end
         return unless status == :conflict
 
         [ :warn, "#{named(INITIALIZER, place)} sets config.#{key} in a form this installer does not " \
@@ -302,6 +305,8 @@ module RailsAiContext
                    "rewrite, and it takes precedence - edit it by hand to change your selection" ]
         when :unparsed
           [ :warn, "#{file} does not parse as Ruby, so it was left as it is - fix it and run this again to record your selection there" ]
+        when :failed
+          [ :warn, "Could not read or write #{file}, and it takes precedence - set config.ai_tools there by hand" ]
         end
       end
 
@@ -323,7 +328,7 @@ module RailsAiContext
         status
       rescue StandardError => e
         RailsAiContext.log_warn "[rails-ai-context] could not write #{INITIALIZER}: #{e.message}"
-        :unchanged
+        :failed
       end
 
       private_class_method def self.value_source(key, value)

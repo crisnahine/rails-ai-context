@@ -14,7 +14,7 @@ module RailsAiContext
         end
       end
 
-      # ponytail: pragma_table_list needs SQLite 3.37+; an older SQLite under Rails 7.x still lists shadow tables.
+      # shortcut: pragma_table_list needs SQLite 3.37+; an older SQLite under Rails 7.x still lists shadow tables.
       def hidden(connection)
         virtual = of(connection).keys
         return virtual if virtual.empty?

@@ -215,7 +215,7 @@ module RailsAiContext
         unflagged = match_count(all_results).zero?
         match_total = unflagged ? all_results.size : match_count(all_results)
 
-        # Smart default limit: <10 → all, 10-100 → half, >100 → 100. Sized in
+        # Smart default limit: <=10 → all, 11-100 → half, >100 → 100. Sized in
         # matches, then read back as a row index so `offset` stays row-based.
         budget = if match_total <= 10 then match_total
         elsif match_total <= 100 then (match_total / 2.0).ceil
@@ -250,11 +250,12 @@ module RailsAiContext
         pagination = page[:hint].empty? ? "" : "\n#{page[:hint]}"
 
         # When context lines are interleaved with matches, prefix matches with
-        # '>' and context with a space so they stay distinguishable. Pure-match
-        # output (context_lines: 0, Ruby fallback) keeps the plain format.
+        # '>' and context with a space so they stay distinguishable, from ripgrep
+        # and the Ruby fallback alike. Pure-match output (context_lines: 0)
+        # keeps the plain format.
         mixed = paginated.any? { |r| !match_row?(r) }
         with_context = mixed ? " (#{count_phrase(paginated.size, 'line')} with context)" : ""
-        header = "# Search: `#{original_pattern}`\n" \
+        header = "# Search: `#{echo_input(original_pattern)}`\n" \
           "**#{capped_match_phrase(match_total, truncated)}#{scanned_note(truncated, line_cap)}**#{" in #{path}" if path}, " \
           "showing #{shown}#{with_context}\n"
         header += "`>` = match line\n" if mixed
@@ -265,7 +266,7 @@ module RailsAiContext
           text_response(header + "\n" + format_grouped(paginated, mixed, all_results) + pagination)
         else
           output = paginated.map { |r|
-            "#{line_marker(r, mixed)}#{r[:file]}:#{r[:line_number]}: #{redacted(r)}"
+            "#{line_marker(r, mixed)}#{r[:file]}:#{r[:line_number]}: #{row_text(r)}"
           }.join("\n")
           text_response("#{header}\n```\n#{output}\n```#{pagination}")
         end
@@ -368,13 +369,12 @@ module RailsAiContext
         if file_type
           cmd.push("--type-add", "custom:*.#{file_type}", "--type", "custom")
         end
-        # `search_extensions` is deliberately NOT applied here. Turning it into
-        # a positive glob list makes ripgrep agree with the Ruby fallback and
-        # costs the reach that makes the tool useful: `gem "devise"` in a
-        # Gemfile, a TODO in a .md, a task in a Rakefile all stop being
-        # findable, because none of those names carry a listed extension. The
-        # fallback keeps the list because scanning every file in Ruby is the
-        # expensive path; ripgrep does not need the help.
+        # `search_extensions` is deliberately NOT applied here. Turned into a
+        # positive glob list it costs the reach that makes the tool useful:
+        # `gem "devise"` in a Gemfile, a TODO in a .md, a task in a Rakefile all
+        # stop being findable, because none of those names carry a listed
+        # extension. Unset, as by default, the Ruby fallback searches every
+        # file too; an app sets the list only to narrow that slower scan.
 
         cmd << "--" # Prevent pattern from being parsed as flags
         cmd << pattern
@@ -656,7 +656,8 @@ module RailsAiContext
         kept.select { |r| match_row?(r) || hits.fetch(r[:file], []).any? { |h| (h[:line_number] - r[:line_number]).abs <= ctx_lines } }
       end
 
-      private_class_method def self.redacted(row)
+      # Strips only: a row is safe to show once redact_rows or confirmed_rows has passed it.
+      private_class_method def self.row_text(row)
         row[:content].strip
       end
 
@@ -722,7 +723,7 @@ module RailsAiContext
           heading = shown < total ? "#{count_phrase(total, "match")}, #{shown} shown" : count_phrase(shown, "match")
           lines << "## #{file} (#{heading})"
           lines << "```"
-          matches.each { |r| lines << "#{line_marker(r, mixed)}#{r[:line_number]}: #{redacted(r)}" }
+          matches.each { |r| lines << "#{line_marker(r, mixed)}#{r[:line_number]}: #{row_text(r)}" }
           lines << "```"
           lines << ""
         end
@@ -755,7 +756,7 @@ module RailsAiContext
         cleaned = method_name.sub(/\A\s*def\s+/, "").sub(/\Aself\./, "").sub(/\(.*/, "").strip
         return text_response("Provide a method name to trace.") if cleaned.empty?
 
-        lines = [ "# Trace: `#{cleaned}`", "" ]
+        lines = [ "# Trace: `#{echo_input(cleaned)}`", "" ]
 
         # 1. Find the definition: a `def`, else the `scope :name` that
         # defines the class method a model's scope is.
@@ -812,7 +813,7 @@ module RailsAiContext
             lines << ""
           end
         else
-          lines << "_No definition found for `def #{cleaned}` or `scope :#{cleaned}`_"
+          lines << "_No definition found for `def #{echo_input(cleaned)}` or `scope :#{echo_input(cleaned)}`_"
           lines << ""
         end
 
@@ -831,9 +832,12 @@ module RailsAiContext
         callers.reject! { |r| def_locations.include?("#{r[:file]}:#{r[:line_number]}") }
 
         if callers.any?
-          # Separate app code from tests
-          app_callers = callers.reject { |r| r[:file].match?(/\A(test|spec)\//) }
-          test_callers = callers.select { |r| r[:file].match?(/\A(test|spec)\//) }
+          # Separate app code from tests by the rule exclude_tests leaves them out with: a test folder at any depth.
+          test_dir = RailsAiContext::ExcludedPaths.matcher(root, TEST_DIRS)
+          test_callers, app_callers = callers.partition do |r|
+            dirs = r[:file].split("/")[0...-1]
+            dirs.each_index.any? { |count| test_dir.call(dirs.first(count + 1).join("/"), true) }
+          end
 
           if app_callers.any?
             lines << "## Called from (#{count_phrase(app_callers.size, "site")})"
@@ -842,18 +846,7 @@ module RailsAiContext
             ctx = cached_context
             grouped = app_callers.group_by { |r| r[:file] }
             grouped.each do |file, matches|
-              # Directory before word: `app/services/models/...` is a
-              # service, whatever the rest of the path says.
-              category = case file
-              when %r{\Aapp/controllers/}, /controller/i then "Controller"
-              when %r{\Aapp/services/} then "Service"
-              when %r{\Aapp/models/}, /model/i then "Model"
-              when /view|\.erb/i then "View"
-              when /job|worker/i then "Job"
-              when /service/i then "Service"
-              when /\.js$|\.ts$/i then "JavaScript"
-              else "Other"
-              end
+              category = caller_category(file)
 
               # Route chain for controller callers
               route_hint = ""
@@ -867,7 +860,7 @@ module RailsAiContext
 
               lines << "### #{file} (#{category})#{route_hint}"
               matches.first(5).each do |r|
-                lines << "  #{r[:line_number]}: #{redacted(r)}"
+                lines << "  #{r[:line_number]}: #{row_text(r)}"
               end
               lines << "  _(#{matches.size - 5} more)_" if matches.size > 5
             end
@@ -893,6 +886,24 @@ module RailsAiContext
         return definition_missing_response(lines.join("\n")) if def_results.empty?
 
         text_response(lines.join("\n"))
+      end
+
+      # An app directory decides first, at the root or in an engine or pack, so `app/services/models/...` is a
+      # service and a Stimulus `*_controller.js` is JavaScript. Only then a whole word of the path, so a
+      # `review_*` file is no view.
+      CALLER_DIRS = { "controllers" => "Controller", "services" => "Service", "models" => "Model", "views" => "View",
+                      "jobs" => "Job", "workers" => "Job", "sidekiq" => "Job" }.freeze
+      CALLER_WORDS = { "controller" => "Controller", "model" => "Model", "view" => "View", "job" => "Job",
+                       "worker" => "Job", "service" => "Service" }.freeze
+
+      private_class_method def self.caller_category(file)
+        dir = file[%r{(?:\A|/)app/([^/]+)/}, 1]
+        return CALLER_DIRS[dir] if CALLER_DIRS.key?(dir)
+        return "JavaScript" if file.match?(/\.(?:[cm]?js|jsx|tsx?)\z/i)
+        return "View" if file.match?(/\.erb\z/i)
+
+        words = file.downcase.split(%r{[/_.-]}).map { |word| word.delete_suffix("s") }
+        CALLER_WORDS.find { |word, _| words.include?(word) }&.last || "Other"
       end
 
       SCOPE_WRAPPERS = %w[scope lambda proc].freeze
@@ -964,7 +975,6 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, [], label: "extract_sibling_methods")
       end
 
-      # Extract which action a controller caller is in
       # The actions a controller file's matches sit in: the public instance
       # methods of the first class it declares. A call from a macro line, a
       # private method, a class method, a module or a nested class sits in none.

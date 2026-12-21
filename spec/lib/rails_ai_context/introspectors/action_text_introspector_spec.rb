@@ -37,6 +37,23 @@ RSpec.describe RailsAiContext::Introspectors::ActionTextIntrospector do
       end
     end
 
+    it "files a nested class's rich text field under that class" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "models"))
+        File.write(File.join(dir, "app", "models", "post.rb"), <<~RUBY)
+          class Post < ApplicationRecord
+            has_rich_text :body
+            class Revision < ApplicationRecord
+              has_rich_text :notes
+            end
+          end
+        RUBY
+
+        fields = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:rich_text_fields]
+        expect(fields).to eq([ { model: "Post", field: "body" }, { model: "Post::Revision", field: "notes" } ])
+      end
+    end
+
     context "without rich text macros" do
       it "returns empty rich_text_fields" do
         expect(result[:rich_text_fields]).to eq([])

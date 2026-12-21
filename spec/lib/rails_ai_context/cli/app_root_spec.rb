@@ -316,6 +316,15 @@ RSpec.describe RailsAiContext::CLI::AppRoot do
       expect(described_class.dummy_app(root)).to eq(named)
     end
 
+    it "skips an app the engine's bin/rails names outside the root, as .target does" do
+      root = engine(%(APP_PATH = File.expand_path("../../outside/config/application", __dir__)\n))
+      bootable("outside")
+      expect(described_class.dummy_app(root)).to be_nil
+
+      test_dummy = bootable("engine/test/dummy")
+      expect(described_class.dummy_app(root)).to eq(test_dummy)
+    end
+
     it "finds test/dummy, then spec/dummy, when bin/rails names none" do
       root = engine
       spec_dummy = bootable("engine/spec/dummy")
@@ -584,14 +593,13 @@ RSpec.describe RailsAiContext::CLI::AppRoot do
       # the bundle's over them.
       it "hands the command to the bundle's own copy, found where its lockfile names it" do
         root = app("shop")
-        copy = path_copy("vendor/rails-ai-context")
+        path_copy("vendor/rails-ai-context")
         locked_from(root, "PATH\n  remote: ../vendor/rails-ai-context\n  specs:\n    rails-ai-context (5.0.0)\n")
 
         handoff = described_class.bundled_handoff(root)
 
         expect(handoff.version).to eq("5.0.0")
         expect(handoff.env).to eq("BUNDLE_GEMFILE" => File.join(root, "Gemfile"), described_class::HANDOFF_ENV => "1")
-        expect(File.directory?(copy)).to be true
       end
 
       # A dual boot's Gemfile.next is named by BUNDLE_GEMFILE, as for bundle exec.

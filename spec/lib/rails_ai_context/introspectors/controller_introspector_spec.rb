@@ -180,7 +180,7 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       expect(turbo_actions).to include("create")
     end
 
-    context "with a controller that has rescue_from and rate_limit" do
+    context "with a controller that has rescue_from" do
       let(:fixture_ctrl) { File.join(Rails.root, "app/controllers/widgets_controller.rb") }
 
       before do
@@ -338,8 +338,6 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
   end
 
   describe "permit list extraction" do
-    let(:introspector) { described_class.new(Rails.application) }
-
     it "parses simple permit list" do
       source = <<~RUBY
         def post_params
@@ -350,6 +348,16 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       expect(result[:name]).to eq("post_params")
       expect(result[:requires]).to eq("post")
       expect(result[:permits]).to contain_exactly("title", "body")
+    end
+
+    it "keeps a permit key computed at run time as written" do
+      source = <<~'RUBY'
+        def post_params
+          params.require(:post).permit(:title, "#{kind}_ids": [])
+        end
+      RUBY
+      result = introspector.send(:extract_strong_params, source).find { |h| h[:name] == "post_params" }
+      expect(result[:arrays]).to eq([ '#{kind}_ids' ])
     end
 
     it "parses nested permit" do
@@ -373,6 +381,29 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       result = introspector.send(:extract_strong_params, source).find { |h| h[:name] == "post_params" }
       expect(result[:permits]).to eq([ "title" ])
       expect(result[:arrays]).to eq([ "tag_ids" ])
+    end
+
+    # Rails permits a string key and a braced hash the same as a symbol and a bare one.
+    it "parses string keys and a braced hash in permit" do
+      source = <<~RUBY
+        def post_params
+          params.require(:post).permit(:title, "body", { tag_ids: [] })
+        end
+      RUBY
+      result = introspector.send(:extract_strong_params, source).find { |h| h[:name] == "post_params" }
+      expect(result[:permits]).to eq(%w[title body])
+      expect(result[:arrays]).to eq([ "tag_ids" ])
+    end
+
+    it "parses string keys in an expect list" do
+      source = <<~RUBY
+        def post_params
+          params.expect(post: [ "title", :body ])
+        end
+      RUBY
+      result = introspector.send(:extract_strong_params, source).find { |h| h[:name] == "post_params" }
+      expect(result[:requires]).to eq("post")
+      expect(result[:permits]).to eq(%w[title body])
     end
 
     it "parses multi-line permit call" do
@@ -859,14 +890,17 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
     end
   end
 
-  # Reflection that yields nothing but excluded names falls through to the
-  # source parser, which is the same producer the static tier uses.
-  describe "excluded_filters on the booted source fallback" do
+  # Reflection drops an excluded name, and merging the class body back in
+  # must not bring it back. The class is named after construction, as the
+  # chain specs below do: an unnamed class makes extract_filters raise, and
+  # its rescue hands back the same empty list this used to expect.
+  describe "excluded_filters on the booted tier" do
     it "does not hand back the names reflection already dropped" do
       allow(RailsAiContext.configuration).to receive(:excluded_filters).and_return(%w[set_post])
       ctrl = Class.new(ActionController::Base) do
         before_action :set_post
       end
+      ctrl.define_singleton_method(:name) { "PostsController" }
       source = <<~RUBY
         class PostsController < ApplicationController
           before_action :set_post
@@ -874,8 +908,11 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
           def show; end
         end
       RUBY
+      allow(RailsAiContext).to receive(:debug_fail) { |e, *| raise e }
 
-      expect(introspector.send(:extract_filters, ctrl, source)).to eq([])
+      names = introspector.send(:extract_filters, ctrl, source).map { |f| f[:name] }
+
+      expect(names).not_to include("set_post")
     end
   end
 
@@ -986,33 +1023,11 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       expect(introspector.send(:extract_filters, reports, reports_source))
         .to include(a_hash_including(name: "set_locale", skipped: true))
     end
+  end
 
-    # A skip and a later re-declaration of the same name are decided by the
-    # order the body wrote them, which the callback chain does not preserve.
-    it "keeps a re-declared filter after the skip it undoes" do
-      ctrl = Class.new(ActionController::Base) do
-        before_action :authenticate!
-      end
-      child = Class.new(ctrl) do
-        skip_before_action :authenticate!
-        before_action :authenticate!, only: [ :admin ]
-      end
-      ctrl.define_singleton_method(:name) { "ApplicationController" }
-      child.define_singleton_method(:name) { "PublicController" }
-      source = <<~RUBY
-        class PublicController < ApplicationController
-          skip_before_action :authenticate!
-          before_action :authenticate!, only: [ :admin ]
-        end
-      RUBY
-      allow(introspector).to receive(:read_source) { |k| k == child ? source : nil }
-
-      records = introspector.send(:extract_filters, child, source).select { |f| f[:name] == "authenticate!" }
-
-      expect(records.map { |f| f[:skipped] }).to eq([ true, nil ])
-      expect(records.last[:only]).to eq(%w[admin])
-    end
-
+  # Each spec here builds its own chain and stubs read_source itself where it
+  # needs a parent body; none reads the fixtures of the describe above.
+  describe "a booted chain read beside the class body" do
     # A compiled callback keeps its condition in a Proc, so the booted tier
     # reads conditions from the class body the way the static tier does. The
     # two tiers answering one line differently is the failure to prevent.
@@ -1076,6 +1091,7 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
         end
       RUBY
       without_skip = with_skip.lines.reject { |l| l.include?("skip_before_action") }.join
+      allow(introspector).to receive(:read_source).and_return(nil)
 
       names = ->(source) { introspector.send(:extract_filters, child, source).map { |f| f[:name] } }
 
@@ -1105,11 +1121,13 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
           before_action :authenticate!, only: [ :admin ]
         end
       RUBY
+      allow(introspector).to receive(:read_source) { |k| k == child ? source : nil }
 
       records = introspector.send(:extract_filters, child, source)
 
       expect(records.map { |f| [ f[:name], f[:skipped] ] })
         .to eq([ [ "audit", nil ], [ "authenticate!", true ], [ "authenticate!", nil ] ])
+      expect(records.last[:only]).to eq(%w[admin])
     end
 
     it "marks only the kind the body declares, not every entry of that name" do
@@ -1313,7 +1331,7 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
         end
       end
 
-      # CacheConcern's vary_by block and the controller's own lambda both open on line 8.
+      # CacheConcern's vary_by block and the controller's second lambda both open on line 5.
       it "names a block outside the controller's file by that file, and pairs each block with its own options" do
         Dir.mktmpdir do |dir|
           FileUtils.mkdir_p(File.join(dir, "app/controllers/concerns"))
@@ -1386,7 +1404,7 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
         end
       end
 
-      # A StatusesController with vary_by from ApplicationController's chain, from WebAppControllerConcern, and its own.
+      # A PostsController with vary_by from ApplicationController's chain, from the WebApp concern, and its own.
       it "credits each of a body's blocks that share a name to the concern or body that declared it" do
         Dir.mktmpdir do |dir|
           FileUtils.mkdir_p(File.join(dir, "app/controllers/concerns"))
@@ -1636,6 +1654,60 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
 
         expect(record).to include(declared: true, from_concern: "Auth")
       end
+    end
+  end
+
+  # Devise includes Devise::Controllers::Helpers into every ActionController::Base,
+  # and its devise_controller? is is_a?(DeviseController), so only DeviseController's
+  # children skip `unless: :devise_controller?` filters.
+  describe "a filter conditioned on devise_controller? in an app that loads Devise" do
+    let(:devise_helpers) { Module.new { def self.name = "Devise::Controllers::Helpers" } }
+    let(:base_source) do
+      <<~RUBY
+        class ApplicationController < ActionController::Base
+          before_action :authenticate_user!, unless: :devise_controller?
+          before_action :configure_permitted_parameters, if: :devise_controller?
+        end
+      RUBY
+    end
+
+    def build(base, name)
+      Class.new(base) { def index; end }.tap { |k| k.define_singleton_method(:name) { name } }
+    end
+
+    let(:app_base) do
+      helpers = devise_helpers
+      Class.new(ActionController::Base) do
+        include helpers
+        before_action :authenticate_user!, unless: :devise_controller?
+        before_action :configure_permitted_parameters, if: :devise_controller?
+      end.tap { |k| k.define_singleton_method(:name) { "ApplicationController" } }
+    end
+
+    before do
+      stub_const("DeviseController", build(app_base, "DeviseController"))
+      sources = { "ApplicationController" => base_source }
+      allow(introspector).to receive(:read_source) { |k| sources[k.name] }
+    end
+
+    it "keeps the unless filter on an app controller that only has Devise's helpers mixed in" do
+      ctrl = build(app_base, "WidgetsController")
+      source = "class WidgetsController < ApplicationController\n  def index; end\nend\n"
+
+      names = introspector.send(:extract_filters, ctrl, source).map { |f| f[:name] }
+
+      expect(names).to include("authenticate_user!")
+      expect(names).not_to include("configure_permitted_parameters")
+    end
+
+    it "drops the unless filter on a DeviseController child" do
+      ctrl = build(DeviseController, "Users::SessionsController")
+      source = "class Users::SessionsController < DeviseController\nend\n"
+
+      names = introspector.send(:extract_filters, ctrl, source).map { |f| f[:name] }
+
+      expect(names).to include("configure_permitted_parameters")
+      expect(names).not_to include("authenticate_user!")
     end
   end
 
@@ -1924,22 +1996,6 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       end
     end
 
-    # Every tool that needs a path for a controller reads `:file` through
-    # Payload, because the name alone cannot carry it - the app's inflector
-    # decides the directory.
-    it "carries the file each controller was read from" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "app", "controllers", "activitypub"))
-        File.write(File.join(dir, "app", "controllers", "activitypub", "inboxes_controller.rb"),
-                   "class ActivityPub::InboxesController < ApplicationController\n  def create; end\nend\n")
-
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:controllers]["ActivityPub::InboxesController"][:file])
-          .to eq("app/controllers/activitypub/inboxes_controller.rb")
-      end
-    end
-
     # A file that was there and could not be read is not a controller the
     # app does not have; listing it is what tells the reader the difference.
     it "lists a controller file it could not read under its path name" do
@@ -1964,7 +2020,9 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
     # Reading the name from the source means the name no longer round-trips
     # back to the path: `ActivityPub::CollectionsController`.underscore is
     # `activity_pub/collections_controller`, and the file is under
-    # `activitypub/`. Every consumer that wants the file must be handed it.
+    # `activitypub/`. Every consumer that wants the file must be handed it:
+    # every tool that needs a path for a controller reads `:file` through
+    # Payload.
     it "carries the file each controller was read from" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "controllers", "activitypub"))
@@ -2322,7 +2380,11 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
           .to include("engine_index", "engine_show")
       end
 
+      # A public method reflection would report and the file that was read
+      # does not define, so a fallback here shows up as `leftover`.
       it "does not fall back when the file was read and simply defines no action" do
+        stub_const("Admin::BareController", Class.new(ApplicationController) { def leftover; end })
+
         expect(actions_for(Admin::BareController)).to eq([])
       end
     end
@@ -2551,6 +2613,8 @@ RSpec.describe RailsAiContext::Introspectors::ControllerIntrospector do
       end
 
       details = introspector.send(:extract_controller_details, child)
+      # Before the routes run: they drop every unrouted inherited method anyway.
+      expect(details[:actions]).to eq(%w[index show])
       section = { controllers: { "AccountsV2Controller" => details } }
       described_class.apply_routes(section, { by_controller: { "accounts_v2" => [ { action: "index" } ] } }, Dir.tmpdir)
 

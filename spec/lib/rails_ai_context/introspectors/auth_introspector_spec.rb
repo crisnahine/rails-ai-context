@@ -178,6 +178,21 @@ RSpec.describe RailsAiContext::Introspectors::AuthIntrospector do
       end
     end
 
+    context "with a Devise model in a pack that names omniauth providers" do
+      it "lists the providers" do
+        Dir.mktmpdir do |dir|
+          root = File.realpath(dir)
+          FileUtils.mkdir_p(File.join(root, "packs/accounts/app/models"))
+          File.write(File.join(root, "packs/accounts/app/models/member.rb"),
+                     "class Member < ApplicationRecord\n  devise :omniauthable, omniauth_providers: [:github]\nend\n")
+
+          authn = described_class.new(RailsAiContext::StaticApp.new(root)).call[:authentication]
+
+          expect(authn[:omniauth_providers]).to eq([ "github" ])
+        end
+      end
+    end
+
     context "with Devise in a model" do
       let(:fixture_model) { File.join(Rails.root, "app/models/admin.rb") }
 
@@ -234,6 +249,21 @@ RSpec.describe RailsAiContext::Introspectors::AuthIntrospector do
 
           expect(authz[:pundit]).to eq([ "PostPolicy" ])
           expect(authz[:policies]).to be_nil
+        end
+      end
+    end
+
+    context "with policies only in a pack" do
+      it "names them although the app has no app/policies" do
+        Dir.mktmpdir do |dir|
+          root = File.realpath(dir)
+          FileUtils.mkdir_p(File.join(root, "packs/billing/app/policies"))
+          File.write(File.join(root, "packs/billing/app/policies/invoice_policy.rb"), "class InvoicePolicy; end")
+          File.write(File.join(root, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    pundit (2.4.0)\n\nDEPENDENCIES\n  pundit\n")
+
+          authz = described_class.new(RailsAiContext::StaticApp.new(root)).call[:authorization]
+
+          expect(authz[:pundit]).to eq([ "InvoicePolicy" ])
         end
       end
     end
@@ -340,13 +370,46 @@ RSpec.describe RailsAiContext::Introspectors::AuthIntrospector do
 
       before do
         FileUtils.mkdir_p(File.dirname(csp_file))
-        File.write(csp_file, "# CSP config")
+        File.write(csp_file, "Rails.application.configure do\n  config.content_security_policy do |policy|\n    policy.default_src :self\n  end\nend\n")
       end
 
       after { FileUtils.rm_f(csp_file) }
 
       it "detects CSP" do
         expect(result[:security][:csp]).to be true
+      end
+
+      # The generator writes the file with every line commented out.
+      it "does not call a commented-out policy CSP" do
+        File.write(csp_file, "# Rails.application.configure do\n#   config.content_security_policy do |policy|\n#     policy.default_src :self, :https\n#   end\n# end\n")
+
+        expect(result[:security]).not_to have_key(:csp)
+      end
+
+      it "detects a policy config/application.rb sets beside the commented-out file" do
+        Dir.mktmpdir do |dir|
+          root = File.realpath(dir)
+          FileUtils.mkdir_p(File.join(root, "config/initializers"))
+          File.write(File.join(root, "config/initializers/content_security_policy.rb"), "# Rails.application.config.content_security_policy do |policy|\n# end\n")
+          File.write(File.join(root, "config/application.rb"), "module Shop\n  class Application < Rails::Application\n    config.content_security_policy do |policy|\n      policy.default_src :self\n    end\n  end\nend\n")
+
+          expect(described_class.new(RailsAiContext::StaticApp.new(root)).call[:security]).to eq(csp: true)
+        end
+      end
+
+      it "reads only the environment file of the environment the answer is for" do
+        Dir.mktmpdir do |dir|
+          root = File.realpath(dir)
+          FileUtils.mkdir_p(File.join(root, "config/environments"))
+          File.write(File.join(root, "config/environments/production.rb"), "Rails.application.configure do\n  config.content_security_policy do |policy|\n    policy.default_src :self\n  end\nend\n")
+          static = described_class.new(RailsAiContext::StaticApp.new(root))
+
+          allow(RailsAiContext).to receive(:environment_name).and_return("development")
+          expect(static.call[:security]).not_to have_key(:csp)
+
+          allow(RailsAiContext).to receive(:environment_name).and_return("production")
+          expect(static.call[:security]).to eq(csp: true)
+        end
       end
     end
 

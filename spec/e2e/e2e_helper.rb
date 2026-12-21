@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
-# E2E helper - does NOT load combustion. Each e2e spec spawns a real Rails
-# application in a tmpdir. Tag specs with `type: :e2e` so the default
+# E2E helper - the harness on top of spec/spec_helper.rb, which .rspec
+# loads for every run, so its RSpec settings apply here too. Each e2e spec
+# spawns a real Rails application in a tmpdir instead of testing against
+# Combustion's internal app. Tag specs with `type: :e2e` so the default
 # `bundle exec rspec` run skips them (see spec/spec_helper.rb).
 
 require "fileutils"
@@ -20,15 +22,6 @@ require_relative "support/http_server_harness"
 require_relative "support/shared_apps"
 
 RSpec.configure do |config|
-  config.expect_with :rspec do |expectations|
-    expectations.include_chain_clauses_in_custom_matcher_descriptions = true
-  end
-
-  config.shared_context_metadata_behavior = :apply_to_host_groups
-  config.filter_run_when_matching :focus
-  config.disable_monkey_patching!
-  config.order = :random
-
   # Test apps pull the gem in as a path source, and Bundler commands that
   # resolve it rewrite the gem's own Gemfile.lock with the app's resolution.
   # That lock is gitignored, so the damage outlives the run - the next

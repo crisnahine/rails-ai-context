@@ -5,15 +5,12 @@ require_relative "e2e_helper"
 # Apps that boot noisily or not at all are a mainstream shape (missing ENV,
 # unreachable services, syntax errors). The gem must respond with a friendly
 # diagnostic - never a raw Thor backtrace - and boot output must never
-# corrupt the stdio JSON-RPC channel. A dedicated app (not the shared
-# fixture) because these examples mutate config/initializers.
+# corrupt the stdio JSON-RPC channel. A copy of the shared fixture
+# because these examples mutate config/initializers.
 RSpec.describe "E2E: boot resilience", type: :e2e do
   before(:all) do
-    @builder = E2E::TestAppBuilder.new(
-      parent_dir: E2E.root,
-      name: "boot_resilience_app",
-      install_path: :in_gemfile
-    ).build!
+    source = E2E.shared_app(install_path: :in_gemfile)
+    @builder = source.copy_to(parent_dir: File.join(E2E.root, "boot_resilience"), name: "blog")
     @cli = E2E::CliRunner.new(@builder)
     @initializer_dir = File.join(@builder.app_path, "config", "initializers")
   end
@@ -111,10 +108,8 @@ RSpec.describe "E2E: boot resilience", type: :e2e do
         expect(result.stdout).not_to match(/^\s+read_logs\s/)
       end
     ensure
-      FileUtils.rm_f(File.join(@builder.app_path, ".rails-ai-context.yml"))
-      File.rename("#{File.join(@initializer_dir, 'rails_ai_context.rb')}.qa-moved",
-                  File.join(@initializer_dir, "rails_ai_context.rb")) if
-        File.exist?("#{File.join(@initializer_dir, 'rails_ai_context.rb')}.qa-moved")
+      FileUtils.rm_f(yml) if yml
+      File.rename(moved, init) if moved && File.exist?(moved)
     end
 
     it "context honours --no-boot on an app that would boot fine" do
@@ -157,38 +152,7 @@ RSpec.describe "E2E: boot resilience", type: :e2e do
     end
   end
 
-  describe "app that prints to stdout during boot" do
-    it "keeps the stdio MCP handshake parseable" do
-      with_initializer("zz_chatty.rb", %(puts "BOOT NOISE that must not reach stdout"\n)) do
-        client = E2E::McpStdioClient.new(@builder).start!
-        begin
-          response = client.request("initialize", {
-            protocolVersion: "2024-11-05",
-            capabilities: {},
-            clientInfo: { name: "e2e-harness", version: "0.0.0" }
-          })
-          expect(response["result"]).to be_a(Hash), "handshake corrupted: #{response.inspect}"
-
-          client.notify("notifications/initialized")
-          tools = client.request("tools/list")
-          expect(tools.dig("result", "tools")).to be_an(Array)
-        ensure
-          client.stop!
-        end
-      end
-    end
-
-    it "keeps CLI tool stdout parseable in json mode" do
-      with_initializer("zz_chatty.rb", %(puts "BOOT NOISE that must not reach stdout"\n)) do
-        result = @cli.cli_tool("schema", [ "--json" ])
-        expect(result.success?).to be(true), result.to_s
-        expect(result.stdout).not_to include("BOOT NOISE")
-        expect { JSON.parse(result.stdout) }.not_to raise_error
-      end
-    end
-  end
-
-  describe "app that writes via the STDOUT constant during boot" do
+  describe "app that writes to stdout during boot, via $stdout and the STDOUT constant" do
     # $stdout.puts is the common case, but some initializers, gem banners, or
     # subprocess output bypass the $stdout global and write straight to fd 1
     # via the STDOUT constant. Both must be caught for the stdio transport to
@@ -204,16 +168,12 @@ RSpec.describe "E2E: boot resilience", type: :e2e do
       with_initializer("zz_constant_write.rb", noisy_initializer) do
         client = E2E::McpStdioClient.new(@builder).start!
         begin
-          response = client.request("initialize", {
-            protocolVersion: "2024-11-05",
-            capabilities: {},
-            clientInfo: { name: "e2e-harness", version: "0.0.0" }
-          })
+          response = client.initialize!
           expect(response["result"]).to be_a(Hash), "handshake corrupted: #{response.inspect}"
 
-          client.notify("notifications/initialized")
           tools = client.request("tools/list")
           expect(tools.dig("result", "tools")).to be_an(Array)
+          expect(client.stdout_noise).to be_empty, "non-JSON lines on stdout: #{client.stdout_noise.inspect}"
         ensure
           client.stop!
         end

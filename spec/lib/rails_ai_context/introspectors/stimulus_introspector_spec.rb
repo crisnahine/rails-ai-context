@@ -4,6 +4,12 @@ require "spec_helper"
 
 RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
   let(:introspector) { described_class.new(Rails.application) }
+  let(:stimulus_controller) { %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n) }
+
+  # The introspector over a scratch app root, for the examples that build their own tree.
+  def introspector_at(root)
+    described_class.new(double("app", root: Pathname.new(root)))
+  end
 
   describe "#call" do
     context "with permanent Stimulus controller fixtures" do
@@ -112,6 +118,48 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
           search = result[:controllers].find { |c| c[:name] == "search" }
           expect(search[:complexity][:method_count]).to eq(4)
         end
+
+        it "counts the same methods the actions come from: arrow fields and unindented members too" do
+          Dir.mktmpdir do |root|
+            FileUtils.mkdir_p(File.join(root, "app/javascript/controllers"))
+            File.write(File.join(root, "app/javascript/controllers/menu_controller.js"), <<~JS)
+              import { Controller } from "@hotwired/stimulus"
+              export default class extends Controller {
+                toggle = () => {
+                }
+                submit = async (event) => {
+                }
+              close() {
+                }
+              }
+            JS
+
+            menu = introspector_at(root).call[:controllers].first
+
+            expect(menu[:actions]).to eq(%w[toggle submit close])
+            expect(menu[:complexity][:method_count]).to eq(3)
+          end
+        end
+
+        it "reads a controller's methods once for its actions, lifecycle and count" do
+          Dir.mktmpdir do |root|
+            FileUtils.mkdir_p(File.join(root, "app/javascript/controllers"))
+            File.write(File.join(root, "app/javascript/controllers/menu_controller.js"), <<~JS)
+              import { Controller } from "@hotwired/stimulus"
+              export default class extends Controller {
+                connect() {}
+                close() {}
+              }
+            JS
+            subject = described_class.new(double("app", root: Pathname.new(root)))
+            allow(subject).to receive(:class_methods).and_call_original
+
+            menu = subject.call[:controllers].first
+
+            expect([ menu[:actions], menu[:lifecycle], menu[:complexity][:method_count] ]).to eq([ %w[close], %w[connect], 2 ])
+            expect(subject).to have_received(:class_methods).once
+          end
+        end
       end
 
       describe "turbo_event_listeners" do
@@ -143,6 +191,12 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
           multi = compositions.find { |c| c[:controllers].size > 1 }
           expect(multi[:file]).to be_a(String)
         end
+
+        it "lets a failure while reading the templates raise" do
+          allow(described_class).to receive(:identifiers_in).and_raise(ArgumentError, "broken template scan")
+
+          expect { introspector.call }.to raise_error(ArgumentError, "broken template scan")
+        end
       end
     end
   end
@@ -153,14 +207,14 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         FileUtils.mkdir_p(File.join(root, "app/views/widgets"))
         File.write(File.join(root, "app/views/widgets/show.html.haml"), %(%div{ "data-controller" => "search tabs" }\n))
 
-        compositions = described_class.new(double("app", root: Pathname.new(root))).send(:scan_templates)[:compositions]
+        compositions = introspector_at(root).send(:scan_templates)[:compositions]
 
         expect(compositions).to eq([ { file: "widgets/show.html.haml", controllers: %w[search tabs] } ])
       end
     end
   end
 
-  # bazaar's cart listed `countValueChanged`, a callback Stimulus runs, as an
+  # A cart controller listed `countValueChanged`, a callback Stimulus runs, as an
   # action the markup could wire.
   describe "a controller's change callbacks" do
     it "reads them as lifecycle callbacks, not actions, and records what it calls itself" do
@@ -189,7 +243,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
           }
         JS
 
-        controller = described_class.new(double("app", root: Pathname.new(root))).call[:controllers].first
+        controller = introspector_at(root).call[:controllers].first
 
         expect(controller[:actions]).to eq(%w[add render])
         expect(controller[:lifecycle]).to eq(%w[connect countValueChanged itemTargetConnected])
@@ -200,14 +254,14 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
 
   describe "controller discovery outside app/javascript/controllers" do
     def introspect(root)
-      described_class.new(double("app", root: Pathname.new(root))).call
+      introspector_at(root).call
     end
 
     it "finds controllers under a nested controllers directory in app/javascript" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app/javascript/admin/controllers/users"))
         File.write(File.join(root, "app/javascript/admin/controllers/users/tools_controller.js"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
 
         names = introspect(root)[:controllers].map { |c| c[:name] }
 
@@ -215,11 +269,25 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       end
     end
 
+    it "names a controller it could not read by its identifier and file, and says it was not read" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app/javascript/controllers"))
+        File.write(File.join(root, "app/javascript/controllers/big_report_controller.js"),
+                   stimulus_controller)
+        allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(10)
+
+        controller = introspect(root)[:controllers].first
+
+        expect(controller).to include(name: "big-report", file: "app/javascript/controllers/big_report_controller.js")
+        expect(controller[:error]).to include("not read")
+      end
+    end
+
     it "finds controllers under app/webpacker" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app/webpacker/controllers"))
         File.write(File.join(root, "app/webpacker/controllers/bulk_form_controller.js"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
 
         controller = introspect(root)[:controllers].first
 
@@ -232,7 +300,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "frontend/src/stimulus/controllers/dynamic"))
         File.write(File.join(root, "frontend/src/stimulus/controllers/dynamic/async-dialog.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         File.write(File.join(root, "frontend/src/stimulus/controllers/dynamic/async-dialog.controller.spec.ts"), "describe()\n")
 
         names = introspect(root)[:controllers].map { |c| c[:name] }
@@ -258,7 +326,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         FileUtils.mkdir_p(File.join(root, "plugins/foo/app/javascript/controllers"))
         File.write(File.join(root, "plugins/foo/plugin.rb"), "# name: foo\n")
         File.write(File.join(root, "plugins/foo/app/javascript/controllers/plugin_controller.js"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
 
         controller = introspect(root)[:controllers].first
 
@@ -274,7 +342,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
                      %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller { static targets = ["outsideSecret"] }\n))
           FileUtils.mkdir_p(File.join(root, "app/javascript/controllers"))
           File.write(File.join(root, "app/javascript/controllers/own_controller.js"),
-                     %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                     stimulus_controller)
           File.symlink(File.join(outside, "leak_controller.js"), File.join(root, "app/javascript/controllers/leak_controller.js"))
           read = []
           allow(RailsAiContext::SafeFile).to receive(:read).and_wrap_original do |original, path, **options|
@@ -362,7 +430,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
                    %(import CarouselController from "../carousel_component/carousel_controller";\nexport default class extends CarouselController {}\n))
         FileUtils.mkdir_p(File.join(root, "app/components/carousel_component"))
         File.write(File.join(root, "app/components/carousel_component/carousel_controller.js"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
 
         expect(introspect(root)[:controllers].map { |c| c[:name] })
           .to eq([ "carousel-component--carousel", "thumbnail-component--thumbnail" ])
@@ -373,7 +441,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app/components/example_component"))
         File.write(File.join(root, "app/components/example_component/example_controller.js"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
 
         controller = introspect(root)[:controllers].first
 
@@ -396,8 +464,8 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
     def controller_in(root)
       FileUtils.mkdir_p(File.join(root, "frontend/src/stimulus/controllers/dynamic/admin"))
       File.write(File.join(root, "frontend/src/stimulus/controllers/dynamic/admin/custom-fields.controller.ts"),
-                 %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
-      described_class.new(double("app", root: Pathname.new(root))).call[:controllers].first
+                 stimulus_controller)
+      introspector_at(root).call[:controllers].first
     end
 
     it "uses the name the templates reference, and keeps the file" do
@@ -440,7 +508,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         FileUtils.mkdir_p(File.join(root, "app/views/posts"))
         File.write(File.join(root, "app/views/posts/index.html.erb"), %(<div data-controller="hello"></div>\n))
 
-        controller = described_class.new(double("app", root: Pathname.new(root))).call[:controllers].first
+        controller = introspector_at(root).call[:controllers].first
 
         expect(controller[:name]).to eq("hello")
         expect(controller).not_to have_key(:identifier_inferred)
@@ -460,18 +528,17 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         FileUtils.mkdir_p(File.join(root, "app/views/posts"))
         File.write(File.join(root, "app/views/posts/index.html.erb"), %(<div data-controller="bar"></div>\n))
 
-        controllers = described_class.new(double("app", root: Pathname.new(root))).call[:controllers]
+        controllers = introspector_at(root).call[:controllers]
 
         expect(controllers.map { |c| [ c[:name], c[:identifier_inferred] ] })
           .to contain_exactly([ "foo-component--bar", true ], [ "bar", nil ])
-        expect(controllers.map { |c| c[:name] }.uniq.size).to eq(2)
       end
     end
   end
 
   describe "an identifier the app registers by hand in javascript" do
     def controllers_in(root)
-      described_class.new(double("app", root: Pathname.new(root))).call[:controllers]
+      introspector_at(root).call[:controllers]
     end
 
     it "takes the name a register call gives the class it imported" do
@@ -479,7 +546,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         dir = File.join(root, "frontend/src/stimulus/controllers/dynamic/menus")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "subtree.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         File.write(File.join(root, "frontend/src/stimulus/setup.ts"),
                    %(import SubtreeController from './controllers/dynamic/menus/subtree.controller';\n) +
                    %(AppStimulusApplication.preregister('menus--subtree', SubtreeController);\n))
@@ -497,7 +564,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         dir = File.join(root, "frontend/src/stimulus/controllers/dynamic")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "menu.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         File.write(File.join(dir, "loader.ts"),
                    %(({ default: MenuController } = await import('./menu.controller'));\n) +
                    %(application.register('contextual-menu', MenuController);\n))
@@ -512,7 +579,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         FileUtils.mkdir_p(dir)
         %w[menu legacy-menu].each do |name|
           File.write(File.join(dir, "#{name}.controller.ts"),
-                     %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                     stimulus_controller)
         end
         File.write(File.join(root, "frontend/src/stimulus/setup.ts"),
                    %(// import Menu from './controllers/legacy-menu.controller';\n) +
@@ -529,7 +596,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         dir = File.join(root, "frontend/src/stimulus/controllers")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "tabs.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         File.write(File.join(root, "frontend/src/stimulus/setup.ts"),
                    %(import Tabs from './controllers/tabs.controller';\n// application.register('ui-tabs', Tabs);\n))
 
@@ -542,7 +609,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         dir = File.join(root, "frontend/src/stimulus/controllers/dynamic")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "menu.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         registration = %(import MenuController from '../controllers/dynamic/menu.controller';\napplication.register('test-only-menu', MenuController);\n)
         File.write(File.join(dir, "menu.controller.spec.ts"),
                    %(import MenuController from './menu.controller';\napplication.register('test-only-menu', MenuController);\n))
@@ -565,7 +632,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         dir = File.join(root, "frontend/src/stimulus/controllers/dynamic")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "menu.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         File.write(File.join(root, "frontend/src/stimulus/setup.ts"),
                    %(import MenuController from './controllers/dynamic/menu.controller';\n) +
                    %(application.register(identifierFor(MenuController), MenuController);\n))
@@ -577,14 +644,37 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       end
     end
 
+    it "gives a controller in the rails-new home the name it is registered under when no loader reads the home" do
+      Dir.mktmpdir do |root|
+        dir = File.join(root, "app/javascript/controllers")
+        FileUtils.mkdir_p(dir)
+        File.write(File.join(dir, "picker_controller.js"), stimulus_controller)
+        File.write(File.join(root, "app/javascript/application.js"),
+                   %(import { Application } from "@hotwired/stimulus";\nimport Picker from "./controllers/picker_controller";\n) +
+                   %(const application = Application.start();\napplication.register("date_picker", Picker);\n))
+        FileUtils.mkdir_p(File.join(root, "app/views/posts"))
+        File.write(File.join(root, "app/views/posts/index.html.erb"), %(<div data-controller="picker"></div>\n))
+
+        controller = controllers_in(root).first
+
+        expect(controller.values_at(:name, :path_name, :identifier_inferred)).to eq([ "date_picker", "picker", nil ])
+
+        File.write(File.join(dir, "index.js"),
+                   %(import { application } from "../application";\nimport { eagerLoadControllersFrom } from "@hotwired/stimulus-loading";\n) +
+                   %(eagerLoadControllersFrom("controllers", application);\n))
+
+        expect(controllers_in(root).first.values_at(:name, :path_name)).to eq([ "picker", nil ])
+      end
+    end
+
     it "never gives a registered name a controller already holds" do
       Dir.mktmpdir do |root|
         dir = File.join(root, "frontend/src/stimulus/controllers")
         FileUtils.mkdir_p(File.join(dir, "dynamic"))
         File.write(File.join(dir, "menu.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         File.write(File.join(dir, "dynamic/menu.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         FileUtils.mkdir_p(File.join(root, "app/views/posts"))
         File.write(File.join(root, "app/views/posts/index.html.erb"), %(<div data-controller="menu"></div>\n))
         File.write(File.join(root, "frontend/src/stimulus/setup.ts"),
@@ -599,7 +689,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
 
   describe "whether the app registers its controllers itself" do
     def auto_registers(root)
-      described_class.new(double("app", root: Pathname.new(root))).call[:auto_registers]
+      introspector_at(root).call[:auto_registers]
     end
 
     def rails_new_home(root)
@@ -642,7 +732,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         dir = File.join(root, "frontend/src/stimulus/controllers")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "menu.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         FileUtils.mkdir_p(File.join(root, "config"))
         File.write(File.join(root, "config/importmap.rb"), %(pin "@hotwired/stimulus-loading"\n))
 
@@ -660,7 +750,6 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         end
         FileUtils.mkdir_p(File.join(root, "plugins/chat/app/models"))
         File.write(File.join(root, "plugins/chat/plugin.rb"), "# plugin\n")
-        RailsAiContext::PathResolver.clear_code_roots
 
         controllers = described_class.new(RailsAiContext::StaticApp.new(root)).call[:controllers]
         by_file = controllers.to_h { |c| [ c[:file], [ c[:name], c[:identifier_inferred] ] ] }
@@ -713,7 +802,6 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
           end
           FileUtils.mkdir_p(File.join(root, "app/views/pages"))
           File.write(File.join(root, "app/views/pages/home.html.erb"), %(<div data-controller="foo"></div>\n))
-          RailsAiContext::PathResolver.clear_code_roots
 
           names = described_class.new(RailsAiContext::StaticApp.new(root)).call[:controllers].to_h { |c| [ c[:file], c[:name] ] }
 
@@ -748,11 +836,10 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         [ "frontend/controllers", "plugins/chat/frontend/controllers" ].each do |dir|
           FileUtils.mkdir_p(File.join(root, dir))
           File.write(File.join(root, dir, "bar.controller.ts"),
-                     %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                     stimulus_controller)
         end
         FileUtils.mkdir_p(File.join(root, "plugins/chat/app/models"))
         File.write(File.join(root, "plugins/chat/plugin.rb"), "# plugin\n")
-        RailsAiContext::PathResolver.clear_code_roots
 
         names = described_class.new(RailsAiContext::StaticApp.new(root)).call[:controllers].map { |c| c[:name] }
 
@@ -778,7 +865,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
     end
 
     def result_for(root)
-      described_class.new(double("app", root: Pathname.new(root))).call
+      introspector_at(root).call
     end
 
     it "lists it as registered from that package, with no file" do
@@ -849,10 +936,10 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
         dir = File.join(root, "frontend/src/stimulus/controllers/dynamic/backlogs")
         FileUtils.mkdir_p(dir)
         File.write(File.join(dir, "work-package.controller.ts"),
-                   %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                   stimulus_controller)
         FileUtils.mkdir_p(File.join(root, "app/components/backlogs"))
         File.write(File.join(root, "app/components/backlogs/card_component.rb"), source)
-        return described_class.new(double("app", root: Pathname.new(root))).call[:controllers]
+        return introspector_at(root).call[:controllers]
                               .map { |c| [ c[:name], c[:identifier_inferred] ] }
       end
     end
@@ -900,10 +987,8 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
   end
 
   describe "a registration that imports through the app's own alias table" do
-    let(:stimulus_controller) { %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n) }
-
     def controllers_in(root)
-      described_class.new(double("app", root: Pathname.new(root))).call[:controllers]
+      introspector_at(root).call[:controllers]
                      .map { |c| [ c[:name], c[:identifier_inferred] ] }
     end
 
@@ -958,7 +1043,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
 
   describe "what makes a file outside the rails-new home a Stimulus controller" do
     def names_in(root)
-      described_class.new(double("app", root: Pathname.new(root))).call[:controllers].map { |c| c[:name] }
+      introspector_at(root).call[:controllers].map { |c| c[:name] }
     end
 
     def frontend_with_services(root)
@@ -1044,10 +1129,10 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       dir = File.join(root, "frontend/src/stimulus/controllers/dynamic/admin")
       FileUtils.mkdir_p(dir)
       File.write(File.join(dir, "subject-configuration.controller.ts"),
-                 %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n))
+                 stimulus_controller)
       FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
       File.write(File.join(root, relative), source)
-      described_class.new(double("app", root: Pathname.new(root))).call[:controllers].map { |c| [ c[:name], c[:identifier_inferred] ] }
+      introspector_at(root).call[:controllers].map { |c| [ c[:name], c[:identifier_inferred] ] }
     end
 
     it "reads a data hash in an app/forms Ruby class" do
@@ -1079,8 +1164,6 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
   end
 
   describe "an alias declared in a tsconfig the app's config extends" do
-    let(:stimulus_controller) { %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n) }
-
     def registered_name(root, tsconfig)
       FileUtils.mkdir_p(File.join(root, "frontend/src/stimulus/controllers"))
       File.write(File.join(root, "frontend/src/stimulus/controllers/highlight.controller.ts"), stimulus_controller)
@@ -1088,7 +1171,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       File.write(File.join(root, "frontend/src/stimulus/setup.ts"),
                  %(import Highlight from 'core-stimulus/controllers/highlight.controller';\n) +
                  %(App.preregister('highlight-target-element', Highlight);\n))
-      described_class.new(double("app", root: Pathname.new(root))).call[:controllers]
+      introspector_at(root).call[:controllers]
                      .map { |c| [ c[:name], c[:identifier_inferred] ] }
     end
 
@@ -1134,8 +1217,6 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
   end
 
   describe "a directory whose controllers the app names without its segment" do
-    let(:stimulus_controller) { %(import { Controller } from "@hotwired/stimulus";\nexport default class extends Controller {}\n) }
-
     def controllers_with(root, confirmed:, unconfirmed:, views:, loader: nil)
       dir = File.join(root, "frontend/src/stimulus/controllers")
       (confirmed + unconfirmed).each do |name|
@@ -1145,7 +1226,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       FileUtils.mkdir_p(File.join(root, "app/views/pages"))
       File.write(File.join(root, "app/views/pages/index.html.erb"), views)
       File.write(File.join(dir, "op-application.controller.ts"), loader) if loader
-      described_class.new(double("app", root: Pathname.new(root))).call[:controllers]
+      introspector_at(root).call[:controllers]
                      .to_h { |c| [ c[:file].sub("frontend/src/stimulus/controllers/", ""), [ c[:name], c[:identifier_inferred] ] ] }
     end
 
@@ -1197,7 +1278,7 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app/javascript/controllers"))
         File.write(File.join(root, "app/javascript/controllers/form_controller.js"), source)
-        return described_class.new(double("app", root: Pathname.new(root))).call[:controllers].first
+        return introspector_at(root).call[:controllers].first
       end
     end
 
@@ -1340,13 +1421,43 @@ RSpec.describe RailsAiContext::Introspectors::StimulusIntrospector do
           }
         JS
 
-        values = described_class.new(double("app", root: Pathname.new(root))).call[:controllers].first[:values]
+        values = introspector_at(root).call[:controllers].first[:values]
 
         expect(values).to eq(
           "label" => 'String (default: "a } (b")',
           "range" => "String",
           "greeting" => 'String (default: "Hello there")',
           "options" => "Object (default: {})"
+        )
+      end
+    end
+
+    it "infers the type from a default given alone, bare or in an object, as Stimulus does" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app/javascript/controllers"))
+        File.write(File.join(root, "app/javascript/controllers/panel_controller.js"), <<~JS)
+          import { Controller } from "@hotwired/stimulus"
+          export default class extends Controller {
+            static values = {
+              count: 0,
+              open: false,
+              url: "/x",
+              ids: [],
+              size: { default: 5 },
+              title: { default: "Hi" },
+            }
+          }
+        JS
+
+        values = introspector_at(root).call[:controllers].first[:values]
+
+        expect(values).to eq(
+          "count" => "Number (default: 0)",
+          "open" => "Boolean (default: false)",
+          "url" => 'String (default: "/x")',
+          "ids" => "Array (default: [])",
+          "size" => "Number (default: 5)",
+          "title" => 'String (default: "Hi")'
         )
       end
     end

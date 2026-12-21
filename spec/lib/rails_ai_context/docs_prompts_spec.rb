@@ -80,6 +80,28 @@ RSpec.describe "the copy-paste prompts" do
     end
   end
 
+  # The ten names ADR 0010 retired still answer, but they left tools/list, so
+  # an MCP agent told to run one looks for a tool its list does not show.
+  it "tells the agent to run no retired tool name" do
+    retired = RailsAiContext::Tools::GetConfig::SECTIONS.reject(&:app?).map { |section| section.tool_name.delete_prefix("rails_get_") }
+    named = prompts.values.join.scan(/(?:\btool|\bthen|^\d+\.|^ *Run) ([a-z_]+)\b/).flatten
+
+    expect(named & retired).to be_empty
+  end
+
+  # The daily-work prompts have no install step and run on what an install
+  # prompt put there, so the page holds one floor, at least the release that
+  # brought the config sections they call.
+  it "names one version floor, the one the release checklist names" do
+    floor_pattern = /'>= (\d+\.\d+\.\d+)'|">= (\d+\.\d+\.\d+)"|(\d+\.\d+\.\d+) or newer|(?:older than|below) (\d+\.\d+\.\d+), (?:the Gemfile|upgrade|change)/
+    floors = [ prompts_doc, readme ].join.scan(floor_pattern).flatten.compact.uniq
+    sections_release = File.read(File.join(root, "docs/adr/0010-one-config-tool-with-sections.md"))[/ships in (\d+\.\d+\.\d+)/, 1]
+
+    expect(floors.size).to eq(1), floors.inspect
+    expect(Gem::Version.new(floors.first)).to be >= Gem::Version.new(sections_release)
+    expect(File.read(File.join(root, "docs/RELEASING.md"))).to include("`>= #{floors.first}`")
+  end
+
   it "never passes two setup flags together" do
     clashing = command_lines.select { |(_, line)| (self.class.long_flags(line) & %w[mcp cli mcp-only]).size > 1 }
 

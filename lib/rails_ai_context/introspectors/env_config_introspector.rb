@@ -141,9 +141,11 @@ module RailsAiContext
         return one_line(entries.first[:source].to_s) if entries.size == 1
 
         unconditional, conditional = entries.partition { |entry| entry[:condition].nil? }
+        conditions = conditional.map { |entry| entry[:condition] }
         rendered = conditional.map { |entry|
           value = one_line(entry[:source].to_s)
-          text = entry[:condition] == "else" ? "else #{value}" : "#{value} if #{entry[:condition]}"
+          # The else of an `if X` or `unless X` that also sets this key reads as else, beside its twin.
+          text = entry[:else_of] && conditions.include?(entry[:else_of]) ? "else #{value}" : "#{value} #{entry[:condition]}"
           [ entry[:location].to_i, text ]
         }
 

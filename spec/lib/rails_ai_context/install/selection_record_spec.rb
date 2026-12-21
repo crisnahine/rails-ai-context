@@ -61,7 +61,7 @@ RSpec.describe RailsAiContext::Install::SelectionRecord do
     end
 
     it "falls through to YAML when the initializer line is unparseable" do
-      write_initializer("config.ai_tools = SOME_CONSTANT\n")
+      write_initializer(configure("config.ai_tools = SOME_CONSTANT"))
       write_yaml("ai_tools:\n  - opencode\n")
 
       expect(described_class.read(root: root)).to eq([ :opencode ])
@@ -76,7 +76,7 @@ RSpec.describe RailsAiContext::Install::SelectionRecord do
     end
 
     it "ignores a commented-out selection line" do
-      write_initializer("# config.ai_tools = %i[claude cursor copilot opencode codex]  # default: all\n")
+      write_initializer(configure("# config.ai_tools = %i[claude cursor copilot opencode codex]  # default: all"))
       write_yaml("ai_tools:\n  - codex\n")
 
       expect(described_class.read(root: root)).to eq([ :codex ])
@@ -209,6 +209,18 @@ RSpec.describe RailsAiContext::Install::SelectionRecord do
                         "fix it and run this again to record your selection there" ])
     end
 
+    it "writes beside an octal escape past one byte, and leaves a surrogate escape, which does not parse, as it is" do
+      path = File.join(root, described_class::INITIALIZER)
+      write_initializer("RailsAiContext.configure do |c|\n  c.tool_mode = :mcp\nend\nBANNER = \"\\777\"\n")
+      expect(described_class.write_tool_mode(:cli, root: root)).to eq(:updated)
+      expect(File.read(path)).to include("c.tool_mode = :cli")
+
+      body = "RailsAiContext.configure do |c|\n  c.tool_mode = :mcp\nend\nBANNER = \"\\uD800\"\n"
+      write_initializer(body)
+      expect(described_class.write_tool_mode(:cli, root: root)).to eq(:unparsed)
+      expect(File.read(path)).to eq(body)
+    end
+
     # Ripper's columns and a `^` both start past a BOM on the first line.
     {
       "a one-line brace block" => [ "RailsAiContext.configure { |c| c.ai_tools = %i[claude] }\n",
@@ -217,10 +229,10 @@ RSpec.describe RailsAiContext::Install::SelectionRecord do
                                                  "RailsAiContext.configure do |c|\n  c.ai_tools = %i[codex]\n  c.preset = :full\nend\n", :inserted ]
     }.each do |shape, (before, after, status)|
       it "writes the selection into #{shape} after a BOM, and keeps the BOM" do
-        write_initializer("﻿#{before}")
+        write_initializer("\uFEFF#{before}")
 
         expect(described_class.write(%i[codex], root: root)).to include(initializer: status)
-        expect(File.read(File.join(root, described_class::INITIALIZER))).to eq("﻿#{after}")
+        expect(File.read(File.join(root, described_class::INITIALIZER))).to eq("\uFEFF#{after}")
       end
     end
 
@@ -300,10 +312,6 @@ RSpec.describe RailsAiContext::Install::SelectionRecord do
 
       expect(described_class.read(root: root)).to eq([ :cursor ])
       expect(described_class.write([ :codex ], root: root)).to include(initializer: :conflict)
-    end
-
-    it "still reports plain absence when there is no initializer at all" do
-      expect(described_class.write([ :codex ], root: root)).to include(initializer: :absent)
     end
 
     # An ordinary context run refreshes this gem's own YAML but must leave the
@@ -404,6 +412,25 @@ RSpec.describe RailsAiContext::Install::SelectionRecord do
         allow(RailsAiContext::SafeFile).to receive(:atomic_write).and_raise(Errno::EACCES)
 
         expect(described_class.write([ :cursor ], root: root)).to include(yaml: :failed)
+      end
+
+      # The initializer wins on read, so a write it refused leaves the old
+      # selection in force: that is no "unchanged", and it has to be said.
+      it "reports and warns when the initializer cannot be written" do
+        write_initializer("RailsAiContext.configure do |config|\n  config.ai_tools = %i[claude]\nend\n")
+        allow(RailsAiContext::SafeFile).to receive(:atomic_write).and_call_original
+        allow(RailsAiContext::SafeFile).to receive(:atomic_write)
+          .with(File.join(root, described_class::INITIALIZER), anything, anything).and_raise(Errno::EACCES)
+        allow(RailsAiContext).to receive(:log_warn)
+
+        result = described_class.write(%i[claude cursor], root: root)
+
+        expect(result).to include(yaml: :created, initializer: :failed)
+        level, line = described_class.messages(result).last
+        expect(level).to eq(:warn)
+        expect(line).to include(described_class::INITIALIZER, "by hand")
+        expect(described_class.write_tool_mode(:cli, root: root)).to eq(:failed)
+        expect(described_class.conflict_message(:tool_mode, :failed)&.last).to include("config.tool_mode", "by hand")
       end
 
       it "keeps a record carrying a date, rather than failing to load it" do

@@ -5,8 +5,7 @@ module RailsAiContext
     # Captures the Rails observability surface: ActiveSupport::Notifications
     # subscribers, LogSubscriber registrations, Server-Timing middleware,
     # the Rails 8.1 structured event reporter, and the well-known Rails
-    # event-name catalog. Covers RAILS_NERVOUS_SYSTEM.md §34 (Observability)
-    # and §38 (AS::Notifications event catalog).
+    # event-name catalog.
     class ObservabilityIntrospector < Base
       extend StaticTier
       static_tier :runtime_only
@@ -34,7 +33,8 @@ module RailsAiContext
 
         ActiveSupport::LogSubscriber.log_subscribers.map do |sub|
           entry = { class: sub.class.name }
-          namespace = sub.class.respond_to?(:namespace) ? sub.class.namespace : nil
+          # ActiveSupport::Subscriber keeps `namespace` as a private class reader.
+          namespace = sub.class.respond_to?(:namespace, true) ? sub.class.send(:namespace) : nil
           entry[:namespace] = namespace.to_s if namespace
           entry
         end.sort_by { |e| e[:class].to_s }
@@ -102,6 +102,9 @@ module RailsAiContext
           case inner
           when Regexp then inner.source
           when String then inner
+          # A `subscribe { }` with no event name wraps its nil pattern in Matcher::AllMessages,
+          # which holds no pattern: it is the catch-all the nil branch above means.
+          when nil then pat.class.name.to_s.end_with?("::AllMessages") ? "" : pat.class.name.to_s
           else pat.class.name.to_s
           end
         end

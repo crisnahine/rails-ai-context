@@ -16,7 +16,9 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::BranchConditions do
 
   def conditions(source)
     listener = listener_class.new
-    RailsAiContext::Introspectors::ListenerRegistration.dispatcher_for(listener).dispatch(Prism.parse(source).value)
+    parsed = Prism.parse(source)
+    listener.comments = parsed.comments
+    RailsAiContext::Introspectors::ListenerRegistration.dispatcher_for(listener).dispatch(parsed.value)
     listener.results
   end
 
@@ -48,6 +50,23 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::BranchConditions do
     RUBY
 
     expect(conditions(source).first[:condition]).to eq("if a && b and if c")
+  end
+
+  it "drops a comment inside a multi-line predicate before folding it" do
+    source = "if Rails.env.development? || # local only\n   ENV[\"DEMO\"]\n  probe\nend\n"
+
+    expect(conditions(source).first[:condition]).to eq("if Rails.env.development? || ENV[\"DEMO\"]")
+  end
+
+  it "builds each arm's condition once however many records sit under it" do
+    listener = listener_class.new
+    parsed = Prism.parse("if a\n  probe\n  probe\n  probe\nelse\n  probe\n  probe\nend\n")
+    listener.comments = parsed.comments
+    allow(listener).to receive(:one_line_source).and_call_original
+    RailsAiContext::Introspectors::ListenerRegistration.dispatcher_for(listener).dispatch(parsed.value)
+
+    expect(listener.results.map { |r| r[:condition] }).to eq([ "if a" ] * 3 + [ "unless a" ] * 2)
+    expect(listener).to have_received(:one_line_source).twice
   end
 
   it "reads an elsif as running only when the branch before it failed" do

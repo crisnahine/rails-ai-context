@@ -16,7 +16,8 @@ module RailsAiContext
         entries(root).filter_map { |entry| entry[:name] if entry[:type] == :gem }.uniq
       end
 
-      # Every `gem` and `group` entry, with its options and groups.
+      # Every `gem` entry with its options and groups, the `ruby` entry, and an
+      # :unknown_gems entry for each call that adds gems the files do not name.
       # @return [Array<Hash>] empty when there is no Gemfile or it cannot be read
       def entries(root)
         read_bundle(GemLock.bundle(root)) || []

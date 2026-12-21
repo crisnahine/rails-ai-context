@@ -403,19 +403,38 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
       expect(result).to be_a(MCP::Tool::Response)
     end
 
+    it "shows all of ten matches and half of eleven, rounded up, as TOOLS.md says" do
+      tools = File.read(File.expand_path("../../../../docs/TOOLS.md", __dir__))
+      expect(tools).to include("every match up to 10, half of 11 to 100 (rounded up)")
+
+      allow(RailsAiContext).to receive(:tier).and_return(:static)
+      { 10 => 10, 11 => 6 }.each do |matches, shown|
+        body = (1..matches).map { |i| "# zqmark #{i}\n" }.join
+        with_search_app("app/models/zq.rb" => body) do
+          text = described_class.call(pattern: "zqmark", context_lines: 0).content.first[:text]
+          expect(text).to include("**#{matches} matches**, showing #{shown}")
+        end
+      end
+    end
+
     it "prevents path traversal" do
       result = described_class.call(pattern: "test", path: "../../etc")
       text = result.content.first[:text]
-      expect(text).to match(/Path not (found|allowed)/)
+      expect(text).to start_with("Path not allowed")
     end
 
     it "blocks sibling-directory escape via File::SEPARATOR-aware containment" do
-      # A realpath like /app/myapp_evil would pass start_with?("/app/myapp") without
-      # the separator suffix - the fix adds File::SEPARATOR to close this gap.
-      Dir.mktmpdir("rac_sibling_") do |sibling_dir|
-        result = described_class.call(pattern: "test", path: sibling_dir)
-        text = result.content.first[:text]
-        expect(text).to match(/Path not (found|allowed)/)
+      # A realpath like /app/myapp_evil would pass start_with?("/app/myapp") without the separator suffix.
+      # An absolute path is refused before containment is asked, so the
+      # sibling is reached through a link inside the root.
+      with_search_app("myapp/app/models/post.rb" => "class Post; end\n", "myapp_evil/secret.rb" => "Qzv\n") do |dir|
+        RailsAiContext.configuration.app_root = File.join(dir, "myapp")
+        allow(RailsAiContext).to receive(:tier).and_return(:static)
+        File.symlink(File.join(dir, "myapp_evil"), File.join(dir, "myapp", "evil"))
+
+        text = described_class.call(pattern: "Qzv", path: "evil").content.first[:text]
+
+        expect(text).to start_with("Path not allowed")
       end
     end
 
@@ -426,28 +445,29 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
     end
 
     # Turning search_extensions into a positive glob list on the ripgrep path
-    # made the two backends agree and cost the reach that makes the tool
-    # useful: a Gemfile, a Rakefile and a .md carry no listed extension. The
-    # Ruby fallback still globs by extension, so this is ripgrep's property.
+    # cost the reach that makes the tool useful: a Gemfile, a Rakefile and a
+    # .md carry no listed extension. With the list unset, as by default, the
+    # Ruby fallback searches every file as well.
     it "finds a match in a file whose name carries no listed extension" do
-      previous_root = RailsAiContext.configuration.app_root
       skip "requires ripgrep" unless described_class.send(:ripgrep_available?)
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "app", "models"))
-        File.write(File.join(dir, "Gemfile"), %(source "https://rubygems.org"\ngem "devise"\n))
-        File.write(File.join(dir, "app", "models", "post.rb"), "class Post; end\n")
-        RailsAiContext.configuration.app_root = dir
+      files = { "Gemfile" => %(source "https://rubygems.org"\ngem "devise"\n), "app/models/post.rb" => "class Post; end\n" }
+      with_search_app(files) do
         allow(RailsAiContext).to receive(:tier).and_return(:static)
 
         text = described_class.call(pattern: "devise").content.first[:text]
 
         expect(text).to include("Gemfile")
       end
-    ensure
-      # app_root lives on the memoized configuration, so setting it without
-      # putting it back sends every later example at a deleted directory.
-      RailsAiContext.configuration.app_root = previous_root
+    end
+
+    it "finds a match in a file whose name carries no listed extension on the Ruby fallback" do
+      allow(described_class).to receive(:ripgrep_available?).and_return(false)
+      allow(RailsAiContext).to receive(:tier).and_return(:static)
+
+      with_search_app("Gemfile" => %(source "https://rubygems.org"\ngem "devise"\n), "app/models/post.rb" => "class Post; end\n") do
+        expect(described_class.call(pattern: "devise").content.first[:text]).to include("Gemfile")
+      end
     end
 
     it "returns a not-found message for unmatched patterns" do
@@ -715,10 +735,7 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
     end
   end
 
-  # `\b` is a word/non-word transition, so a pattern edge that is already
-  # non-word can carry neither an escape nor a boundary naively: the pattern
-  # has to be literal, and each `\b` added only where the edge is a word char.
-  describe "exact_match" do
+  describe "a search on each backend" do
     let(:status_source) do
       <<~RB
         class Status
@@ -1026,43 +1043,48 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
           end
         end
 
-        it "matches the pattern literally instead of as a regex" do
-          with_search_app("app/models/status.rb" => status_source) do
-            text = text_for(pattern: "def reblog?", exact_match: true)
+        # `\b` is a word/non-word transition, so a pattern edge that is already
+        # non-word can carry neither an escape nor a boundary naively: the pattern
+        # has to be literal, and each `\b` added only where the edge is a word char.
+        describe "exact_match" do
+          it "matches the pattern literally instead of as a regex" do
+            with_search_app("app/models/status.rb" => status_source) do
+              text = text_for(pattern: "def reblog?", exact_match: true)
 
-            expect(text).to include("status.rb:2")
-            expect(text).not_to include("status.rb:6")
+              expect(text).to include("status.rb:2")
+              expect(text).not_to include("status.rb:6")
+            end
           end
-        end
 
-        it "finds a predicate definition with match_type definition" do
-          with_search_app("app/models/status.rb" => status_source) do
-            expect(text_for(pattern: "reblog?", match_type: "definition", exact_match: true))
-              .to include("status.rb:2")
+          it "finds a predicate definition with match_type definition" do
+            with_search_app("app/models/status.rb" => status_source) do
+              expect(text_for(pattern: "reblog?", match_type: "definition", exact_match: true))
+                .to include("status.rb:2")
+            end
           end
-        end
 
-        it "matches literally with match_type call" do
-          with_search_app("app/models/status.rb" => status_source) do
-            text = text_for(pattern: "reblog?", match_type: "call", exact_match: true)
+          it "matches literally with match_type call" do
+            with_search_app("app/models/status.rb" => status_source) do
+              text = text_for(pattern: "reblog?", match_type: "call", exact_match: true)
 
-            expect(text).to include("status.rb:11")
-            expect(text).not_to include("status.rb:15")
+              expect(text).to include("status.rb:11")
+              expect(text).not_to include("status.rb:15")
+            end
           end
-        end
 
-        it "finds a pattern whose first character is not a word character" do
-          with_search_app("app/models/foo_bar.rb" => foo_bar_source) do
-            expect(text_for(pattern: "@user", exact_match: true)).to include("foo_bar.rb:3")
+          it "finds a pattern whose first character is not a word character" do
+            with_search_app("app/models/foo_bar.rb" => foo_bar_source) do
+              expect(text_for(pattern: "@user", exact_match: true)).to include("foo_bar.rb:3")
+            end
           end
-        end
 
-        # The class branch keeps its leading `\w*` unbounded so a CamelCase
-        # prefix still resolves; a leading `\b` would forbid that.
-        it "still finds a class whose name carries a word prefix" do
-          with_search_app("app/models/foo_bar.rb" => foo_bar_source) do
-            expect(text_for(pattern: "Bar", match_type: "class", exact_match: true))
-              .to include("foo_bar.rb:1")
+          # The class branch keeps its leading `\w*` unbounded so a CamelCase
+          # prefix still resolves; a leading `\b` would forbid that.
+          it "still finds a class whose name carries a word prefix" do
+            with_search_app("app/models/foo_bar.rb" => foo_bar_source) do
+              expect(text_for(pattern: "Bar", match_type: "class", exact_match: true))
+                .to include("foo_bar.rb:1")
+            end
           end
         end
       end
@@ -1319,6 +1341,36 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
       end
     end
 
+    it "lists a Cucumber step that calls the method under Tested by, not Called from" do
+      allow(RailsAiContext).to receive(:tier).and_return(:static)
+
+      files = { "app/models/a.rb" => "class A\n  def qzv; end\nend\n",
+                "features/step_definitions/a_steps.rb" => "When(\"x\") do\n  qzv\nend\n" }
+      with_search_app(files) do
+        text = described_class.call(pattern: "qzv", match_type: "trace").content.first[:text]
+
+        expect(text).to include("## Tested by (1 reference)", "- `features/step_definitions/a_steps.rb` (1 reference)")
+        expect(text).not_to include("### features/step_definitions/a_steps.rb")
+      end
+    end
+
+    # exclude_tests reads the test folders as gitignore rules, which name a folder at any depth.
+    it "lists a spec inside an engine or a pack under Tested by, as exclude_tests leaves it out" do
+      allow(RailsAiContext).to receive(:tier).and_return(:static)
+
+      files = { "app/models/a.rb" => "class A\n  def qzv; end\nend\n",
+                "app/models/spec_helper.rb" => "class SpecHelper\n  def x\n    A.new.qzv\n  end\nend\n",
+                "engines/billing/spec/models/a_spec.rb" => "it { A.new.qzv }\n",
+                "packs/billing/spec/jobs/a_spec.rb" => "it { A.new.qzv }\n" }
+      with_search_app(files) do
+        text = described_class.call(pattern: "qzv", match_type: "trace").content.first[:text]
+
+        expect(text).to include("## Called from (1 site)", "### app/models/spec_helper.rb (Model)", "## Tested by (2 references)",
+                                "- `engines/billing/spec/models/a_spec.rb`", "- `packs/billing/spec/jobs/a_spec.rb`")
+        expect(text).not_to include("### engines/billing/spec", "### packs/billing/spec")
+      end
+    end
+
     it "counts a call in a heredoc line that starts with #, and still no comment line" do
       allow(RailsAiContext).to receive(:tier).and_return(:static)
 
@@ -1391,9 +1443,6 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
       end
     end
 
-    # The parenthesis the old scan required is optional in Ruby, and a model
-    # whose predicates read `requesting_access? && account.present?` reported
-    # calling nothing at all.
     it "lists a scheduled enqueue among the calls a body makes" do
       allow(RailsAiContext).to receive(:tier).and_return(:static)
 
@@ -1412,6 +1461,9 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
       end
     end
 
+    # The parenthesis the old scan required is optional in Ruby, and a model
+    # whose predicates read `requesting_access? && account.present?` reported
+    # calling nothing at all.
     it "reads the calls a body makes without parentheses" do
       allow(RailsAiContext).to receive(:tier).and_return(:static)
 
@@ -1486,10 +1538,60 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
         expect(text).to include("(Service)")
       end
     end
+
+    it "labels a caller by its directory before a word in its name" do
+      allow(RailsAiContext).to receive(:tier).and_return(:static)
+
+      files = {
+        "app/models/widget.rb" => "class Widget\n  def self.remind_owner\n  end\nend\n",
+        "app/jobs/review_reminder_job.rb" => "class ReviewReminderJob\n  def perform\n    Widget.remind_owner\n  end\nend\n",
+        "app/javascript/controllers/hello_controller.js" => "export default class {\n  connect() { this.remind_owner() }\n}\n"
+      }
+      with_search_app(files) do
+        text = described_class.call(pattern: "remind_owner", match_type: "trace").content.first[:text]
+
+        expect(text).to include("app/jobs/review_reminder_job.rb (Job)")
+        expect(text).to include("app/javascript/controllers/hello_controller.js (JavaScript)")
+      end
+    end
+
+    it "labels a caller by an app directory below the root, and by whole words of its name" do
+      allow(RailsAiContext).to receive(:tier).and_return(:static)
+
+      call = "class X\n  def perform\n    Widget.remind_owner\n  end\nend\n"
+      files = {
+        "app/models/widget.rb" => "class Widget\n  def self.remind_owner\n  end\nend\n",
+        "packs/billing/app/jobs/review_reminder_job.rb" => call,
+        "packs/billing/app/controllers/reviews_controller.rb" => call,
+        "app/sidekiq/review_sync_job.rb" => call,
+        "app/mailers/review_mailer.rb" => call,
+        "app/helpers/reviews_helper.rb" => call,
+        "lib/review_sync_job.rb" => call,
+        "lib/preview_service.rb" => call
+      }
+      with_search_app(files) do
+        text = described_class.call(pattern: "remind_owner", match_type: "trace").content.first[:text]
+
+        expect(text).to include("packs/billing/app/jobs/review_reminder_job.rb (Job)", "packs/billing/app/controllers/reviews_controller.rb (Controller)",
+                                "app/sidekiq/review_sync_job.rb (Job)", "app/mailers/review_mailer.rb (Other)",
+                                "app/helpers/reviews_helper.rb (Other)", "lib/review_sync_job.rb (Job)", "lib/preview_service.rb (Service)")
+        expect(text).not_to include("(View)")
+      end
+    end
+
+    it "shortens a long method name wherever the trace answer repeats it" do
+      allow(RailsAiContext).to receive(:tier).and_return(:static)
+
+      name = "q" * 5000
+      with_search_app("app/models/a.rb" => "class A\nend\n") do
+        text = described_class.call(pattern: name, match_type: "trace").content.first[:text]
+
+        expect(text.scan("... (5000 characters)").size).to eq(3)
+        expect(text.include?(name)).to be(false)
+      end
+    end
   end
 
-  # ripgrep exits 1 when it matched nothing and 2 when the run itself failed,
-  # which is what an rg too old for --field-match-separator does.
   # ripgrep 13, which Ubuntu 22.04 and Debian 12 ship, rejects `\ ` as an
   # unrecognized escape and exits 2 with no output, so every exact search
   # with a space fell back to Ruby and lost its context lines.
@@ -1518,6 +1620,8 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
     end
   end
 
+  # ripgrep exits 1 when it matched nothing and 2 when the run itself failed,
+  # which is what an rg too old for --field-match-separator does.
   describe "when the ripgrep run fails" do
     before do
       allow(RailsAiContext).to receive(:tier).and_return(:static)
@@ -1533,6 +1637,20 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
         expect(text).to include("def reblog?")
         expect(text).not_to include("No results found")
       end
+    end
+  end
+
+  # The results header repeated the pattern whole, so a pattern past the
+  # response cap filled the answer and every result row was cut off.
+  it "shortens a long pattern in the results header as it does in a no-results answer" do
+    allow(RailsAiContext).to receive(:tier).and_return(:static)
+    with_search_app("app/models/status.rb" => "class Status\n  def reblog?\n  end\nend\n") do
+      pattern = "#{([ 'zzz' ] * 100).join('|')}|reblog"
+      text = described_class.call(pattern: pattern, context_lines: 0).content.first[:text]
+
+      expect(text).to include("status.rb:2")
+      expect(text).to include("... (#{pattern.length} characters)")
+      expect(text).not_to include(pattern)
     end
   end
 
@@ -1742,16 +1860,10 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
     after { described_class.instance_variable_set(:@rg_available, nil) }
 
     it "caches the result including false" do
-      # Reset to nil so we can observe caching
       described_class.instance_variable_set(:@rg_available, nil)
-
-      # First call: should run system check
-      result = described_class.send(:ripgrep_available?)
-
-      # Store the result and call again - should not re-check
+      described_class.send(:ripgrep_available?)
       expect(described_class.instance_variable_get(:@rg_available)).not_to be_nil
 
-      # Force false and verify it stays cached
       described_class.instance_variable_set(:@rg_available, false)
       expect(described_class.send(:ripgrep_available?)).to eq(false)
     end
@@ -1870,8 +1982,10 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
         "AGENTS.md" => "NEEDLE_TOKEN in agents\n",
         ".ai-context.json" => "NEEDLE_TOKEN in the json export\n",
         ".claude/settings.json" => "NEEDLE_TOKEN in a hand-written setting\n",
+        # Nested generated files, hidden by basename on both paths. With
+        # search_extensions unset, as by default, the Ruby fallback reaches .md
+        # and .json alike, so each one checks the basename rule there.
         "app/services/AGENTS.md" => "NEEDLE_TOKEN in a nested generated file\n",
-        # .md is outside search_extensions, so this is the nested entry the Ruby fallback can reach.
         "app/services/opencode.json" => "NEEDLE_TOKEN in a nested generated config\n"
       }
     end

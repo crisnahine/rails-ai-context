@@ -10,7 +10,7 @@ module RailsAiContext
 
       def call
         {
-          installed: defined?(ActiveStorage) ? true : false,
+          installed: framework_loaded?("activestorage", :ActiveStorage),
           attachments: model_facts[:attachments],
           storage_services: extract_storage_services,
           direct_upload: detect_direct_upload,
@@ -28,27 +28,31 @@ module RailsAiContext
           validations = []
           variants = []
 
-          model_classes.each do |model_name, record|
+          model_file_classes.each do |record, names|
             ast = SourceIntrospector.walk_source(record.source, {
               macros: Listeners::MacrosListener,
               validations: Listeners::ValidationsListener,
               variants: Listeners::VariantCallListener
             })
 
-            ast[:macros].each do |m|
-              next unless %i[has_one_attached has_many_attached].include?(m[:macro])
-              attachments << { model: model_name, name: m[:attribute], type: m[:macro].to_s }
-            end
-
-            ast[:validations].each do |v|
-              (v[:attributes] || []).each do |attr|
-                validations << { model: model_name, attachment: attr, type: "content_type" } if attachment_rule?(v, :content_type)
-                validations << { model: model_name, attachment: attr, type: "size" } if attachment_rule?(v, :size)
+            # Each class the file declares owns its own macros and rules.
+            names.each do |model_name|
+              others = names - [ model_name ]
+              ConcernMembership.owned_by(ast[:macros], model_name, others: others).each do |m|
+                next unless %i[has_one_attached has_many_attached].include?(m[:macro])
+                attachments << { model: model_name, name: m[:attribute], type: m[:macro].to_s }
               end
-            end
 
-            ast[:variants].each do |v|
-              v[:args].each { |name| variants << { model: model_name, name: name.to_s } }
+              ConcernMembership.owned_by(ast[:validations], model_name, others: others).each do |v|
+                (v[:attributes] || []).each do |attr|
+                  validations << { model: model_name, attachment: attr, type: "content_type" } if attachment_rule?(v, :content_type)
+                  validations << { model: model_name, attachment: attr, type: "size" } if attachment_rule?(v, :size)
+                end
+              end
+
+              ConcernMembership.owned_by(ast[:variants], model_name, others: others).each do |v|
+                v[:args].each { |name| variants << { model: model_name, name: name.to_s } }
+              end
             end
           end
 

@@ -65,7 +65,17 @@ RSpec.describe RailsAiContext::Tools::DependencyGraph do
     it "centers graph on a model" do
       response = described_class.call(model: "Post", format: "text")
       text = response.content.first[:text]
-      expect(text).to include("Post")
+      expect(text).to include("Centered on: Post")
+    end
+
+    # A center found by a lowercase or plural name is still the model's own node.
+    it "styles and names the resolved model when the center is typed in another form" do
+      mermaid = described_class.call(model: "posts", format: "mermaid").content.first[:text]
+      text = described_class.call(model: "posts", format: "text").content.first[:text]
+
+      expect(mermaid).to include("  style Post fill:")
+      expect(mermaid).not_to include("style posts")
+      expect(text).to include("Centered on: Post\n")
     end
 
     it "returns not-found for unknown model" do
@@ -74,10 +84,15 @@ RSpec.describe RailsAiContext::Tools::DependencyGraph do
       expect(text).to include("not found")
     end
 
+    # Every model of the fixture is one hop from Post, so a Tag two hops away
+    # is what tells depth 1 from depth 2.
     it "respects depth parameter" do
-      response = described_class.call(model: "Post", depth: 1, format: "text")
-      text = response.content.first[:text]
-      expect(text).to include("Post")
+      models_data[:Tag] = { table_name: "tags", associations: [ { macro: :belongs_to, name: :comment, class_name: "Comment", foreign_key: "comment_id" } ] }
+
+      sections = ->(depth) { described_class.call(model: "Post", depth: depth, format: "text").content.first[:text].scan(/^## (\w+)$/).flatten }
+
+      expect(sections.call(1)).to contain_exactly("Post", "User", "Comment")
+      expect(sections.call(2)).to include("Tag")
     end
 
     it "sanitizes digit-prefixed model names for mermaid" do
@@ -251,25 +266,29 @@ RSpec.describe RailsAiContext::Tools::DependencyGraph do
         expect(text).not_to include("Circular Dependencies")
       end
 
+      # The header, "None." and "**Cycles:** 0" print when no cycle is found,
+      # so each example pins the path or the count of the one loop.
+      let(:three_model_cycle) { /^- (A → B → C → A|B → C → A → B|C → A → B → C)$/ }
+
       it "detects cycles when show_cycles is true" do
         response = described_class.call(format: "text", show_cycles: true)
         text = response.content.first[:text]
-        expect(text).to include("Circular Dependencies")
-        expect(text).to include("A")
-        expect(text).to include("B")
-        expect(text).to include("C")
+        expect(text).to include("## Circular Dependencies")
+        expect(text).to match(three_model_cycle)
+        expect(text).to include("**Cycles:** 1")
       end
 
       it "shows cycle count in mermaid stats" do
         response = described_class.call(format: "mermaid", show_cycles: true)
         text = response.content.first[:text]
-        expect(text).to include("Cycles:")
+        expect(text).to include("**Cycles:** 1")
       end
 
       it "shows cycle paths in mermaid" do
         response = described_class.call(format: "mermaid", show_cycles: true)
         text = response.content.first[:text]
-        expect(text).to include("Circular Dependencies")
+        expect(text).to include("## Circular Dependencies")
+        expect(text).to match(three_model_cycle)
       end
     end
 
@@ -425,9 +444,15 @@ RSpec.describe RailsAiContext::Tools::DependencyGraph do
 
     context "combined features" do
       it "handles show_cycles and show_sti together" do
+        models_data[:User][:associations] << { macro: :belongs_to, name: :pinned_post, class_name: "Post", foreign_key: "pinned_post_id" }
+        models_data[:Vehicle] = { table_name: "vehicles", sti: { sti_base: true, sti_children: %w[Car] }, associations: [] }
+        models_data[:Car] = { table_name: "vehicles", sti: { sti_parent: "Vehicle" }, associations: [] }
+
         response = described_class.call(format: "text", show_cycles: true, show_sti: true)
         text = response.content.first[:text]
-        expect(text).to include("Dependency Graph")
+        expect(text).to include("## STI Hierarchies\n- **Vehicle** (table: vehicles)\n  - Car")
+        expect(text).to match(/^- (User → Post → User|Post → User → Post)$/)
+        expect(text).to include("**Cycles:** 1 | **STI hierarchies:** 1")
       end
     end
 
@@ -636,6 +661,56 @@ RSpec.describe RailsAiContext::Tools::DependencyGraph do
     end
   end
 
+  # The stats line, the cycles and the STI trees all describe the models the centered graph holds.
+  describe "a focused graph beside a cycle and an STI tree it does not reach" do
+    before do
+      allow(described_class).to receive(:cached_context).and_return({ models: {
+        "Shop" => { associations: [] },
+        "Order" => { associations: [ { macro: :belongs_to, name: :shop } ] },
+        "Alpha" => { associations: [ { macro: :belongs_to, name: :beta } ] },
+        "Beta" => { associations: [ { macro: :belongs_to, name: :alpha } ] },
+        "Vehicle" => { table_name: "vehicles", sti: { sti_base: true, sti_children: %w[Car] }, associations: [] },
+        "Car" => { table_name: "vehicles", sti: { sti_parent: "Vehicle" }, associations: [] }
+      } })
+    end
+
+    it "lists no cycle or STI tree outside the models it counts" do
+      text = described_class.call(model: "Shop", depth: 1, format: "text", show_cycles: true, show_sti: true).content.first[:text]
+      mermaid = described_class.call(model: "Shop", depth: 1, format: "mermaid", show_cycles: true, show_sti: true).content.first[:text]
+
+      expect(text).to include("## Circular Dependencies\nNone.", "**Cycles:** 0")
+      expect(text).not_to include("Alpha", "Vehicle")
+      expect(mermaid).not_to include("Alpha", "Vehicle -.-|STI| Car")
+    end
+
+    it "still lists the cycle and the STI tree the centered model is in" do
+      cycle = described_class.call(model: "Alpha", depth: 1, format: "text", show_cycles: true).content.first[:text]
+      sti = described_class.call(model: "Car", depth: 1, format: "text", show_sti: true).content.first[:text]
+
+      expect(cycle).to include("- Alpha → Beta → Alpha", "**Cycles:** 1")
+      expect(sti).to include("- **Vehicle** (table: vehicles)\n  - Car")
+    end
+
+    # Bx sorts before C, so a search that left the graph would reach the cycle through Bx first.
+    it "finds a cycle among the models it holds when a longer one runs through a model outside" do
+      bt = ->(name, class_name) { { macro: :belongs_to, name: name, class_name: class_name, foreign_key: "#{name}_id" } }
+      allow(described_class).to receive(:cached_context).and_return({ models: {
+        "A" => { associations: [ bt.call(:b, "B"), bt.call(:c, "C"), bt.call(:d, "D") ] },
+        "B" => { associations: [ bt.call(:bx, "Bx"), bt.call(:c, "C") ] },
+        "C" => { associations: [ bt.call(:d, "D"), { macro: :has_many, name: :bxes, class_name: "Bx", foreign_key: "c_id" } ] },
+        "D" => { associations: [ bt.call(:b, "B") ] },
+        "Bx" => { associations: [ bt.call(:c, "C") ] }
+      } })
+
+      centered = described_class.call(model: "A", depth: 1, format: "text", show_cycles: true).content.first[:text]
+      whole = described_class.call(format: "text", show_cycles: true).content.first[:text]
+
+      expect(centered.scan(/^## (\w+)$/).flatten).to contain_exactly("A", "B", "C", "D")
+      expect(centered).to include("- B → C → D → B", "**Cycles:** 1")
+      expect(whole).to include("- B → Bx → C → D → B", "**Cycles:** 1")
+    end
+  end
+
   # Post's `has_many :attachments, as: :record` makes Post a record of Attachment, never of AuditLog.
   describe "two polymorphic belongs_to with the same name" do
     before do
@@ -799,7 +874,7 @@ RSpec.describe RailsAiContext::Tools::DependencyGraph do
             table_name: "topics",
             associations: [
               { macro: :belongs_to, name: :user, class_name: "User" },
-              { macro: :has_one, name: '"#{name.underscore}_search_data"'.sub('"', ":"), computed_name: true },
+              { macro: :has_one, name: ':"#{name.underscore}_search_data"', computed_name: true },
               { macro: :belongs_to, name: "owner_name", computed_name: true }
             ]
           },

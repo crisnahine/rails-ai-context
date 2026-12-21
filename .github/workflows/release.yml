@@ -114,13 +114,20 @@ jobs:
               ./*.gem
           fi
 
-      - name: Upload mcpb to release
+      # The MCP registry job publishes this file, so it is built here from
+      # mcpb/ at the tag. The CLI version is pinned for the same reason as
+      # mcp-publisher below.
+      - name: Pack the mcpb and upload it to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          MCPB_CLI: "@anthropic-ai/mcpb@2.1.2"
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          # Download mcpb from the initial release that created it
-          gh release download v0.7.1 --pattern "rails-ai-context-mcp.mcpb" --dir .
+          VERSION="${TAG#v}"
+          jq --arg v "$VERSION" '.version = $v' mcpb/manifest.json > manifest.tmp && mv manifest.tmp mcpb/manifest.json
+          npx --yes "$MCPB_CLI" validate mcpb/manifest.json
+          npx --yes "$MCPB_CLI" pack mcpb rails-ai-context-mcp.mcpb
+          unzip -l rails-ai-context-mcp.mcpb | grep ' manifest.json$'
           gh release upload "$TAG" rails-ai-context-mcp.mcpb --clobber
 
   mcp-registry:

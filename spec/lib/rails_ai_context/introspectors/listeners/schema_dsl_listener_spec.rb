@@ -154,4 +154,26 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::SchemaDslListener do
     expect(results.select { |r| r[:type] == :index }.map { |i| i[:columns] }).to eq([ %w[title] ])
     expect(results.none? { |r| r[:type] == :unread_call }).to be(true)
   end
+
+  it "takes a block's remove_check_constraint and rename_index as read" do
+    results = parse_and_dispatch(<<~RUBY)
+      change_table :posts do |t|
+        t.remove_check_constraint name: "price_check"
+        t.rename_index "old_name", "new_name"
+      end
+    RUBY
+
+    expect(results.none? { |r| r[:type] == :unread_call }).to be(true)
+  end
+
+  it "detects t.references with foreign_key and null options" do
+    results = parse_and_dispatch('t.references :user, foreign_key: true, null: false')
+    cols = results.select { |r| r[:type] == :column }
+
+    expect(cols.size).to eq(1)
+    col = cols.first
+    expect(col[:column_type]).to eq("references")
+    expect(col[:name]).to eq("user")
+    expect(col[:options]).to include(foreign_key: true, null: false)
+  end
 end

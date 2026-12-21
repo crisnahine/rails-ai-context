@@ -87,18 +87,55 @@ RSpec.describe "the website build" do
     expect(counts["maxChars"].delete(",").to_i).to eq(RailsAiContext::Configuration.new.max_tool_response_chars)
     expect(counts["rootBudget"].delete(",").to_i).to eq(RailsAiContext::Serializers::Budget::BYTES[:root])
     expect(counts["version"]).to eq(RailsAiContext::VERSION)
+    expect(counts["staticResources"]).to eq(RailsAiContext::Resources::STATIC_RESOURCES.size.to_s)
+    expect(counts["resourceTemplates"]).to eq(RailsAiContext::Resources.resource_templates.size.to_s)
+  end
+
+  it "fills the landing page's counts from the code and the unit matrix" do
+    expect(Site.counts["ciPairs"]).to eq(Site.ci_pairs.to_s)
+    expect(template).to include("{{ciPairs}} Ruby and Rails pairs", "{{resourceTemplates}} resource templates", "{{staticResources}} static resources")
+    expect(template).not_to match(/\b\d+ Ruby and Rails pairs/)
+  end
+
+  it "counts the unit matrix legs the way GitHub expands the matrix" do
+    legs = lambda do |matrix|
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, ".github", "workflows"))
+        File.write(File.join(dir, ".github", "workflows", "unit-matrix.yml"), YAML.dump("jobs" => { "test" => { "strategy" => { "matrix" => matrix } } }))
+        Site.ci_pairs(root: dir)
+      end
+    end
+    rubies = %w[3.2 3.3]
+    rails = %w[7.0 7.1 8.0]
+
+    expect(legs.call("ruby" => rubies, "rails" => rails)).to eq(6)
+    # An exclude that matches no leg removes nothing, and one key alone removes every leg it matches.
+    expect(legs.call("ruby" => rubies, "rails" => rails, "exclude" => [ { "ruby" => "3.1", "rails" => "8.0" } ])).to eq(6)
+    expect(legs.call("ruby" => rubies, "rails" => rails, "exclude" => [ { "rails" => "7.0" } ])).to eq(4)
+    # An include that only adds a key widens the legs it fits, and one that fits none is a leg of its own.
+    expect(legs.call("ruby" => rubies, "rails" => rails, "include" => [ { "ruby" => "3.3", "experimental" => true } ])).to eq(6)
+    expect(legs.call("ruby" => rubies, "rails" => rails, "include" => [ { "ruby" => "3.1", "rails" => "7.0" } ])).to eq(7)
   end
 
   it "states in the README the counts the code holds" do
     readme = File.read(File.join(root, "README.md"))
     counts = Site.counts
-    matrix = YAML.load_file(File.join(root, ".github", "workflows", "unit-matrix.yml")).dig("jobs", "test", "strategy", "matrix")
-    pairs = matrix["ruby"].size * matrix["rails"].size - matrix["exclude"].size
+    pairs = Site.ci_pairs
 
     expect(readme).to include("#{counts['introspectors']} introspectors", "#{counts['staticIntrospectors']} of the #{counts['introspectors']} introspectors")
     expect(readme).to include("`:full` runs all #{counts['introspectors']} and `:standard` runs #{counts['standardPreset']}")
     expect(readme).to include("#{pairs} Ruby and Rails pairs", "`max_tool_response_chars`, #{counts['maxChars']}", "#{counts['rootBudget']} bytes")
     expect(readme.scan(/\b(\d+) introspectors\b/).flatten.uniq).to eq([ counts["introspectors"] ])
+  end
+
+  # The MCP registry listing and the gem's page are published from these files, and the release only rewrites their versions.
+  it "states in server.json and the gemspec the tool count the registry holds" do
+    description = JSON.parse(File.read(File.join(root, "server.json")))["description"]
+    gemspec = File.read(File.join(root, "rails-ai-context.gemspec"))
+    tools = Site.counts["tools"]
+
+    expect(description.scan(/\b(\d+) MCP tools\b/).flatten).to eq([ tools ])
+    expect(gemspec.scan(/\b(\d+) (?:live )?tools\b/).flatten.uniq).to eq([ tools ])
   end
 
   # The README's FAQ card is a picture, so a question or answer changed in docs/FAQ.md would stay on it unnoticed.
@@ -195,6 +232,25 @@ RSpec.describe "the website build" do
 
     expect(html).to include('<summary class="x">Example <b>output</b></summary>', "<table>", "</details>", "<p>After <code>&lt;summary&gt;</code>.</p>")
     expect(html).not_to include("&lt;/summary&gt;", "&lt;/details&gt;")
+  end
+
+  it "shows a pipe escaped for GitHub inside a table cell's code as a bare pipe", skip: no_markdown do
+    html = Site.render_markdown("| a | b |\n|---|---|\n| x | `GET\\|POST` and `a \\|\\|= b` |\n\nOutside a table `a\\|b` stays.\n")
+
+    expect(html).to include("<code>GET|POST</code>", "<code>a ||= b</code>", "<code>a\\|b</code>")
+    expect(html).not_to include("GET\\|POST")
+  end
+
+  it "has no unescaped pipe in a code span of a docs table, which GitHub would split the cell at" do
+    rows = Dir[File.expand_path("../docs/**/*.md", __dir__)].flat_map do |path|
+      File.readlines(path).each_with_index.filter_map do |line, i|
+        next unless line.start_with?("|")
+
+        "#{File.basename(path)}:#{i + 1}" if line.scan(/(`+)(.+?)\1/).any? { |_, code| code.match?(/(?<!\\)\|/) }
+      end
+    end
+
+    expect(rows).to eq([])
   end
 
   it "refuses a placeholder written as a tag outside backticks, which a browser would hide", skip: no_markdown do
@@ -314,6 +370,17 @@ RSpec.describe "the website build" do
     end
   end
 
+  it "refuses the indexnow command without its directory instead of building the site into ./indexnow" do
+    Dir.mktmpdir do |dir|
+      out, err, status = Open3.capture3(RbConfig.ruby, File.join(root, "scripts", "site.rb"), "indexnow", chdir: dir)
+
+      expect(status.exitstatus).to eq(2)
+      expect(out).to eq("")
+      expect(err).to include("site.rb indexnow <out>")
+      expect(Dir.children(dir)).to be_empty
+    end
+  end
+
   it "hands IndexNow a key the site serves, scoped to the site's own path", skip: no_markdown do
     scratch do |out|
       Site.build(out: out, answers: answers, commit: commit)
@@ -391,6 +458,23 @@ RSpec.describe "the website build" do
       .reject { |url| url.start_with?("https://crisnahine.github.io/rails-ai-context/") }
 
     expect(foreign).to eq([])
+  end
+
+  # Rouge's token classes are left out: which of them a page has depends on the code its docs hold.
+  it "styles only classes a built page, the build or the page script puts on an element", skip: no_markdown do
+    scratch do |out|
+      Site.build(out: out, answers: answers, commit: commit)
+      css = File.read(File.join(root, "site", "style.css")).gsub(%r{/\*.*?\*/}m, "")
+      selectors = css.scan(/([^{}]+)\{/).flatten.flat_map { |list| list.split(",") }.map(&:strip)
+        .reject { |selector| selector.start_with?("@") || selector.start_with?(".highlight ") }
+      styled = selectors.flat_map { |selector| selector.scan(/\.(-?[_a-zA-Z][\w-]*)/).flatten }.uniq
+      pages = Dir[File.join(out, "**", "*.html")].map { |file| File.read(file) }.join
+      script = File.read(File.join(root, "site", "main.mjs")) + File.read(File.join(root, "scripts", "site.rb"))
+      present = pages.scan(/class="([^"]*)"/).flatten.flat_map(&:split) +
+        script.scan(/class(?:List\.\w+\(|Name = )"([\w-]+)"/).flatten
+
+      expect(styled - present).to eq([])
+    end
   end
 
   it "records an answer by running the gem's own binary on the sample app" do

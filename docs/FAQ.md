@@ -18,7 +18,7 @@ It gives AI coding assistants verified, real-time access to your Rails app's str
 
 ### Which AI tools are supported?
 
-Claude Code, Cursor, GitHub Copilot, OpenCode, and Codex CLI. Each gets tailored context files and an MCP config it finds when it opens the project; you approve the server once in the tool.
+Any MCP client. Claude Code, Cursor, GitHub Copilot, OpenCode, and Codex CLI each get tailored context files and an MCP config they find when they open the project; you approve the server once in the tool. Any other MCP client, such as Claude Desktop, Windsurf, Zed or a JetBrains IDE, gets an entry from `rails-ai-context mcp-entry` (see [AI Tool Setup](SETUP.md#other-mcp-clients)).
 
 ### Do I need MCP support in my AI tool?
 
@@ -164,8 +164,11 @@ The root content is written once, into a file every chosen tool reads. `AGENTS.m
 ### How do I regenerate context files?
 
 ```bash
-rails ai:context          # All formats
-rails ai:context:claude   # Claude only
+rails ai:context                          # The configured AI tools' files, asks which on the first run (in-Gemfile)
+rails ai:context:claude                   # Claude only (in-Gemfile)
+rails-ai-context context                  # The configured AI tools' files, every format when none is configured (standalone)
+rails-ai-context context --format claude  # Claude only (standalone)
+rails-ai-context context --format all     # Every format (standalone)
 ```
 
 ### Do context files update automatically?
@@ -173,7 +176,8 @@ rails ai:context:claude   # Claude only
 Only if you run watch mode:
 
 ```bash
-rails ai:watch
+rails ai:watch          # In-Gemfile
+rails-ai-context watch  # Standalone
 ```
 
 Otherwise, regenerate manually after significant changes.
@@ -196,7 +200,7 @@ No, as long as the gem sits in the Gemfile's `:development` group, where `bundle
 
 ### How does live reload work?
 
-The `listen` gem watches `app/`, `config/`, `db/`, `lib/`, `rakelib/`, `test/`, `spec/`, the pack and engine folders, and the folders outside those that hold a file a reader reads (`bin/`, `.github/workflows/`, `.circleci/`, `.buildkite/`), and when files change, MCP clients are notified. Debounce interval: 1.5s (configurable). A file at the app root (Gemfile, Dockerfile, `.gitlab-ci.yml`), in a frontend root, or in a folder outside the app sends no notice of its own; the next tool call still sees the edit.
+The `listen` gem watches the folders `watch` watches ([the list](CLI.md#watch)), and when files change, MCP clients are notified. Debounce interval: 1.5s (configurable). A file at the app root (Gemfile, Dockerfile, `.gitlab-ci.yml`), in a frontend root, or in a folder outside the app sends no notice of its own; the next tool call still sees the edit.
 
 Answers do not depend on it. Every tool call first checks those files, with `listen` or without it (a new Rails 8 app does not bundle it), and when one changed it reloads the app's code and drops the caches, so a call sees an edit made a moment before it. The check costs about a millisecond on a small app and about 30 ms at 10,000 files.
 
@@ -240,7 +244,7 @@ Pasting works once, then goes stale. It also burns context window on tables AI d
 
 ### ...Copilot Workspace / Cursor Composer / Windsurf?
 
-Those are AI coding interfaces. This gem is a data layer that makes *any* of them better. It provides the ground truth they're missing. Works with Claude Code, Cursor, Copilot, OpenCode, and Codex simultaneously.
+Those are AI coding interfaces. This gem is a data layer that makes *any* of them better. It provides the ground truth they're missing. Works with Claude Code, Cursor, Copilot, OpenCode, and Codex simultaneously, and with Windsurf or any other MCP client through an entry from `rails-ai-context mcp-entry` (see [AI Tool Setup](SETUP.md#other-mcp-clients)).
 
 ---
 
@@ -248,11 +252,11 @@ Those are AI coding interfaces. This gem is a data layer that makes *any* of the
 
 ### My AI tool doesn't see the MCP server
 
-Each AI tool holds a project's MCP server back until you take a step in the tool itself: approve it in Claude Code, turn it on in Cursor, trust the folder in VS Code and Codex CLI, restart OpenCode. The install's summary names the step for each tool you picked. If it is done and the tools still don't appear, run `rails ai:doctor` - it checks each configured tool's MCP config file, and whether the command it holds can start. See [Troubleshooting](TROUBLESHOOTING.md#ai-tool-doesnt-detect-the-mcp-server) for detailed steps.
+Each AI tool holds a project's MCP server back until you take a step in the tool itself: approve it in Claude Code, turn it on in Cursor, trust the folder in VS Code and Codex CLI, restart OpenCode. The install's summary names the step for each tool you picked. If it is done and the tools still don't appear, run `rails ai:doctor` (`rails-ai-context doctor` standalone) - it checks each configured tool's MCP config file, and whether the command it holds can start. See [Troubleshooting](TROUBLESHOOTING.md#ai-tool-doesnt-detect-the-mcp-server) for detailed steps.
 
 ### Tools return empty results
 
-Check that your Rails app boots (`rails runner "puts 'ok'"`) and that schema/models exist. Run `rails ai:doctor`.
+Check that your Rails app boots (`rails runner "puts 'ok'"`) and that schema/models exist. Run `rails ai:doctor` (`rails-ai-context doctor` standalone).
 
 ### Context files are too large
 

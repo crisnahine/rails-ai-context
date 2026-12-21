@@ -114,17 +114,21 @@ module RailsAiContext
         render_locals = render_sites.flat_map { |rs| rs[:locals] || [] }.uniq
 
         # Secondary: local_assigns checks + defined? guards in partial source
-        helpers = Introspectors::HelperNames.for(root)
+        # A view calls the app's helpers and what its controllers declare with helper_method.
+        helpers = Introspectors::HelperNames.for(root) | GetHelperMethods.helper_method_names(root)
         source_locals = if file_path.end_with?(".jbuilder")
           jbuilder_locals(source, helpers)
         else
           extract_local_variable_references(source, helpers, file_path)
         end
 
-        # Combine: render-site locals first, then source-detected locals
-        # Filter out noise: single chars, capitalized words, known helpers
-        all_locals = (Array(magic_locals) + render_locals + source_locals).uniq
-          .reject { |l| l.length <= 1 || l.match?(/\A[A-Z*]/) || l.match?(/\Arender_/) }
+        # Combine: render-site locals first, then source-detected locals.
+        # The noise filter (single chars, capitalized words, render_ calls) is
+        # for names guessed from the source: a local a render call passes or
+        # the magic comment declares is one, `f` in `render "fields", f: f` too.
+        guessed = source_locals.reject { |l| l.length <= 1 || l.match?(/\A[A-Z]/) || l.match?(/\Arender_/) }
+        all_locals = (Array(magic_locals) + render_locals + guessed).uniq
+          .reject { |l| l.start_with?("*") }
           .sort
 
         # Extract method calls only for confirmed locals
@@ -273,14 +277,10 @@ module RailsAiContext
         []
       end
 
-      # ActionView::Template::STRICT_LOCALS_REGEX as of Rails 8.0, held here so
-      # the static tier reads the comment the same way.
-      STRICT_LOCALS = /\#\s+locals:\s+\((.*?)\)(?=\s*-?%>|\s*$)/m
-
       # The names a strict locals comment declares; nil without one, [] for
       # `()`, which allows no locals at all.
       def self.extract_magic_comment_locals(source)
-        list = source[STRICT_LOCALS, 1]
+        list = source[ErbSource::STRICT_LOCALS, 1]
         return nil unless list
 
         result = RailsAiContext::AstCache.parse_string("def _(#{list}); end")
@@ -295,32 +295,42 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, nil, label: "extract_magic_comment_locals")
       end
 
+      # Names every view reads from its controller and request, in any template
+      # language, that Ruby cannot tell from a local at parse time:
+      # ActionView::Helpers::ControllerHelper's names (CONTROLLER_DELEGATES,
+      # controller, request, logger), plus local_assigns and render.
+      # Only a bare name Prism reads as a variable call is ever looked up
+      # here or in the lists built from it: a keyword, `self` or a name
+      # ending in `?` or `!` never is one.
+      VIEW_CONTEXT_NAMES = %w[
+        request_forgery_protection_token params session cookies response headers flash
+        action_name controller_name controller_path controller request logger local_assigns render
+      ].to_set.freeze
+
+      # The view helpers and Ruby methods an ERB tag opens with that are no local.
+      ERB_NON_LOCALS = (VIEW_CONTEXT_NAMES | %w[
+        partial content_for
+        form_for form_with form_tag fields_for button_to link_to
+        image_tag stylesheet_link_tag javascript_include_tag
+        csrf_meta_tags csp_meta_tag
+        content_tag tag concat raw html_safe j escape_javascript
+        t translate l localize pluralize truncate number_to_currency
+        number_with_delimiter number_to_percentage number_to_human
+        simple_format sanitize strip_tags highlight excerpt
+        time_ago_in_words distance_of_time_in_words
+        debug inspect to_s to_i to_f to_a to_h
+        each map select reject find collect detect
+        first last size length count
+        raise puts print p require require_relative
+        turbo_frame_tag turbo_stream_from turbo_stream
+        capture provide url_for polymorphic_path polymorphic_url
+        errors model_name
+      ]).freeze
+
       # Extract local variable references from ERB source.
       # Locals are variables NOT prefixed with @ and NOT known Ruby/Rails globals.
       private_class_method def self.extract_local_variable_references(source, helpers = Set.new, path = nil)
         locals = Set.new
-        # Known non-local identifiers to exclude
-        known_non_locals = Set.new(%w[
-          true false nil self yield render partial content_for
-          form_for form_with form_tag fields_for button_to link_to
-          image_tag stylesheet_link_tag javascript_include_tag
-          csrf_meta_tags csp_meta_tag action_name controller_name
-          content_tag tag concat raw html_safe j escape_javascript
-          t translate l localize pluralize truncate number_to_currency
-          number_with_delimiter number_to_percentage number_to_human
-          simple_format sanitize strip_tags highlight excerpt
-          time_ago_in_words distance_of_time_in_words
-          debug inspect to_s to_i to_f to_a to_h
-          each map select reject find collect detect any? all? none?
-          first last size length count empty? blank? present?
-          if else elsif unless case when end do begin rescue ensure
-          class module def return break next raise
-          puts print p require require_relative
-          turbo_frame_tag turbo_stream_from turbo_stream
-          capture provide request response params session flash cookies
-          current_page? url_for polymorphic_path polymorphic_url
-          new_record? persisted? errors model_name local_assigns
-        ])
 
         erb = path.nil? || path.end_with?(".erb")
         template_nodes(source, path).each do |node|
@@ -334,7 +344,7 @@ module RailsAiContext
             # `mark_read_notification_path(notification)` were listed as locals.
             node.body.each do |statement|
               name = leading_name(statement)
-              locals << name if name && !(known_non_locals.include?(name) || helpers.include?(name) || route_helper?(name))
+              locals << name if name && !(ERB_NON_LOCALS.include?(name) || helpers.include?(name) || route_helper?(name))
             end
           when Prism::CallNode
             key = local_assigns_key(node)
@@ -503,7 +513,7 @@ module RailsAiContext
       # A template's format as its name gives it; jbuilder's handler writes
       # json, its default format, when the name gives none.
       private_class_method def self.template_format(path)
-        RailsAiContext::ViewFile.format_of(path) || ("json" if path.end_with?(".jbuilder"))
+        RailsAiContext::ViewFile.format_of(path, view_locales) || ("json" if path.end_with?(".jbuilder"))
       end
 
       private_class_method def self.route_helper?(name)
@@ -512,7 +522,7 @@ module RailsAiContext
 
       # Names Ruby cannot tell from a method call at parse time that a jbuilder
       # template reads without defining them itself.
-      JBUILDER_NON_LOCALS = %w[json local_assigns params request controller current_page? render cache!].to_set.freeze
+      JBUILDER_NON_LOCALS = (VIEW_CONTEXT_NAMES | %w[json]).freeze
 
       # A jbuilder partial is Ruby throughout, so the ERB tag scan found none
       # of its locals: `invoice` in api/v1/invoices/_invoice.json.jbuilder.
@@ -719,11 +729,8 @@ module RailsAiContext
       # Find available partials for fuzzy matching in not_found_response.
       private_class_method def self.find_available_partials(views_dir, root)
         RailsAiContext::ViewFile.glob(root, views_dir, File.join("**", "_*")).select { |f| File.file?(f) && RailsAiContext::ViewFile.template?(f) }.map do |f|
-          relative = f.sub("#{views_dir}/", "")
-          # Strip underscore prefix and extension for display
-          parts = relative.split("/")
-          parts[-1] = parts[-1].delete_prefix("_").sub(/\..*\z/, "")
-          parts.join("/")
+          # Each by the name a render call gives it, which the lookup resolves.
+          Introspectors::RenderCalls.canonical_name(f.sub("#{views_dir}/", ""))
         end.uniq.sort.first(30)
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "find_available_partials")

@@ -14,7 +14,7 @@ module RailsAiContext
             type: "string",
             description: "Job class name or filename (e.g. 'SendWelcomeEmailJob', 'send_welcome_email'). Omit to list all jobs."
           },
-          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: names + queues. standard: names + queues + retries + what they call (default). full: everything including guards, broadcasts, schedules, and enqueuers.")
+          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: names + queues. standard: names + queues + retries + what they call (default). full: adds guards, broadcasts, side effects and schedules. Enqueuers come with job:\"Name\".")
         }
       )
 
@@ -150,10 +150,7 @@ module RailsAiContext
       # `retry:` shows in the worker's bracket, so this line carries only its own retry_on;
       # a retry block is named by its macro, its body stays on the worker's page.
       private_class_method def self.own_retries(worker)
-        Array(worker[:retries]).reject { |entry| entry.start_with?("sidekiq retry:") }.map do |entry|
-          macro = RailsAiContext::Introspectors::RetryPolicy::BLOCK_MACROS.find { |name| entry.start_with?("#{name} ") || entry == name.to_s }
-          macro ? "#{macro} (block)" : entry
-        end
+        Array(worker[:retry_labels] || worker[:retries]).reject { |entry| entry.start_with?("sidekiq retry:") }
       end
 
       # An empty answer still names the bases it left out, as every listing
@@ -188,10 +185,15 @@ module RailsAiContext
         return nil unless config.is_a?(Hash)
 
         queues = Array(config[:queues])
-        return nil if queues.empty?
+        return nil if queues.empty? && !config[:queues_computed]
 
-        line = "config/sidekiq.yml declares #{count_phrase(queues.size, "queue")}: #{queues.join(', ')}"
+        line = if queues.empty?
+          "config/sidekiq.yml sets its queues with ERB"
+        else
+          "config/sidekiq.yml declares #{count_phrase(queues.size, "queue")}: #{queues.join(', ')}"
+        end
         line += " (concurrency: #{config[:concurrency]})" if config[:concurrency]
+        line += "#{', and sets more with ERB' if queues.any?}, so the full queue list is not known from source" if config[:queues_computed]
         "#{line}."
       end
 
@@ -273,12 +275,16 @@ module RailsAiContext
         end
 
         file = File.join(root, relative)
-        return text_response("Job file too large to analyze.") if File.file?(file) && File.size(file) > max_file_size
+        if File.file?(file) && File.size(file) > max_file_size
+          return text_response("Job file too large: #{relative} (#{File.size(file)} bytes, max: #{max_file_size})")
+        end
 
-        source = safe_read(file)
-        return text_response("Could not read job file.") unless source
+        file_source = safe_read(file)
+        return text_response("Could not read job file.") unless file_source
 
-        line_count = source.lines.size
+        # A file can declare more than one job; each reads only its own class, as the introspector does.
+        source = Introspectors::DeclaredConstant.own_source(file_source, class_name)
+        line_count = Introspectors::DeclaredConstant.own_line_count(file_source, class_name) || file_source.lines.size
 
         lines = [ "# #{class_name}", "" ]
         lines << "**File:** `#{relative}` (#{count_phrase(line_count, "line")})"
@@ -394,17 +400,20 @@ module RailsAiContext
       private_class_method def self.format_job_listing_lines(jobs, root, detail)
         job_data = jobs.map do |job|
           relative = job[:file]
-          source = relative && safe_read(File.join(root, relative))
+          file_source = relative && safe_read(File.join(root, relative))
           class_name = job[:name]
+          source = file_source && Introspectors::DeclaredConstant.own_source(file_source, class_name)
 
           {
             file: relative,
             class_name: class_name,
-            line_count: source && (Introspectors::DeclaredConstant.own_line_count(source, class_name) || source.lines.size),
+            source: source,
+            line_count: file_source && (Introspectors::DeclaredConstant.own_line_count(file_source, class_name) || file_source.lines.size),
             queue: job[:queue].presence || (source && extract_queue(source)),
             # No ActiveJob or Sidekiq ancestry found, and the bracket says so.
             unknown_base: job[:unknown_base],
             retry_config: Array(job[:retries]),
+            retry_labels: Array(job[:retry_labels] || job[:retries]),
             entry_point: job[:entry_point],
             perform_sig: source ? extract_perform_signature(source, job) : job[:perform_signature],
             dependencies: source ? Introspectors::SourceCalls.calls(source, own: class_name) : []
@@ -433,7 +442,8 @@ module RailsAiContext
 
         when "standard"
           job_data.each do |j|
-            retry_label = j[:retry_config].any? ? " - #{j[:retry_config].first}" : ""
+            retries = j[:retry_labels].uniq
+            retry_label = retries.any? ? " - #{retries.join(", ")}" : ""
             deps_label = j[:dependencies].any? ? " → #{j[:dependencies].join(', ')}" : ""
             size_label = j[:line_count] ? " (#{count_phrase(j[:line_count], "line")})" : ""
             lines << "- **#{j[:class_name]}**#{queue_label(j)}#{size_label}#{retry_label}#{deps_label}"
@@ -449,8 +459,8 @@ module RailsAiContext
             lines << "- **Retries:** #{j[:retry_config].join('; ')}" if j[:retry_config].any?
             lines << "- **Calls:** #{j[:dependencies].join(', ')}" if j[:dependencies].any?
 
-            # Read source for additional detail
-            source = j[:file] && safe_read(File.join(root, j[:file]))
+            # The job's own source, read above, for additional detail
+            source = j[:source]
             if source
               guards = extract_guard_clauses(source, j)
               lines << "- **Guards:** #{guards.join('; ')}" if guards.any?

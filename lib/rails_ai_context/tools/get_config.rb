@@ -20,7 +20,7 @@ module RailsAiContext
         end
 
         def on?(config = RailsAiContext.configuration)
-          !config.skip_tools.include?(tool_name)
+          !config.skipped_tool_names.include?(tool_name)
         end
 
         # On, and rails_get_config is the gem's own tool, with no custom one in its place.
@@ -138,11 +138,24 @@ module RailsAiContext
 
         asked = section_named(section.nil? ? "app" : section)
         return error_response("`section` does not take '#{echo_input(section)}'. It takes: #{on}.") unless asked
-        return error_response(section.nil? ? section_required_message : "#{asked.off_message} The sections that are on: #{on}.") unless asked.on?
+
+        refusal = off_refusal(section)
+        return error_response(refusal) if refusal
 
         given = { detail: detail, category: category, offset: offset, limit: limit, environment: environment, locale: locale }.compact
-        response = asked.app? ? app_section : render(asked, given)
+        # A rendered section answers as a composed tool, which leaves its Partial answer lines to this one.
+        response = asked.app? ? app_section : append_note(render(asked, given), partial_section_banner)
         append_note(response, unread_note(asked.name, given.keys - asked.params))
+      end
+
+      # The refusal of a call whose section (nil for none, which asks for `app`) the settings turn off, or nil.
+      # The workspace router gives it too, before the app's own server starts, so both say the same.
+      def self.off_refusal(section, config = RailsAiContext.configuration)
+        asked = section_named(section.nil? ? "app" : section)
+        return nil if asked.nil? || asked.on?(config)
+        return section_required_message(config) if section.nil?
+
+        "#{asked.off_message} The sections that are on: #{sections_on(config).map(&:name).join(', ')}."
       end
 
       # A retired name's answer: its section's, ending with the call to make
@@ -173,12 +186,12 @@ module RailsAiContext
 
       # The renderer answers as a tool another tool called, so an answered call is recorded here.
       private_class_method def self.render(section, given)
-        section.renderer.call(**given.slice(*section.params)).tap { |response| record_call(response_text(response)) unless response.error? }
+        section.renderer.call(**given.slice(*section.params)).tap { |response| record_call unless response.error? }
       end
 
-      private_class_method def self.section_required_message
+      private_class_method def self.section_required_message(config)
         "`section` is required in this app: skip_tools lists rails_get_config, which turns the default `app` section off. " \
-          "It takes: #{sections_on.map(&:name).join(', ')}."
+          "It takes: #{sections_on(config).map(&:name).join(', ')}."
       end
 
       # Only a detail the caller sent is normalized, so a section that does
@@ -218,7 +231,7 @@ module RailsAiContext
           assets = detect_assets_stack
           lines << "- **Assets:** #{assets}" if assets
 
-          # Action Cable - uses Rails config API with YAML fallback
+          # Action Cable - the cable config Action Cable's server loaded
           cable = detect_action_cable
           lines << "- **Action Cable:** #{cable}" if cable
 
@@ -226,17 +239,17 @@ module RailsAiContext
           storage = detect_active_storage
           lines << "- **Active Storage:** #{storage}" if storage
 
-          # Action Mailer delivery method
-          mailer_delivery = detect_mailer_delivery
-          lines << "- **Mailer delivery:** #{mailer_delivery}" if mailer_delivery
+          # Action Mailer: the introspector's one reading, the delivery
+          # method on its own line and the rest after it.
+          mailer = data[:mailer].is_a?(Hash) ? data[:mailer] : {}
+          lines << "- **Mailer delivery:** #{mailer[:delivery_method]}" if mailer[:delivery_method]
 
           lines << "- **Cache store:** #{data[:cache_store]}" if data[:cache_store]
           lines << "- **Session store:** #{data[:session_store]}" if data[:session_store]
           lines << "- **Timezone:** #{data[:timezone]}" if data[:timezone]
           lines << "- **Queue adapter:** #{data[:queue_adapter]}" if data[:queue_adapter]
-          if data[:mailer].is_a?(Hash) && data[:mailer].any?
-            lines << "- **Mailer config:** #{data[:mailer].map { |k, v| "#{k}: #{v}" }.join(', ')}"
-          end
+          mailer_rest = mailer.except(:delivery_method)
+          lines << "- **Mailer config:** #{mailer_rest.map { |k, v| "#{k}: #{v}" }.join(', ')}" if mailer_rest.any?
 
           lines.concat(middleware_lines(data[:middleware_stack]))
           lines.concat(rackup_lines)
@@ -284,16 +297,18 @@ module RailsAiContext
         excluded = RailsAiContext.configuration.excluded_middleware
         stacked = stack.reject { |m| excluded.include?(m) || DEV_MIDDLEWARE.include?(m) }
         owned = owned_middleware
-        return [] if stacked.empty? && owned.empty?
+        return [] if stacked.empty? && owned.to_h.empty?
 
         lines = [ "", "## Custom Middleware" ]
-        if owned.any?
+        if owned.nil?
+          lines << "- Not checked which of these the app owns: the middleware introspector did not answer"
+        elsif owned.any?
           owned.each { |name, file| lines << "- `#{name}` (#{file})" }
         else
           lines << "- No custom middleware in app/middleware/ or lib/middleware/"
         end
 
-        added = stacked.reject { |m| owned.key?(m) }
+        added = stacked.reject { |m| owned.to_h.key?(m) }
         if added.any?
           lines << "### Added to the stack"
           added.each { |m| lines << "- `#{m}`" }
@@ -325,9 +340,13 @@ module RailsAiContext
         lines
       end
 
-      # What the middleware introspector found the app owns, by class name.
+      # What the middleware introspector found the app owns, by class name; nil
+      # when it did not answer (off in the preset, failed), so nothing was checked.
       private_class_method def self.owned_middleware
-        Array(Payload.section(cached_context, :middleware)&.dig(:custom_middleware))
+        section = Payload.section(cached_context, :middleware)
+        return nil unless section
+
+        Array(section[:custom_middleware])
           .to_h { |entry| [ entry[:class_name], entry[:file] ] }
           .compact
       end
@@ -458,19 +477,8 @@ module RailsAiContext
       private_class_method def self.detect_active_storage
         return nil unless defined?(ActiveStorage)
 
-        service_name = Rails.application.config.active_storage.service rescue nil
-        return nil unless service_name
-
-        service_name.to_s
-      rescue StandardError
-        nil
-      end
-
-      private_class_method def self.detect_mailer_delivery
-        method = Rails.application.config.action_mailer.delivery_method rescue nil
-        return nil unless method
-
-        method.to_s
+        service_name = Rails.application.config.active_storage.service
+        service_name.to_s if service_name
       rescue StandardError
         nil
       end

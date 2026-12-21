@@ -27,8 +27,13 @@ module RailsAiContext
       # no reader is following either.
       MAX_DEPTH = 8
 
-      # Application*, Base* or *Base[Worker|Job|Service]; Base mid-name is a word (TimeBasedJob).
-      ABSTRACT_BASE_NAME = /\A(?:Application\w*|Base\w*|\w+Base(?:Worker|Job|Service)?)\z/
+      # Application*, Base* or *Base[Worker|Job|Service]; Base mid-name is a word (TimeBasedJob), and so
+      # is Base up front (BasketSyncJob).
+      ABSTRACT_BASE_NAME = /\A(?:Application\w*|Base(?:[A-Z\d_]\w*)?|\w+Base(?:Worker|Job|Service)?)\z/
+
+      # Rails' shape for a layer's base: Application and one word (ApplicationJob, ApplicationService).
+      # ApplicationSubmittedJob is the work, not the base of it.
+      APPLICATION_BASE_NAME = /\AApplication(?:[A-Z][a-z\d]*)?\z/
 
       module_function
 
@@ -54,12 +59,15 @@ module RailsAiContext
 
         declarations.each do |candidate|
           parent = candidate.superclass
-          next if parent.nil? || seen.include?(parent)
+          next if parent.nil? || lookup.nil?
 
-          parent_source = lookup&.call(parent)
-          next if parent_source.nil?
+          # The parent as Ruby resolves it: `module Shop; class Checkout < BaseService` tries Shop::BaseService first.
+          resolved, parent_source = resolve_in_scope(candidate.name, parent, nesting: candidate.nesting) do |name|
+            (text = lookup.call(name)) && [ name, text ]
+          end
+          next if resolved.nil? || seen.include?(resolved)
 
-          rest = to(parent_source, bases: bases, lookup: lookup, seen: seen + [ parent ], path_name: parent)
+          rest = to(parent_source, bases: bases, lookup: lookup, seen: seen + [ resolved ], path_name: resolved)
           return [ Link.new(name: candidate.name, superclass: parent, source: source) ] + rest if rest.any?
         end
 
@@ -77,12 +85,12 @@ module RailsAiContext
       end
 
       # Needs both the name and a subclass: an unsubclassed Base is called directly, and a
-      # subclassed service is still a service. Rails' Application* bases count either way.
+      # subclassed service is still a service. Rails' Application<Layer> bases count either way.
       def abstract_base?(name, inherited:)
         segment = name.to_s.split("::").last.to_s
         return false unless ABSTRACT_BASE_NAME.match?(segment)
 
-        inherited || segment.start_with?("Application")
+        inherited || APPLICATION_BASE_NAME.match?(segment)
       end
 
       # The name half alone, for a caller with no inheritance to check (a directory glob).

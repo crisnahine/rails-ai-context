@@ -25,7 +25,8 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
     end
 
     context "missing foreign key indexes" do
-      def missing_for(schema_source, models = {})
+      # section stands in for the booted models section of the run.
+      def missing_for(schema_source, models = {}, section: nil)
         Dir.mktmpdir do |dir|
           FileUtils.mkdir_p(File.join(dir, "db"))
           File.write(File.join(dir, "db", "schema.rb"), schema_source)
@@ -35,7 +36,9 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
             FileUtils.mkdir_p(File.dirname(path))
             File.write(path, source)
           end
-          described_class.new(RailsAiContext::StaticApp.new(dir)).call[:missing_fk_indexes]
+          introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
+          introspector.context = { models: section } if section
+          introspector.call[:missing_fk_indexes]
         end
       end
 
@@ -57,6 +60,8 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
             t.integer "author_id"
             t.index [ "author_id" ]
           end
+
+          add_foreign_key "posts", "authors"
         RUBY
 
         expect(missing).to be_empty
@@ -86,6 +91,9 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
             t.index [ "author_id", "blog_id" ]
             t.index [ "blog_id" ]
           end
+
+          add_foreign_key "posts", "authors"
+          add_foreign_key "posts", "blogs"
         RUBY
 
         expect(missing).to be_empty
@@ -179,14 +187,17 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
             t.references "author"
             t.belongs_to "editor"
           end
+
+          add_foreign_key "posts", "authors"
+          add_foreign_key "posts", "users", column: "editor_id"
         RUBY
 
         expect(missing).to be_empty
       end
 
-      # On an app with uuid primary keys, a string `stripe_customer_id` and an
-      # integer `partner_app_id` cannot reference any row in the database.
-      it "leaves an external id alone when no table has a key of that type" do
+      # A string `stripe_customer_id` and an integer `partner_app_id` are ids
+      # of other systems: no foreign key or association names them.
+      it "leaves an external id alone when nothing declares it" do
         missing = missing_for(<<~RUBY)
           create_table "users", id: :uuid do |t|
             t.string "stripe_customer_id"
@@ -232,59 +243,45 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
       end
 
       it "reports the column a has_many names from the other side" do
-        Dir.mktmpdir do |dir|
-          FileUtils.mkdir_p(File.join(dir, "app", "models"))
-          FileUtils.mkdir_p(File.join(dir, "db"))
-          File.write(File.join(dir, "app", "models", "user.rb"), <<~RUBY)
-            class User < ApplicationRecord
-              has_many :posts
-              has_one :profile, foreign_key: "owner_id"
-            end
-          RUBY
-          File.write(File.join(dir, "app", "models", "post.rb"), "class Post < ApplicationRecord\nend\n")
-          File.write(File.join(dir, "app", "models", "profile.rb"), "class Profile < ApplicationRecord\nend\n")
-          File.write(File.join(dir, "db", "schema.rb"), <<~RUBY)
-            create_table "users" do |t|
-            end
+        models = {
+          "user.rb" => "class User < ApplicationRecord\n  has_many :posts\n  has_one :profile, foreign_key: \"owner_id\"\nend\n",
+          "post.rb" => "class Post < ApplicationRecord\nend\n",
+          "profile.rb" => "class Profile < ApplicationRecord\nend\n"
+        }
+        missing = missing_for(<<~RUBY, models)
+          create_table "users" do |t|
+          end
 
-            create_table "posts" do |t|
-              t.bigint "user_id"
-              t.bigint "external_id"
-            end
+          create_table "posts" do |t|
+            t.bigint "user_id"
+            t.bigint "external_id"
+          end
 
-            create_table "profiles" do |t|
-              t.bigint "owner_id"
-            end
-          RUBY
+          create_table "profiles" do |t|
+            t.bigint "owner_id"
+          end
+        RUBY
 
-          missing = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:missing_fk_indexes]
-
-          expect(missing.map { |m| [ m[:table], m[:column] ] })
-            .to contain_exactly([ "posts", "user_id" ], [ "profiles", "owner_id" ])
-        end
+        expect(missing.map { |m| [ m[:table], m[:column] ] })
+          .to contain_exactly([ "posts", "user_id" ], [ "profiles", "owner_id" ])
       end
 
       # Rails singularizes only a collection's name: has_one :shop_settings is ShopSettings.
       it "reports the column a has_one with a plural name reads on its model's table" do
-        Dir.mktmpdir do |dir|
-          FileUtils.mkdir_p(File.join(dir, "app", "models"))
-          FileUtils.mkdir_p(File.join(dir, "db"))
-          File.write(File.join(dir, "app", "models", "shop.rb"), "class Shop < ApplicationRecord\n  has_one :shop_settings\nend\n")
-          File.write(File.join(dir, "app", "models", "shop_settings.rb"),
-                     "class ShopSettings < ApplicationRecord\n  self.table_name = \"preferences\"\nend\n")
-          File.write(File.join(dir, "db", "schema.rb"), <<~RUBY)
-            create_table "shops" do |t|
-            end
+        models = {
+          "shop.rb" => "class Shop < ApplicationRecord\n  has_one :shop_settings\nend\n",
+          "shop_settings.rb" => "class ShopSettings < ApplicationRecord\n  self.table_name = \"preferences\"\nend\n"
+        }
+        missing = missing_for(<<~RUBY, models)
+          create_table "shops" do |t|
+          end
 
-            create_table "preferences" do |t|
-              t.bigint "shop_id"
-            end
-          RUBY
+          create_table "preferences" do |t|
+            t.bigint "shop_id"
+          end
+        RUBY
 
-          missing = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:missing_fk_indexes]
-
-          expect(missing.map { |m| [ m[:table], m[:column] ] }).to contain_exactly([ "preferences", "shop_id" ])
-        end
+        expect(missing.map { |m| [ m[:table], m[:column] ] }).to contain_exactly([ "preferences", "shop_id" ])
       end
 
       # marketplace_transactions keeps the marketplace's own charge_id and
@@ -442,15 +439,13 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
         end
 
         def booted_missing_for(schema_source, models, section)
-          Dir.mktmpdir do |dir|
-            FileUtils.mkdir_p(File.join(dir, "db"))
-            File.write(File.join(dir, "db", "schema.rb"), schema_source)
-            FileUtils.mkdir_p(File.join(dir, "app", "models"))
-            models.each { |file, source| File.write(File.join(dir, "app", "models", file), source) }
-            introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
-            introspector.context = { models: section }
-            introspector.call[:missing_fk_indexes]
-          end
+          missing_for(schema_source, models, section: section)
+        end
+
+        it "takes a nested model path on the booted tier too" do
+          models = post.merge("audit/entry.rb" => "module Audit\n  class Entry < ApplicationRecord\n  end\nend\n")
+
+          expect(booted_missing_for(versions, models, reflected)).to eq(missing_for(versions, models))
         end
 
         it "is reported without its index, the same on both tiers" do
@@ -856,6 +851,27 @@ RSpec.describe RailsAiContext::Introspectors::PerformanceIntrospector do
             end
             create_table "posts" do |t|
               t.integer "user_id"
+            end
+          RUBY
+
+          expect(described_class.new(RailsAiContext::StaticApp.new(dir)).call[:missing_counter_cache]).to eq([])
+        end
+      end
+
+      # `has_many owner_name` classifies to OwnerName, which this app happens to
+      # have, so the row named a model the association may never point at.
+      it "writes no row for a has_many whose name it cannot read" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "app", "models"))
+          FileUtils.mkdir_p(File.join(dir, "db"))
+          File.write(File.join(dir, "app", "models", "account.rb"), "class Account < ApplicationRecord\n  has_many owner_name\nend\n")
+          File.write(File.join(dir, "app", "models", "owner_name.rb"), "class OwnerName < ApplicationRecord\n  belongs_to :account\nend\n")
+          File.write(File.join(dir, "db", "schema.rb"), <<~RUBY)
+            create_table "accounts" do |t|
+              t.integer "owner_name_count"
+            end
+            create_table "owner_names" do |t|
+              t.bigint "account_id"
             end
           RUBY
 
@@ -1320,7 +1336,7 @@ end
 
     it "names a namespaced model's Model.all by the constant the controller reaches" do
       Dir.mktmpdir do |dir|
-        {
+        write_files(dir, {
           "app/models/admin/post.rb" => "module Admin\n  class Post < ApplicationRecord\n  end\nend\n",
           "app/models/comment.rb" => "class Comment < ApplicationRecord\nend\n",
           "app/controllers/admin/posts_controller.rb" =>
@@ -1328,10 +1344,7 @@ end
             "      @posts = Admin::Post.all\n      @comments = Comment.all\n      @drafts = Post.all\n    end\n  end\nend\n",
           "app/controllers/reports_controller.rb" =>
             "class ReportsController < ApplicationController\n  def index\n    @posts = Post.all\n  end\nend\n"
-        }.each do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), source)
-        end
+        })
 
         findings = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:model_all_in_controllers]
 
@@ -1346,15 +1359,12 @@ end
 
     it "does not flag a Model.all that a comment or a string only names" do
       Dir.mktmpdir do |dir|
-        {
+        write_files(dir, {
           "app/models/post.rb" => "class Post < ApplicationRecord\nend\n",
           "app/controllers/posts_controller.rb" =>
             "class PostsController < ApplicationController\n  def index\n    # Post.all is too slow\n" \
             "    @posts = Post.limit(5)\n    flash[:notice] = \"Post.all was replaced\"\n  end\nend\n"
-        }.each do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), source)
-        end
+        })
 
         expect(described_class.new(RailsAiContext::StaticApp.new(dir)).call[:model_all_in_controllers]).to be_empty
       end
@@ -1362,7 +1372,7 @@ end
 
     it "reads every model the app loads, whatever its superclass is written as" do
       Dir.mktmpdir do |dir|
-        {
+        write_files(dir, {
           "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
           "app/models/animals_record.rb" => "class AnimalsRecord < ApplicationRecord\n  self.abstract_class = true\nend\n",
           "app/models/dog.rb" => "class Dog < AnimalsRecord\n  has_many :toys\nend\n",
@@ -1393,10 +1403,7 @@ end
           "app/controllers/dogs_controller.rb" =>
             "class DogsController < ApplicationController\n  def index\n    @dogs = Dog.all\n    @posts = Post.all\n" \
             "    @users = User.all\n    @admins = Admin.all\n  end\nend\n"
-        }.each do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), source)
-        end
+        })
 
         result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
 
@@ -1407,7 +1414,7 @@ end
 
     it "resolves Model.all through the controller's lexical nesting" do
       Dir.mktmpdir do |dir|
-        {
+        write_files(dir, {
           "app/models/post.rb" => "class Post < ApplicationRecord\nend\n",
           "app/models/admin/post.rb" => "class Admin::Post < ApplicationRecord\nend\n",
           "app/controllers/admin/posts_controller.rb" =>
@@ -1416,10 +1423,7 @@ end
             "module Admin\n  class DraftsController < ApplicationController\n    def index\n      @posts = Post.all\n    end\n  end\nend\n",
           "app/controllers/admin/rooted_controller.rb" =>
             "module Admin\n  class RootedController < ::ApplicationController\n    def index\n      @posts = Post.all\n    end\n  end\nend\n"
-        }.each do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), source)
-        end
+        })
 
         findings = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:model_all_in_controllers]
 
@@ -1433,17 +1437,28 @@ end
 
     it "reports no Model.all where a nearer class that is not a model takes the name" do
       Dir.mktmpdir do |dir|
-        {
+        write_files(dir, {
           "app/models/post.rb" => "class Post < ApplicationRecord\nend\n",
           "app/services/shop/post.rb" => "module Shop\n  class Post\n  end\nend\n",
           "app/controllers/shop/posts_controller.rb" =>
             "module Shop\n  class PostsController < ApplicationController\n    def index\n      @posts = Post.all\n    end\n  end\nend\n"
-        }.each do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), source)
-        end
+        })
 
         expect(described_class.new(RailsAiContext::StaticApp.new(dir)).call[:model_all_in_controllers]).to be_empty
+      end
+    end
+
+    it "lets a failure while scanning a controller for Model.all raise" do
+      Dir.mktmpdir do |dir|
+        write_files(dir, {
+          "app/models/post.rb" => "class Post < ApplicationRecord\nend\n",
+          "app/controllers/posts_controller.rb" =>
+            "class PostsController < ApplicationController\n  def index\n    @posts = Post.all\n  end\nend\n"
+        })
+        introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
+        allow(introspector).to receive(:controller_nesting).and_raise(ArgumentError, "broken nesting")
+
+        expect { introspector.call }.to raise_error(ArgumentError, "broken nesting")
       end
     end
 
@@ -1672,7 +1687,9 @@ end
             end
           end
         RUBY
-        File.write(fixture_view, <<~ERB)
+        # Named after the private method, so the scan reaches this view only
+        # if it takes load_posts for an action.
+        File.write(File.join(views_dir, "load_posts.html.erb"), <<~ERB)
           <% @posts.each do |post| %>
             <p><%= post.comments.count %></p>
           <% end %>
@@ -1846,7 +1863,7 @@ end
           "User" => { associations: [ { name: "posts", type: "has_many" } ] }
         }
 
-        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models).call
+        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models, locales: nil).call
 
         expect(risks.to_h { |r| [ r[:action], r[:risk] ] }).to eq("index" => "low", "show" => "low", "edit" => "high")
       end
@@ -1876,7 +1893,7 @@ end
           "User" => { associations: [ { name: "posts", type: "has_many" } ] }
         }
 
-        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models).call
+        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models, locales: nil).call
 
         expect(risks.to_h { |r| [ r[:action], r[:risk] ] }).to eq("index" => "medium", "show" => "medium", "edit" => "medium", "feed" => "low")
       end
@@ -1912,7 +1929,7 @@ end
           "User" => { associations: [] }
         }
 
-        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models).call
+        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models, locales: nil).call
 
         expect(risks.map { |r| r.values_at(:model, :association, :action, :view, :risk) }).to contain_exactly(
           [ "Post", "user", "index", "posts/index.html.erb", "high" ],
@@ -1940,7 +1957,7 @@ end
         File.write(File.join(dir, "app/views/admin/comments/_comment.html.erb"), "<%= comment.post.title %>\n") if admin_partial
         models = { "Comment" => { associations: [ { name: "user", type: "belongs_to" }, { name: "post", type: "belongs_to" } ] } }
 
-        RailsAiContext::Introspectors::NPlusOneScan.new(dir, models).call.map { |r| r.values_at(:association, :view) }
+        RailsAiContext::Introspectors::NPlusOneScan.new(dir, models, locales: nil).call.map { |r| r.values_at(:association, :view) }
       end
     end
 
@@ -1980,7 +1997,7 @@ end
         end
         models = { "Post" => { associations: [ { name: "user", type: "belongs_to" } ], scopes: [ { name: "recent", body: "preload :user" } ] } }
 
-        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models).call
+        risks = RailsAiContext::Introspectors::NPlusOneScan.new(dir, models, locales: nil).call
 
         expect(risks.to_h { |r| [ r[:action], r[:risk] ] }).to eq("index" => "low", "feed" => "low")
       end
@@ -2000,7 +2017,7 @@ end
         models = { "Post" => { associations: [ { name: "user", type: "belongs_to" } ] } }
 
         RailsAiContext::AstCache.clear
-        expect(RailsAiContext::Introspectors::NPlusOneScan.new(dir, models).call.size).to eq(actions.size)
+        expect(RailsAiContext::Introspectors::NPlusOneScan.new(dir, models, locales: nil).call.size).to eq(actions.size)
         RailsAiContext::AstCache.size
       end
     end
@@ -2179,6 +2196,22 @@ end
     end
   end
 
+  describe "#detect_missing_fk_indexes" do
+    it "writes an add_index suggestion that is valid Ruby for a table or column with an odd name" do
+      Dir.mktmpdir do |dir|
+        introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
+        introspector.context = { models: {} }
+        tables = { 'q"t' => { columns: [ { name: "mt_id" } ], indexes: [] }, "my-table" => { columns: [ { name: "ref_id" }, { name: "owner_type" }, { name: "owner_id" } ], indexes: [] } }
+
+        keys = [ { from: 'q"t', column: "mt_id" }, { from: "my-table", column: "ref_id" }, { from: "my-table", column: "owner_id" } ]
+        suggestions = introspector.send(:detect_missing_fk_indexes, tables, [], keys).map { |finding| finding[:suggestion] }
+
+        expect(suggestions).to include('add_index :"q\\"t", :mt_id', 'add_index :"my-table", :ref_id', 'add_index :"my-table", [:owner_type, :owner_id]')
+        suggestions.each { |code| expect { RubyVM::InstructionSequence.compile(code) }.not_to raise_error }
+      end
+    end
+  end
+
   # Each database's dump holds its own tables; a database whose tables were not read is named.
   describe "an app with more than one database" do
     let(:database_yml) do
@@ -2208,31 +2241,13 @@ end
       YAML
     end
 
-    it "writes an add_index suggestion that is valid Ruby for a table or column with an odd name" do
-      Dir.mktmpdir do |dir|
-        introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
-        introspector.context = { models: {} }
-        tables = { 'q"t' => { columns: [ { name: "mt_id" } ], indexes: [] }, "my-table" => { columns: [ { name: "ref_id" }, { name: "owner_type" }, { name: "owner_id" } ], indexes: [] } }
-
-        keys = [ { from: 'q"t', column: "mt_id" }, { from: "my-table", column: "ref_id" }, { from: "my-table", column: "owner_id" } ]
-        suggestions = introspector.send(:detect_missing_fk_indexes, tables, [], keys).map { |finding| finding[:suggestion] }
-
-        expect(suggestions).to include('add_index :"q\\"t", :mt_id', 'add_index :"my-table", :ref_id', 'add_index :"my-table", [:owner_type, :owner_id]')
-        suggestions.each { |code| expect { RubyVM::InstructionSequence.compile(code) }.not_to raise_error }
-      end
-    end
-
     it "checks each database's tables and names the ones it did not read" do
       Dir.mktmpdir do |dir|
-        { "config/database.yml" => database_yml,
+        write_files(dir, { "config/database.yml" => database_yml,
           "app/models/user.rb" => "class User < ApplicationRecord\n  has_many :page_views\nend\n",
           "app/models/page_view.rb" => "class PageView < ApplicationRecord\nend\n",
           "db/schema.rb" => "ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table \"users\" do |t|\n  end\nend\n",
-          "db/analytics_schema.rb" => "ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table \"page_views\" do |t|\n    t.bigint \"user_id\"\n  end\nend\n" }
-          .each do |path, content|
-            FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-            File.write(File.join(dir, path), content)
-          end
+          "db/analytics_schema.rb" => "ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table \"page_views\" do |t|\n    t.bigint \"user_id\"\n  end\nend\n" })
 
         result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
 
@@ -2256,16 +2271,12 @@ end
     def result_for(adapter, server: nil)
       allow(RailsAiContext::DatabaseFamily).to receive(:established_mysql_server).and_return(server)
       Dir.mktmpdir do |dir|
-        { "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: #{adapter}\n  database: app\n",
+        write_files(dir, { "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: #{adapter}\n  database: app\n",
           "app/models/post.rb" => "class Post < ApplicationRecord\nend\n",
           "db/migrate/20240101000000_create_posts.rb" =>
             "class CreatePosts < ActiveRecord::Migration[8.0]\n  def change\n    create_table :users\n    create_table :posts do |t|\n      t.bigint :user_id\n" \
             "      t.bigint :editor_id\n    end\n    add_foreign_key :posts, :users, name: \"fk_a\"\n    " \
-            "add_foreign_key :posts, :users, column: :editor_id, name: \"fkb\"\n    remove_foreign_key :posts, :users\n  end\nend\n" }
-          .each do |path, content|
-            FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-            File.write(File.join(dir, path), content)
-          end
+            "add_foreign_key :posts, :users, column: :editor_id, name: \"fkb\"\n    remove_foreign_key :posts, :users\n  end\nend\n" })
         described_class.new(RailsAiContext::StaticApp.new(dir)).call
       end
     end

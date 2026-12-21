@@ -7,8 +7,8 @@ module RailsAiContext
     EVENT_PREFIX = "rails_ai_context"
 
     # Metadata-only fields forwarded to ActiveSupport::Notifications. We
-    # deliberately exclude `tool_arguments`, `params`, `arguments`, and
-    # `request` because the MCP SDK includes raw tool inputs in those keys.
+    # deliberately exclude `tool_arguments` because the MCP SDK puts the raw
+    # tool inputs there (no supported SDK version uses any other key for them).
     # e.g. `rails_query(sql: "SELECT password_digest...")`, `rails_search_code(pattern: "sk_live_...")`,
     # `rails_read_logs(search: "api_key=xyz")`. Forwarding them unredacted
     # would leak the request-side data that each tool's response-side
@@ -56,7 +56,6 @@ module RailsAiContext
         # User opted in: include arguments verbatim. They take on the
         # redaction obligation for anything downstream consumers log.
         payload[:tool_arguments] = data[:tool_arguments] if data.key?(:tool_arguments)
-        payload[:arguments]      = data[:arguments]      if data.key?(:arguments)
       end
 
       payload

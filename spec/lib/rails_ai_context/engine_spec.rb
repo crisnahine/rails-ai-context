@@ -2,6 +2,7 @@
 
 require "spec_helper"
 require "open3"
+require "rake"
 
 RSpec.describe RailsAiContext::Engine do
   describe "class hierarchy" do
@@ -109,17 +110,26 @@ RSpec.describe RailsAiContext::Engine do
     end
   end
 
+  # Every engine responds to rake_tasks and generators; what counts is what
+  # its blocks load when the host app runs them.
   describe "rake tasks" do
-    it "has a rake_tasks block registered" do
-      # The engine should have registered a rake_tasks block
-      # We verify by checking the initializer infrastructure exists
-      expect(described_class).to respond_to(:rake_tasks)
+    it "loads the ai tasks when the app loads its tasks" do
+      previous_application = Rake.application
+      Rake.application = Rake::Application.new
+
+      described_class.instance.send(:run_tasks_blocks, Rails.application)
+
+      expect(Rake::Task.task_defined?("ai:context")).to be(true)
+    ensure
+      Rake.application = previous_application
     end
   end
 
   describe "generators" do
-    it "has a generators block registered" do
-      expect(described_class).to respond_to(:generators)
+    it "loads the install generator when the app loads its generators" do
+      expect(described_class).to receive(:require_relative).with(a_string_ending_with("install/install_generator"))
+
+      described_class.instance.send(:run_generators_blocks, Rails.application)
     end
   end
 

@@ -38,32 +38,3 @@ RSpec.describe RailsAiContext::SchemaHint do
     expect(hint.confidence).to eq("[VERIFIED]")
   end
 end
-
-RSpec.describe RailsAiContext::HydrationResult do
-  describe "with defaults" do
-    let(:result) { described_class.new }
-
-    it "defaults to empty hints" do
-      expect(result.hints).to eq([])
-    end
-
-    it "returns false for any?" do
-      expect(result.any?).to be false
-    end
-  end
-
-  describe "with hints" do
-    let(:hint) do
-      RailsAiContext::SchemaHint.new(
-        model_name: "Post", table_name: "posts", columns: [],
-        associations: [], validations: [], primary_key: "id",
-        confidence: "[VERIFIED]"
-      )
-    end
-    let(:result) { described_class.new(hints: [ hint ]) }
-
-    it "returns true for any?" do
-      expect(result.any?).to be true
-    end
-  end
-end

@@ -5,30 +5,14 @@ module RailsAiContext
     class GetEnvConfig < BaseTool
       tool_name "rails_get_env_config"
       section_renderer!
-      description "Get per-environment configuration from config/environments/*.rb: notable toggles (force_ssl, eager_load, caching, log level, queue adapter, mailer delivery) and every config key each environment sets, " \
-        "plus the keys config/application.rb sets for every environment (config.x included) and the keys each config_for YAML file gives. " \
-        "Use when: comparing development vs production behavior, debugging env-specific bugs, or checking what a custom environment changes. " \
-        "Filter with environment:\"production\". Omit for all environments. " \
-        "For environment variables and ENV[] usage, use rails_get_config(section:\"env\") instead."
 
       input_schema(
         properties: {
-          environment: {
-            type: "string",
-            description: "Show only this environment (e.g. \"production\"). Default: all environments."
-          },
-          offset: {
-            type: "integer",
-            description: "Skip this many config keys per environment for pagination. Default: 0."
-          },
-          limit: {
-            type: "integer",
-            description: "Max config keys to list per environment. Default: 50."
-          }
+          environment: { type: "string" },
+          offset: { type: "integer" },
+          limit: { type: "integer" }
         }
       )
-
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
       def self.call(environment: nil, offset: 0, limit: nil, server_context: nil)
         fetch_section(:env_config, subject: "Environment config introspection") do |envs|

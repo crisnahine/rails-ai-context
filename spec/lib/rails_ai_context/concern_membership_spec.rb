@@ -31,7 +31,7 @@ RSpec.describe RailsAiContext::ConcernMembership do
     end
   end
 
-  describe ".included_modules and .mixins_with_modules" do
+  describe ".included_modules" do
     let(:modules) do
       root = RailsAiContext::AstCache.parse_string(<<~RUBY).value
         class Payment
@@ -51,14 +51,6 @@ RSpec.describe RailsAiContext::ConcernMembership do
       ]
 
       expect(described_class.included_modules(mixins, "Payment", [ "Payment" ], modules)).to contain_exactly("Payment::A", "Payment::Trackable")
-    end
-
-    it "hands on a mixin whose in-file namesake is defined below the include" do
-      root = RailsAiContext::AstCache.parse_string("class Project\n  include Hierarchy\nend\n\nmodule Hierarchy\nend\n").value
-      modules = RailsAiContext::Introspectors::DeclaredConstant.module_nodes(root)
-      mixins = [ { name: "Hierarchy", owner: [ "Project" ], ancestor: true, location: 2 } ]
-
-      expect(described_class.mixins_with_modules(mixins, "Project", [ "Project" ], modules).map { |m| m[:name] }).to eq([ "Hierarchy" ])
     end
 
     it "takes no module the file defines below the include as the one included" do
@@ -86,7 +78,6 @@ RSpec.describe RailsAiContext::ConcernMembership do
       mixins = [ { name: "Tracked", owner: [ "A" ], ancestor: true, location: 3 }, { name: "A", owner: [ "Payment" ], ancestor: true, location: 8 } ]
 
       expect(described_class.included_modules(mixins, "Payment", [ "Payment" ], modules)).to eq([ "A" ])
-      expect(described_class.mixins_with_modules(mixins, "Payment", [ "Payment" ], modules).map { |m| m[:name] }).to eq([ "Tracked" ])
     end
 
     it "reads a module two includes bring in against the earlier of them" do
@@ -101,16 +92,6 @@ RSpec.describe RailsAiContext::ConcernMembership do
       [ mixins, mixins.reverse ].each do |order|
         expect(described_class.included_lines(order, "Post", [ "Post" ], modules)).to eq("A" => 18, "B" => 11, "C" => 11)
       end
-    end
-
-    it "hands on only the mixins the file does not define" do
-      mixins = [
-        { name: "A", owner: [ "Payment" ], nesting: [ "Payment" ], ancestor: true, location: 9 },
-        { name: "Trackable", owner: [ "Payment", "A" ], nesting: [ "Payment::A", "Payment" ], ancestor: true, location: 9 },
-        { name: "Auditable", owner: [ "Payment", "A" ], nesting: [ "Payment::A", "Payment" ], ancestor: true, location: 9 }
-      ]
-
-      expect(described_class.mixins_with_modules(mixins, "Payment", [ "Payment" ], modules).map { |m| m[:name] }).to eq([ "Auditable" ])
     end
   end
 
@@ -194,6 +175,12 @@ RSpec.describe RailsAiContext::ConcernMembership do
       expect(described_class.owned_by(exportable, "Posts::Exportable").map { |r| r[:name] }).to eq([ "download" ])
       expect(described_class.owned_by(payment, "Legacy::Payment", others: [ "Payment" ])).to be_empty
     end
+
+    it "never reads a longer owner for a short name when that owner is another class in the file" do
+      legacy = [ { name: "amount", owner: [ "Legacy", "Payment" ] } ]
+
+      expect(described_class.owned_by(legacy, "Payment", others: [ "Legacy::Payment" ])).to be_empty
+    end
   end
 
   describe ".payload?" do
@@ -262,6 +249,16 @@ RSpec.describe RailsAiContext::ConcernMembership do
         expect(described_class.app_owned(names, root)).to eq(%w[Searchable])
       end
     end
+
+    it "drops a concern the payload keeps when the app has no file for it" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app", "models", "concerns"))
+        File.write(File.join(root, "app", "models", "concerns", "searchable.rb"), "module Searchable\nend\n")
+
+        expect(described_class.payload?("Billing::Chargeable")).to be(true)
+        expect(described_class.app_owned(%w[Searchable Billing::Chargeable], root)).to eq(%w[Searchable])
+      end
+    end
   end
 
   # The walk asks the two halves of the payload rule apart: a name the key hid
@@ -285,6 +282,12 @@ RSpec.describe RailsAiContext::ConcernMembership do
       # A helper can include it, and a reader cannot read the stdlib.
       expect(described_class.candidate?("ERB::Util")).to be false
       expect(described_class.candidate?("Post::GeneratedAttributeMethods")).to be false
+    end
+
+    # The key replaced, ActionView's Layouts, Rendering and ViewPaths stay as hidden as ActionController's modules.
+    it "drops the ActionView modules every controller includes, whatever the key holds" do
+      expect(described_class.candidate?("ActionView::Layouts")).to be false
+      expect(described_class.from_ancestors(Class.new(ActionController::Base)).grep(/\AAction/)).to be_empty
     end
   end
 

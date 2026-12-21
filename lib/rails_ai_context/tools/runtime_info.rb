@@ -10,7 +10,7 @@ module RailsAiContext
 
       input_schema(
         properties: {
-          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: one-line per section. standard: tables with sizes (default). full: index usage + cache details."),
+          detail: RailsAiContext::DetailLevel.schema("Detail level, for the database and jobs sections; the others show the same at every level. summary: the 5 largest tables. standard: the 30 largest tables (default). full: the 30 largest tables, index usage, and each Sidekiq queue's size and latency."),
           section: {
             type: "string",
             enum: %w[database cache jobs connections],
@@ -313,20 +313,29 @@ module RailsAiContext
 
           if (missing = cache_database_missing(cache))
             lines << "_#{missing}_"
-          elsif cache.respond_to?(:stats)
-            cache_stat_lines(cache.stats).each { |line| lines << line }
           elsif cache.respond_to?(:redis)
+            # RedisCacheStore#stats is the server's whole INFO, a hundred lines of
+            # server internals. Read the hit rate and memory out of it. A store
+            # given several URLs is a Redis::Distributed: one INFO per node, and
+            # nodes that are databases of one server share its run_id and counts.
             begin
-              info = cache.redis.info("stats")
-              hits = info["keyspace_hits"].to_i
-              misses = info["keyspace_misses"].to_i
+              stats = cache.stats
+              nodes = (stats.is_a?(Array) ? stats : [ stats ]).uniq { |info| info["run_id"] || info.object_id }
+              hits = nodes.sum { |info| info["keyspace_hits"].to_i }
+              misses = nodes.sum { |info| info["keyspace_misses"].to_i }
               total = hits + misses
               hit_rate = RailsAiContext::Percent.floor(hits, total)
               lines << "**Hit rate:** #{hit_rate}% (#{count_phrase(hits, "hit")}, #{count_phrase(misses, "miss")})"
-              lines << "**Memory:** #{cache.redis.info("memory")["used_memory_human"]}"
+              lines << if nodes.size == 1
+                "**Memory:** #{nodes.first["used_memory_human"]}"
+              else
+                "**Memory:** #{human_size(nodes.sum { |info| info["used_memory"].to_i })} across #{nodes.size} nodes"
+              end
             rescue => e
               lines << "_Redis stats not available: #{e.message}_"
             end
+          elsif cache.respond_to?(:stats)
+            cache_stat_lines(cache.stats).each { |line| lines << line }
           elsif defined?(ActiveSupport::Cache::MemoryStore) && cache.is_a?(ActiveSupport::Cache::MemoryStore)
             # MemoryStore has no #stats method - its own #inspect is where the
             # entry count and byte size live. Read the numbers out of it; the

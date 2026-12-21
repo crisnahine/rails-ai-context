@@ -14,7 +14,7 @@ module RailsAiContext
             type: "string",
             description: "Service class name or filename (e.g. 'CreateOrder', 'create_order'). Omit to list all services with pattern detection."
           },
-          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: names only. standard: names + method signatures + line counts (default). full: everything including side effects, error handling, and callers.")
+          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: names only. standard: names + method signatures + line counts (default). full: adds file, initialize, side effects and rescues per service. Pass service:\"Name\" for dependencies and callers.")
         }
       )
 
@@ -111,7 +111,9 @@ module RailsAiContext
             recovery_tool: "Call rails_get_service_pattern(detail:\"summary\") to see all services")
         end
 
-        return text_response("Service file too large to analyze.") if File.size(file) > max_file_size
+        if File.size(file) > max_file_size
+          return text_response("Service file too large: #{file.sub("#{root}/", "")} (#{File.size(file)} bytes, max: #{max_file_size})")
+        end
 
         record = records.find { |r| r[:path] == file }
         source = record[:source]
@@ -145,7 +147,6 @@ module RailsAiContext
           steps.each_with_index { |step, index| lines << "#{index + 1}. `#{step}`" }
         end
 
-        # Public methods
         public_methods = extract_public_methods(owned)
         if public_methods.any?
           lines << "" << "## Public Methods"
@@ -159,14 +160,12 @@ module RailsAiContext
           dependencies.each { |d| lines << "- `#{d}`" }
         end
 
-        # Error handling
         rescue_blocks = extract_rescue_blocks(source)
         if rescue_blocks.any?
           lines << "" << "## Error Handling"
           rescue_blocks.each { |r| lines << "- `rescue #{r}`" }
         end
 
-        # Side effects
         side_effects = side_effects_of(source)
         if side_effects.any?
           lines << "" << "## Side Effects"
@@ -263,7 +262,7 @@ module RailsAiContext
           [ record, *class_interface(record[:source], constant_for(record[:path], service_dirs)) ]
         end
         # A listed parent's macros are already read, so its children's constructors reuse them.
-        walks = read.to_h { |record, _, macros| [ record[:class_name], { name: record[:class_name], superclass: record[:superclass], macros: macros } ] }
+        walks = read.to_h { |record, _, macros| [ record[:class_name], { name: record[:class_name], superclass: record[:superclass], nesting: record[:nesting], macros: macros } ] }
         service_data = read.map do |record, owned, macros|
           file, source = record.values_at(:path, :source)
 
@@ -272,13 +271,13 @@ module RailsAiContext
             class_name: record[:class_name],
             superclass: record[:superclass],
             nesting: record[:nesting],
+            source: source,
             line_count: source.lines.size,
             public_methods: extract_public_methods(owned),
             init_params: extract_initialize_params(owned) || macro_constructor(macros, record, lookup, walks)&.dig(:signature),
             class_method_call: owned.any? { |m| m[:scope] == :class && m[:name] == "call" },
             result_object: RailsAiContext::RubySource.code_only(source).match?(/Result\.new|OpenStruct\.new|Struct\.new|\.success|\.failure/),
-            active_interaction: Introspectors::Interaction.interaction?(source, lookup: lookup),
-            entryless: record[:entryless]
+            active_interaction: Introspectors::Interaction.interaction?(source, lookup: lookup)
           }
         end
 
@@ -294,7 +293,6 @@ module RailsAiContext
         lines = [ "# Service Objects (#{total})", "" ]
         lines.push(*notes, "") if notes.any?
 
-        # Pattern detection
         detected = detect_common_pattern(pattern_stats(service_data))
         lines << "**Common pattern:** #{detected}" if detected
         lines << ""
@@ -320,16 +318,11 @@ module RailsAiContext
 
             lines << "- **Initialize:** `#{s[:init_params]}`" if s[:init_params]
 
-            # Read source for additional detail
-            full_path = File.join(root, s[:file])
-            source = safe_read(full_path)
-            if source
-              side_effects = side_effects_of(source)
-              lines << "- **Side effects:** #{side_effects.join(', ')}" if side_effects.any?
+            side_effects = side_effects_of(s[:source])
+            lines << "- **Side effects:** #{side_effects.join(', ')}" if side_effects.any?
 
-              rescue_blocks = extract_rescue_blocks(source)
-              lines << "- **Rescues:** #{rescue_blocks.join(', ')}" if rescue_blocks.any?
-            end
+            rescue_blocks = extract_rescue_blocks(s[:source])
+            lines << "- **Rescues:** #{rescue_blocks.join(', ')}" if rescue_blocks.any?
             lines << ""
           end
           lines << "_Use `service:\"Name\"` to see callers and cross-references._"
@@ -493,18 +486,23 @@ module RailsAiContext
       private_class_method def self.inherited_macros(record, lookup, walks)
         chain = []
         seen = [ record[:class_name] ]
-        parent = record[:superclass]
-        while parent && lookup && chain.size < Introspectors::SuperclassChain::MAX_DEPTH && !seen.include?(parent)
-          seen << parent
-          entry = walks[parent] ||= begin
-            source = lookup.call(parent)
-            declared = source && Introspectors::DeclaredConstant.declaration_named(Introspectors::DeclaredConstant.declarations(source, path_name: parent), parent)
-            declared ? { name: declared.name, superclass: declared.superclass, macros: class_interface(source, declared.name)[1] } : {}
+        name, parent, nesting = record.values_at(:class_name, :superclass, :nesting)
+        while parent && lookup && chain.size < Introspectors::SuperclassChain::MAX_DEPTH
+          # The parent as Ruby resolves it: `module Shop; class Checkout < BaseService` tries Shop::BaseService first.
+          resolved, source = Introspectors::SuperclassChain.resolve_in_scope(name, parent, nesting: nesting) do |candidate|
+            walks[candidate]&.dig(:name) ? [ candidate, nil ] : (text = lookup.call(candidate)) && [ candidate, text ]
+          end
+          break if resolved.nil? || seen.include?(resolved)
+
+          seen << resolved
+          entry = walks[resolved] ||= begin
+            declared = Introspectors::DeclaredConstant.declaration_named(Introspectors::DeclaredConstant.declarations(source, path_name: resolved), resolved)
+            declared ? { name: declared.name, superclass: declared.superclass, nesting: declared.nesting, macros: class_interface(source, declared.name)[1] } : {}
           end
           break unless entry[:name]
 
           chain << entry
-          parent = entry[:superclass]
+          name, parent, nesting = entry.values_at(:name, :superclass, :nesting)
         end
         chain
       end
@@ -637,6 +635,10 @@ module RailsAiContext
         # A second file declaring the same short name under its own namespace
         # is not a caller of this one, so the declaration is not a reference.
         definitions = services.keys.to_h { |name| [ name, /\b(?:class|module)\s+(?:::)?#{Regexp.escape(name)}(?![\w:])/ ] }
+        # Inside its namespace a service is named as Ruby looks it up:
+        # `SuspendService` in `module Admin` is Admin::SuspendService, which
+        # the qualified pattern above never sees.
+        short_names = services.keys.select { |name| name.include?("::") }.to_h { |name| [ name, name.split("::").last ] }
 
         # The paths first, so the ceiling is measured against the files there
         # are rather than the files read: a tree of exactly the cap skips
@@ -651,17 +653,45 @@ module RailsAiContext
           next unless source
 
           code = nil
+          relative = nil
           references.each do |name, reference|
-            next unless source.match?(reference)
-
-            code ||= RailsAiContext::RubySource.without_comments(source)
-            next unless code.gsub(definitions[name], "").match?(reference)
+            named = source.match?(reference) && begin
+              code ||= RailsAiContext::RubySource.without_comments(source)
+              code.gsub(definitions[name], "").match?(reference)
+            end
+            short = short_names[name]
+            named ||= short && source.include?(short) && (relative ||= relative_references(source, short_names, services)).include?(name)
+            next unless named
 
             callers[name] << real.sub("#{real_root}/", "")
           end
         end
 
         [ callers.transform_values(&:sort), truncated ]
+      end
+
+      # The namespaced services the source names by a shorter spelling that
+      # resolves to them where it is written, each namespace of Module.nesting
+      # outward. A reference inside the service's own body reopens it and is
+      # no caller. One parse and one walk per file, for every service at once.
+      private_class_method def self.relative_references(source, short_names, services)
+        shorts = short_names.values.uniq.select { |short| source.include?(short) }
+        root = shorts.any? && RailsAiContext::AstCache.parse_string(source)&.value
+        return Set.new unless root
+
+        spans = Introspectors::DeclaredConstant.constants(root).to_a
+        refs = Introspectors::SourceIntrospector.walk_source(source, {
+          refs: -> { Introspectors::Listeners::ConstantReferenceListener.new(names: shorts) }
+        })[:refs]
+        exists = ->(candidate) { services.key?(candidate) }
+
+        refs.each_with_object(Set.new) do |ref, named|
+          inner = spans.select { |_, node, _| node.location.start_line <= ref[:line] && ref[:line] <= node.location.end_line }
+                       .max_by { |_, node, _| node.location.start_offset }
+          nesting = inner ? inner[2] : []
+          resolved = Introspectors::DeclaredConstant.lookup(ref[:source], nesting: nesting, exists: exists)
+          named << resolved if short_names.key?(resolved) && !nesting.include?(resolved)
+        end
       end
 
       private_class_method def self.detect_common_pattern(stats)

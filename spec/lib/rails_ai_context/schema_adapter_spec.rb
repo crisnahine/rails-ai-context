@@ -165,6 +165,16 @@ RSpec.describe RailsAiContext::SchemaAdapter do
         expect(described_class.label(context)).to eq("PostgreSQL")
       end
 
+      # A MySQL dump writes `t.text "bio", size: :long` and `unsigned: true`; the readers keep them as size: and unsigned:.
+      it "reads a sized text or an unsigned column as MySQL over an example file" do
+        examples = { databases: [], example_adapters: %w[sqlite3] }
+        sized = { "people" => { columns: [ { name: "bio", type: "text", size: "long" } ] } }
+        unsigned = { "people" => { columns: [ { name: "hits", type: "integer", unsigned: true } ] } }
+
+        expect([ sized, unsigned ].map { |tables| described_class.label({ schema: { adapter: "static_parse", tables: tables }, multi_database: examples }) })
+          .to eq(%w[MySQL MySQL])
+      end
+
       it "lets a structure.sql dialect outrank the column types" do
         tables = { "courses" => { columns: [ { name: "notes", type: "mediumtext" } ] } }
         context = { schema: { adapter: "static_parse", dialect: "postgresql", tables: tables }, gems: two_gems }

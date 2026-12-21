@@ -25,6 +25,7 @@ module RailsAiContext
         "jwt"             => { category: :auth, note: "JWT token handling." },
         "sorcery"         => { category: :auth, note: "Authentication via Sorcery. Check config/initializers/sorcery.rb." },
         "clearance"       => { category: :auth, note: "Authentication via Clearance." },
+        "authlogic"       => { category: :auth, note: "Authentication via Authlogic session classes." },
 
         # Background jobs
         "sidekiq"         => { category: :jobs, note: "Background jobs via Sidekiq." },
@@ -76,7 +77,7 @@ module RailsAiContext
         "pg"              => { category: :database, note: "PostgreSQL adapter." },
         "mongoid"         => { category: :database, note: "MongoDB ODM - schema lives in the documents, not db/schema.rb." },
         "mysql2"          => { category: :database, note: "MySQL adapter." },
-        "trilogy"         => { category: :database, note: "MySQL adapter (pure Ruby, Rails 8 default over mysql2)." },
+        "trilogy"         => { category: :database, note: "MySQL adapter via the Trilogy client (C extension, no libmysqlclient)." },
         "sqlite3"         => { category: :database, note: "SQLite adapter." },
         "litestack"       => { category: :database, note: "All-in-one SQLite-based backend (cache, jobs, cable, search)." },
         "redis"           => { category: :database, note: "Redis client." },
@@ -115,7 +116,7 @@ module RailsAiContext
         "scout_apm"       => { category: :monitoring, note: "APM via Scout." },
         "newrelic_rpm"    => { category: :monitoring, note: "APM via New Relic." },
         "skylight"        => { category: :monitoring, note: "Performance monitoring via Skylight." },
-        "solid_errors"    => { category: :monitoring, note: "Database-backed error tracking via Solid Errors. Mounted at /solid_errors by default." },
+        "solid_errors"    => { category: :monitoring, note: "Database-backed error tracking via Solid Errors. Its UI is wherever config/routes.rb mounts SolidErrors::Engine, if it does." },
 
         # Admin
         "activeadmin"     => { category: :admin, note: "Admin interface via ActiveAdmin." },
@@ -174,10 +175,15 @@ module RailsAiContext
         "stripe"          => { category: :payments, note: "Stripe API client. Webhooks usually mount their own controller." },
         "plaid"           => { category: :payments, note: "Plaid API client for bank data." },
         "braintree"       => { category: :payments, note: "Braintree payments client." },
+        "pay"             => { category: :payments, note: "Payments via the Pay engine: customers, subscriptions and charges per processor." },
 
         # Auth (hardware)
         "webauthn"        => { category: :auth, note: "WebAuthn/passkey registration and authentication." }
       }.freeze
+
+      # The auth gems that decide what a user may do; every other auth gem says who the user is.
+      AUTHORIZATION_GEMS = %w[pundit cancancan action_policy rolify].freeze
+      AUTHENTICATION_GEMS = (NOTABLE_GEMS.select { |_, info| info[:category] == :auth }.keys - AUTHORIZATION_GEMS).freeze
 
       # Notable gems that run inside the app whichever gem brings them in: one that ships a Rails::Railtie or
       # Rails::Engine, and OmniAuth, the Rack middleware a gem pulls in only to mount it in the app.
@@ -217,6 +223,12 @@ module RailsAiContext
         }
       end
 
+      # The notable-gem rule on its own, for a section that names one of these gems without the gems section.
+      def uses?(gem_name)
+        lock = RailsAiContext::GemLock.for(root)
+        !lock.missing? && lock.present?(gem_name) && app_uses?(gem_name, lock)
+      end
+
       private
 
       def gemfile_gems
@@ -224,8 +236,8 @@ module RailsAiContext
       end
 
       def detect_local_gems
-        return [] unless gemfile_gems
-
+        git_sources = Listeners::GemfileDslListener::GIT_SOURCES +
+                      gemfile_gems.filter_map { |entry| entry[:name].to_sym if entry[:type] == :git_source }
         gemfile_gems.filter_map do |entry|
           next unless entry[:type] == :gem
           opts = entry[:options] || {}
@@ -234,6 +246,8 @@ module RailsAiContext
           elsif opts[:git]
             # A private repository's URL may carry its credentials (`https://user:token@host/...`).
             { name: entry[:name], source: "git", location: RailsAiContext::Redaction.redact_source_line(opts[:git].to_s) }
+          elsif (key = git_sources.find { |name| opts[name] })
+            { name: entry[:name], source: "git", location: RailsAiContext::Redaction.redact_source_line("#{key}: #{opts[key]}") }
           end
         end
       rescue => e
@@ -241,8 +255,6 @@ module RailsAiContext
       end
 
       def detect_gem_groups
-        return {} unless gemfile_gems
-
         groups = {}
         gemfile_gems.each do |entry|
           next unless entry[:type] == :gem && entry[:groups]&.any?
@@ -273,8 +285,8 @@ module RailsAiContext
       def app_uses?(gem_name, lock)
         return true if lock.direct?(gem_name) || IN_APP_GEMS.include?(gem_name)
         return Dir.exist?(File.join(root, "test")) if gem_name == "minitest"
-        # Rails 7 left Sprockets out of rails/all and the rails gem: a gem that pulls it in since loads it.
-        return true if gem_name == "sprockets-rails" && lock.version("rails") && Gem::Version.new(lock.version("rails")) >= Gem::Version.new("7.0")
+        # Rails 7.0.0.rc1 left Sprockets out of rails/all and the rails gem: a gem that pulls it in since loads it.
+        return true if gem_name == "sprockets-rails" && lock.version("rails") && RailsVersion.at_least?(lock.version("rails"), "7.0.0.rc1")
 
         lock.present?("rails") && AppKind.loads_framework?(root, gem_name)
       end

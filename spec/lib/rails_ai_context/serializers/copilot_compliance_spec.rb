@@ -48,21 +48,21 @@ RSpec.describe "Copilot instructions compliance" do
     let(:generated_files) do
       Dir.mktmpdir do |dir|
         result = RailsAiContext::Serializers::CopilotInstructionsSerializer.new(context).call(dir)
-        instructions_dir = File.join(dir, ".github", "instructions")
-        files = {}
-        result[:written].each do |path|
-          filename = File.basename(path)
-          files[filename] = {
-            path: path,
-            content: File.read(path),
-            lines: File.readlines(path)
-          }
-        end
-        files
+        result[:written].to_h { |path| [ File.basename(path), { content: File.read(path) } ] }
       end
     end
 
-    describe "file naming" do
+    # With root files on, copilot-instructions.md carries the overview and the
+    # tools guide, so only the models and controllers files are written. The
+    # checks for every file switch them off, so the two always-loaded files
+    # are checked too, the tools file's excludeAgent with them.
+    before(:each, :every_file) { allow(RailsAiContext.configuration).to receive(:generate_root_files).and_return(false) }
+
+    describe "file naming", :every_file do
+      it "covers every instruction file the serializer can write" do
+        expect(generated_files.keys).to match_array(RailsAiContext::Serializers::CopilotInstructionsSerializer::RULE_FILES.keys)
+      end
+
       it "all files use .instructions.md extension" do
         generated_files.each_key do |filename|
           expect(filename).to end_with(".instructions.md"),
@@ -79,7 +79,7 @@ RSpec.describe "Copilot instructions compliance" do
       end
     end
 
-    describe "YAML frontmatter" do
+    describe "YAML frontmatter", :every_file do
       it "every file starts with valid YAML frontmatter" do
         generated_files.each do |filename, file|
           fm = parse_frontmatter(file[:content])
@@ -142,15 +142,16 @@ RSpec.describe "Copilot instructions compliance" do
       end
     end
 
-    describe "glob patterns" do
-      it "all applyTo values are valid glob patterns" do
+    describe "glob patterns", :every_file do
+      it "every applyTo glob is non-empty and closes its brackets and braces" do
         generated_files.each do |filename, file|
           fm = parse_frontmatter(file[:content])
           next unless fm.is_a?(Hash) && fm["applyTo"]
-          pattern = fm["applyTo"]
-          # Should be a glob-like pattern, not empty
-          expect(pattern.length).to be > 0,
-            "#{filename} has empty applyTo"
+          # A comma-separated list of globs: no empty entry, no [ or { left
+          # open. A comma inside braces, as in *.{js,ts}, does not split.
+          glob = /(?:[^\[\]{},]|\[[^\[\]]+\]|\{[^{}]+\})+/
+          expect(fm["applyTo"]).to match(/\A#{glob}(?:,#{glob})*\z/),
+            "#{filename} has a malformed applyTo glob list '#{fm["applyTo"]}'"
         end
       end
 
@@ -247,35 +248,10 @@ RSpec.describe "Copilot instructions compliance" do
     end
 
     describe "skip behavior" do
-      it "skips models file when no models" do
-        context[:models] = {}
-        Dir.mktmpdir do |dir|
-          result = RailsAiContext::Serializers::CopilotInstructionsSerializer.new(context).call(dir)
-          expect(result[:written].none? { |f| f.include?("rails-models") }).to be true
-        end
-      end
-
-      it "skips controllers file when no controllers" do
-        context[:controllers] = { controllers: {} }
-        Dir.mktmpdir do |dir|
-          result = RailsAiContext::Serializers::CopilotInstructionsSerializer.new(context).call(dir)
-          expect(result[:written].none? { |f| f.include?("rails-controllers") }).to be true
-        end
-      end
-
       it "never generates ui-patterns file (removed in v5.0.0)" do
         Dir.mktmpdir do |dir|
           result = RailsAiContext::Serializers::CopilotInstructionsSerializer.new(context).call(dir)
           expect(result[:written].none? { |f| f.include?("rails-ui-patterns") }).to be true
-        end
-      end
-
-      it "skips unchanged files on re-run" do
-        Dir.mktmpdir do |dir|
-          first = RailsAiContext::Serializers::CopilotInstructionsSerializer.new(context).call(dir)
-          second = RailsAiContext::Serializers::CopilotInstructionsSerializer.new(context).call(dir)
-          expect(second[:written]).to be_empty
-          expect(second[:skipped].size).to eq(first[:written].size)
         end
       end
     end

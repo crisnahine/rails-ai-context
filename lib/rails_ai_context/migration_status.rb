@@ -10,7 +10,7 @@ module RailsAiContext
   # lacks them.
   #
   # The MigrationContext itself moved from the connection object to the
-  # connection pool between Rails 7.0 and 7.1, and from 7.1 on it takes a
+  # connection pool between Rails 7.1 and 7.2, and from 7.1 on it takes a
   # schema_migration + internal_metadata pair - so a single hardcoded
   # construction path breaks on part of the range this gem supports. The
   # respond_to? cascade below picks whichever construction the loaded

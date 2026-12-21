@@ -36,6 +36,29 @@ RSpec.describe RailsAiContext::TestHelper do
     end
   end
 
+  # docs/CUSTOM_TOOLS.md: a custom tool replaces a built-in when skip_tools lists the built-in.
+  describe "the tool a name finds" do
+    let(:replacement) do
+      Class.new(MCP::Tool) do
+        tool_name "rails_security_scan"
+        def self.call(**) = MCP::Tool::Response.new([ { type: "text", text: "the app's own scan" } ])
+      end
+    end
+
+    it "runs the custom tool the server serves in place of a skipped built-in" do
+      allow(RailsAiContext.configuration).to receive_messages(custom_tools: [ replacement ], skip_tools: %w[rails_security_scan])
+
+      expect(extract_response_text(execute_tool("security_scan"))).to eq("the app's own scan")
+      expect(RailsAiContext::Server.served_tool("rails_security_scan")).to be(replacement)
+    end
+
+    it "finds no built-in that skip_tools turns off" do
+      allow(RailsAiContext.configuration).to receive(:skip_tools).and_return(%w[rails_security_scan])
+
+      expect { assert_tool_findable("rails_security_scan") }.to raise_error(RSpec::Expectations::ExpectationNotMetError)
+    end
+  end
+
   describe "#execute_tool_with_error" do
     it "returns the response even for error cases" do
       response = execute_tool_with_error("rails_query", sql: "DROP TABLE users")
@@ -56,6 +79,19 @@ RSpec.describe RailsAiContext::TestHelper do
 
     it "passes for a tool class" do
       assert_tool_findable(RailsAiContext::Tools::GetSchema)
+    end
+
+    it "fails for a tool class the server does not serve" do
+      unlisted = Class.new(MCP::Tool) { tool_name "rails_unlisted_widgets" }
+
+      expect { assert_tool_findable(unlisted) }.to raise_error(RSpec::Expectations::ExpectationNotMetError)
+    end
+
+    it "passes for a custom tool class the app lists" do
+      listed = Class.new(MCP::Tool) { tool_name "rails_listed_widgets" }
+      allow(RailsAiContext.configuration).to receive(:custom_tools).and_return([ listed ])
+
+      assert_tool_findable(listed)
     end
 
     it "passes with short name resolution" do
@@ -99,5 +135,24 @@ RSpec.describe RailsAiContext::TestHelper do
     out, = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", 'require "rails_ai_context/test_helper"; print defined?(MCP::Tool).inspect')
 
     expect(out).to eq('"constant"')
+  end
+
+  # Minitest::Spec defines expect too, so a describe/it test must still reach Minitest's assert.
+  it "asserts through Minitest in a Minitest spec" do
+    lib = File.expand_path("../../../lib", __dir__)
+    script = <<~RUBY
+      require "minitest/autorun"
+      require "rails_ai_context/test_helper"
+      describe "tool" do
+        include RailsAiContext::TestHelper
+        let(:response) { MCP::Tool::Response.new([ { type: "text", text: "users" } ]) }
+        it("passes") { assert_tool_response_includes(response, "users") }
+        it("fails") { assert_tool_response_includes(response, "posts") }
+      end
+    RUBY
+    out, = Open3.capture2e(RbConfig.ruby, "-I", lib, "-e", script)
+
+    expect(out).to include("2 runs, 2 assertions, 1 failures, 0 errors")
+    expect(out).to include('Expected tool response to include "posts"')
   end
 end

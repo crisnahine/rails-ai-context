@@ -10,12 +10,7 @@ module RailsAiContext
     # The schema of a database could not be read, so its secret columns cannot be told.
     class Unreadable < RailsAiContext::Error; end
 
-    DEFAULT_REDACTED_COLUMNS = %w[
-      password_digest encrypted_password password_hash
-      reset_password_token confirmation_token unlock_token
-      otp_secret session_data secret_key
-      api_key api_secret access_token refresh_token jti
-    ].freeze
+    DEFAULT_REDACTED_COLUMNS = Configuration::DEFAULT_REDACTED_COLUMNS
 
     # PostgreSQL catalog columns that hold a stored credential: a role's password hash, and the settings
     # stored for a role or a database. pg_roles, pg_user and pg_shadow are views over them.

@@ -24,6 +24,8 @@ module RailsAiContext
         # Mapper::CANONICAL_ACTIONS: in a member, collection or new scope these draw at the scope's path, unnamed by the action.
         CANONICAL_ACTIONS = %w[index create new show update destroy].freeze
         DYNAMIC_MACROS = %i[devise_for draw].freeze
+        # A frame's name for an explicit `as: nil`, which still joins to the outer name.
+        NIL_AS = :nil_as
         # `direct` and `resolve` define URL helpers and draw no route.
         URL_HELPER_MACROS = %i[direct resolve].freeze
         # Calls that draw routes; an unknown block that makes none of them configures a gem macro.
@@ -62,7 +64,7 @@ module RailsAiContext
                     Prism::SplatNode, Prism::ParenthesesNode, Prism::StatementsNode, Prism::BeginNode, Prism::IfNode,
                     Prism::UnlessNode, Prism::ElseNode, Prism::OrNode, Prism::AndNode ].freeze
 
-        # ponytail: an engine's namespace is its first segment; read isolate_namespace if one differs.
+        # shortcut: an engine's namespace is its first segment; read isolate_namespace if one differs.
         def self.engine_namespace(engine)
           engine.split("::").first.underscore
         end
@@ -220,6 +222,15 @@ module RailsAiContext
           else bound_value(node)
           end
           value if value.is_a?(String) || value.is_a?(Symbol)
+        end
+
+        # A call's options as Rails gets them: those of each with_options around it, its own winning.
+        def route_options(node)
+          current_defaults.merge(own_options(node))
+        end
+
+        def before_8_1?
+          @before_8_1
         end
 
         # Walks `listener` through every body this walk replays, as Rails runs it there.
@@ -588,7 +599,7 @@ module RailsAiContext
             (node.receiver.is_a?(Prism::ConstantPathNode) || node.receiver.is_a?(Prism::ConstantReadNode))
         end
 
-        # ponytail: assumes the class's verb methods prefix the path and `as:` and hand the
+        # shortcut: assumes the class's verb methods prefix the path and `as:` and hand the
         # rest to the mapper, as an app's ApiRouteSet does; read its `route` if an app's differs.
         def enter_route_set(node)
           return if suppressed?
@@ -651,6 +662,8 @@ module RailsAiContext
         OPTION_CARRIERS = (ROUTE_LEVEL + %i[scope namespace resources resource with_options]).freeze
         MAPPER_OPTIONS = %w[as via to controller action on defaults constraints anchor format path internal shallow_path
                             shallow_prefix module path_names shallow blocks options only except param concerns].freeze
+        # What a `**` the walk cannot read may set: any mapper option, a mount's at: and devise_for's singular:.
+        SPLAT_KEYS = (MAPPER_OPTIONS.map(&:to_sym) + %i[at singular]).freeze
 
         # `bin/rails routes`' defaults then segment constraints; scope options win, as Mapping merges them.
         def route_constraints(node, path)
@@ -679,7 +692,7 @@ module RailsAiContext
           elsif node.name == :defaults && mapper_call?(node)
             each_literal(hash) { |k, v| found[:defaults][k] = constraint_value(v) }
           else
-            hash.elements.each do |assoc|
+            option_assocs(hash).each do |assoc|
               key = assoc_key(assoc)
               next unless key
 
@@ -743,7 +756,7 @@ module RailsAiContext
         def each_literal(hash)
           return unless hash.is_a?(Prism::KeywordHashNode) || hash.is_a?(Prism::HashNode)
 
-          hash.elements.each do |assoc|
+          option_assocs(hash).each do |assoc|
             key = assoc_key(assoc)
             yield key, assoc.value if key
           end
@@ -877,7 +890,11 @@ module RailsAiContext
             return
           end
 
-          push_frame(node, defaults: route_options(node))
+          # A `**` it cannot read may give every call inside any option; the mounts there still take its names.
+          return push_frame(node, defaults: route_options(node)) if own_assocs(node).all?(Prism::AssocNode)
+
+          emit_dynamic(node)
+          push_frame(node, defaults: route_options(node), suppress: true)
         end
 
         def current_defaults
@@ -899,8 +916,12 @@ module RailsAiContext
           end
           return unless node.block
 
-          path = (opts[:path] || name).to_s
-          as = (opts[:as] || name).to_s
+          # Rails takes the name only for a missing key (`options.fetch(:as, path)`, 8.1's DEFAULT):
+          # `path: nil` draws at the outer path, and `as: nil` adds no name of its own.
+          path = (opts.key?(:path) ? opts[:path] : name).to_s
+          as_nil = opts.key?(:as) && opts[:as].nil?
+          as = (opts[:as] || name).to_s unless as_nil
+          shallow_prefix = name_or_marker(opts[:shallow_prefix]) || as
           # Before 8.1 an explicit `module: nil` names no module, and under another module routes to "outer//controller";
           # 8.1 fills a nil one with the name.
           no_module = @before_8_1 && opts.key?(:module) && opts[:module].nil?
@@ -914,9 +935,9 @@ module RailsAiContext
           frame = { nested: resource_scope?,
                     prefix: join_path(current_prefix, path),
                     mod: mod&.to_s,
-                    name_prefix: as,
+                    name_prefix: as_nil ? NIL_AS : as,
                     shallow_path: join_path(current_shallow_path, (literal_option(opts[:shallow_path]) || path).to_s),
-                    shallow_prefix: join_names(current_shallow_prefix, (name_or_marker(opts[:shallow_prefix]) || as).to_s) }
+                    shallow_prefix: shallow_prefix ? merge_names(current_shallow_prefix, shallow_prefix.to_s) : nil_name_under(current_shallow_prefix) }
           frame[:shallow] = opts[:shallow] == true if opts.key?(:shallow)
           push_frame(node, **frame)
         end
@@ -935,16 +956,21 @@ module RailsAiContext
           path = (first || opts[:path])&.to_s
           shallow_path = (literal_option(opts[:shallow_path]) || path)&.to_s
           shallow_prefix = (name_or_marker(opts[:shallow_prefix]) || name_or_marker(opts[:as]))&.to_s
+          as = opts.key?(:as) && opts[:as].nil? ? NIL_AS : opts[:as]&.to_s
           frame = { prefix: path ? join_path(current_prefix, path) : current_prefix,
                     mod: opts[:module]&.to_s,
-                    name_prefix: opts[:as]&.to_s,
+                    name_prefix: as,
                     controller: opts[:controller]&.to_s,
                     via: opts[:via],
                     path_names: path_names_option(opts) }
           frame[:shallow_path] = join_path(current_shallow_path, shallow_path) if shallow_path
-          frame[:shallow_prefix] = join_names(current_shallow_prefix, shallow_prefix) if shallow_prefix
+          if shallow_prefix
+            frame[:shallow_prefix] = merge_names(current_shallow_prefix, shallow_prefix)
+          elsif opts.key?(:as) || opts.key?(:shallow_prefix)
+            frame[:shallow_prefix] = nil_name_under(current_shallow_prefix)
+          end
           frame[:shallow] = opts[:shallow] == true if opts.key?(:shallow)
-          frame.merge!(scoped_resource(scope_level, path, opts[:as]&.to_s)) if resource_scope?
+          frame.merge!(scoped_resource(scope_level, path, as)) if resource_scope?
           push_frame(node, **frame)
         end
 
@@ -976,20 +1002,15 @@ module RailsAiContext
           moved = resource.merge(outer_prefix: outer[:prefix], outer_name: outer[:name],
                                  member_outer_prefix: member[:prefix], member_outer_name: member[:name],
                                  base: outer[:move].(resource[:base]), new_path: outer[:move].(resource[:new_path]),
-                                 member_path: member[:move].(resource[:member_path]),
-                                 new_route_name: outer[:rename].(resource[:new_route_name]),
-                                 plural_route_name: outer[:rename].(resource[:plural_route_name]),
-                                 singular_route_name: member[:rename].(resource[:singular_route_name]))
-          { prefix: member[:move].(level[:prefix]), name_prefix: join_names(member[:name], resource[:key]), name_root: true,
+                                 member_path: member[:move].(resource[:member_path]))
+          { prefix: member[:move].(level[:prefix]), name_prefix: merge_names(member[:name], resource[:key]), name_root: true,
             resource: moved }
         end
 
         def scope_outer(prefix, name, path, as)
           inner = path ? join_path(prefix, path) : prefix
-          inner_name = join_names(name, as)
-          { prefix: inner, name: inner_name,
-            move: ->(p) { join_path(inner, p.delete_prefix(prefix)) },
-            rename: ->(n) { join_names(inner_name, name ? n.delete_prefix("#{name}_") : n) } }
+          inner_name = as == NIL_AS ? nil_name_under(name) : merge_names(name, as)
+          { prefix: inner, name: inner_name, move: ->(p) { join_path(inner, p.delete_prefix(prefix)) } }
         end
 
         def handle_resources(node, singular:)
@@ -1051,7 +1072,7 @@ module RailsAiContext
           frame = {
             prefix: layout[:nested_prefix],
             mod: opts[:module]&.to_s,
-            name_prefix: layout[:shallow] ? join_names(shallow_prefix, layout[:key]) : layout[:key],
+            name_prefix: layout[:shallow] ? merge_names(shallow_prefix, layout[:key]) : layout[:key],
             name_root: layout[:shallow],
             path_names: path_names_option(opts),
             resource: {
@@ -1062,9 +1083,6 @@ module RailsAiContext
               base: layout[:base],
               member_path: layout[:member_path],
               new_path: layout[:new_path],
-              singular_route_name: layout[:member_name],
-              new_route_name: layout[:singular_name],
-              plural_route_name: layout[:plural_name],
               outer_name: outer_name,
               outer_prefix: outer_prefix,
               member_outer_name: member_outer_name,
@@ -1106,8 +1124,8 @@ module RailsAiContext
             case action
             when :index   then emit(node, "GET", base, controller, "index", layout[:plural_name])
             when :create  then emit(node, "POST", base, controller, "create", singular ? layout[:singular_name] : layout[:plural_name])
-            when :new     then emit(node, "GET", layout[:new_path], controller, "new", "new_#{layout[:singular_name]}")
-            when :edit    then emit(node, "GET", layout[:edit_path], controller, "edit", "edit_#{member_name}")
+            when :new     then emit(node, "GET", layout[:new_path], controller, "new", join_names("new", layout[:singular_name]))
+            when :edit    then emit(node, "GET", layout[:edit_path], controller, "edit", join_names("edit", member_name))
             when :show    then emit(node, "GET", member, controller, "show", member_name)
             when :update
               emit(node, "PATCH", member, controller, "update", member_name)
@@ -1159,8 +1177,11 @@ module RailsAiContext
           path ? join_path(current_shallow_path, path.to_s) : current_shallow_path
         end
 
+        # Rails' scope merges an explicit nil too, so `shallow_prefix: nil` leaves "outer_".
         def resource_shallow_prefix(opts)
-          join_names(current_shallow_prefix, name_or_marker(opts[:shallow_prefix]))
+          return nil_name_under(current_shallow_prefix) if opts.key?(:shallow_prefix) && opts[:shallow_prefix].nil?
+
+          merge_names(current_shallow_prefix, name_or_marker(opts[:shallow_prefix]))
         end
 
         def current_path_names
@@ -1182,9 +1203,18 @@ module RailsAiContext
           value if value.is_a?(String) || value.is_a?(Symbol)
         end
 
+        # A route's name from its parts, as Rails' name_for_action joins them: an empty part adds nothing, and no parts
+        # give no name.
         def join_names(*parts)
           joined = parts.compact.map(&:to_s).reject(&:empty?).join("_")
           joined unless joined.empty?
+        end
+
+        # Rails' merge_as_scope: an inner name joins the outer one even when either is empty, so `as: ""` still adds "_".
+        def merge_names(outer, inner)
+          return outer if inner.nil?
+
+          outer ? "#{outer}_#{inner}" : inner.to_s
         end
 
         # Options the source does not spell out: `resources :x, opts`, `**splat`, a computed only:/except:.
@@ -1192,7 +1222,7 @@ module RailsAiContext
           (node.arguments&.arguments || []).any? do |arg|
             case arg
             when Prism::KeywordHashNode, Prism::HashNode
-              arg.elements.any? { |assoc| !assoc.is_a?(Prism::AssocNode) || opaque_action_list?(assoc) }
+              option_assocs(arg).any? { |assoc| !assoc.is_a?(Prism::AssocNode) || opaque_action_list?(assoc) }
             else literal_or_bound(arg).nil?
             end
           end
@@ -1219,7 +1249,8 @@ module RailsAiContext
         # `collection` block inside `resource :confirmation` stays singular.
         def collection_route_key(name, opts, singular:)
           key = route_key(name, opts)
-          return key if singular
+          # A held `as: NAME` leaves the key unknown, and with it whether Rails adds `_index`.
+          return key if singular || key.include?(RailsAiContext::Confidence::INFERRED)
 
           key.singularize == key ? "#{key}_index" : key
         end
@@ -1305,7 +1336,7 @@ module RailsAiContext
           elsif canonical_action?(segment, opts[:on]) then ""
           else (current_path_names[segment.to_sym] || segment).to_s
           end
-          emit(node, verb, verb_route_path(path, opts[:on]), controller, action, name)
+          emit(node, verb, verb_route_path(path, opts[:on]), controller, action, name, on: current_resource && member_collection_kind(opts[:on]))
         end
 
         # Rails draws one route answering every verb in `via:` ("GET|POST"), and
@@ -1388,19 +1419,20 @@ module RailsAiContext
           return if suppressed?
 
           target = literal_first_arg(node)&.to_s || route_options(node)[:to]
-          return emit_dynamic(node) unless target.is_a?(String) && target.include?("#")
+          return emit_dynamic(node) unless target.is_a?(String) && target.include?("#") && !opaque_options?(node)
 
           controller, action = target.split("#", 2)
           options = route_options(node)
           as = options[:as]
-          name = [ current_name_prefix, (as.is_a?(Symbol) || as.is_a?(String)) ? as.to_s : "root" ].compact.reject(&:empty?).join("_")
+          name = route_name_for((as.is_a?(Symbol) || as.is_a?(String)) ? as.to_s : "root")
           emit(node, "GET", current_prefix, prefixed_controller(controller), action, as_cleared?(options) ? nil : name)
         end
 
         # `as: nil` given outright: Rails generates no name.
         def as_cleared?(options) = options.key?(:as) && options[:as].nil?
 
-        def emit(node, verb, path, controller, action, name)
+        # on: the member, collection or new scope of a resource the route is drawn in.
+        def emit(node, verb, path, controller, action, name, on: nil)
           path = "#{path}.:format" if required_format?(node)
           record = {
             type: :route,
@@ -1416,6 +1448,7 @@ module RailsAiContext
           # An engine's table keeps its own names.
           record[:name] = name if name && !name.empty? && (name.include?(RailsAiContext::Confidence::INFERRED) || @taken_names.add?([ engine, name ]))
           record[:engine] = engine if engine
+          record[:on] = on if on
           condition = current_condition
           record[:condition] = condition if condition
           record[:prepend] = true if @stack.any? { |f| f[:prepend] }
@@ -1448,19 +1481,42 @@ module RailsAiContext
             record[:prefix] = current_prefix
             record[:name_prefix] = current_name_prefix
           end
-          record[:scopes] = devise_scopes(node) if macro == :devise_for
+          if macro == :devise_for
+            names, as, singular = devise_mapping_args(node)
+            # Mapping#scoped_path: the view folder Devise looks in first when config.scoped_views is on.
+            scoped_paths = names&.map { |name| as ? "#{as}/#{name}" : name.to_s }
+            record[:scopes] = devise_scopes(scoped_paths, singular)
+            record[:scoped_paths] = scoped_paths
+          end
           @results << record
         end
 
-        # The mapping names Devise defines `current_<name>` and its other helpers by, as Devise::Mapping derives them;
-        # nil when a resource or option is not literal, or an enclosing scope's `as` renames it.
-        def devise_scopes(node)
+        # A devise_for's resources, the `as` Devise gives its mappings (its own, else the
+        # enclosing scope's: `options[:as] ||= @scope[:as]`) and its `singular`; nil when one is not literal.
+        def devise_mapping_args(node)
           names = (node.arguments&.arguments || []).reject { |a| a.is_a?(Prism::KeywordHashNode) || a.is_a?(Prism::HashNode) }.map { |a| literal_or_bound(a) }
-          as, singular = own_options(node).values_at(:as, :singular)
-          return nil if names.empty? || names.include?(nil) || current_name_prefix || (singular && names.size > 1)
-          return nil unless [ as, singular ].all? { |value| value.nil? || value.is_a?(String) || value.is_a?(Symbol) }
+          own_as, singular = route_options(node).values_at(:as, :singular)
+          as = own_as || scope_as.presence
+          return nil if names.empty? || names.include?(nil)
+          return nil unless [ as, singular ].all? { |value| value.nil? || ((value.is_a?(String) || value.is_a?(Symbol)) && !value.to_s.include?(RailsAiContext::Confidence::INFERRED)) }
 
-          names.map { |name| (singular || [ as, name ].compact.join("_").singularize).to_s }
+          [ names, as, singular ]
+        end
+
+        # The mapping names Devise defines `current_<name>` and its other helpers by, as Devise::Mapping derives them.
+        def devise_scopes(scoped_paths, singular)
+          return nil if scoped_paths.nil? || (singular && scoped_paths.size > 1)
+
+          scoped_paths.map { |path| (singular || path.tr("/", "_").singularize).to_s }
+        end
+
+        # Rails' @scope[:as]. In a resource's own block it is the name outside the resource,
+        # which the routes drawn there add the resource's name to.
+        def scope_as
+          level = scope_level
+          return current_name_prefix unless level && level[:resource] && !level[:kind]
+
+          level[:resource][:outer_name]
         end
 
         def draw_target(node)
@@ -1469,19 +1525,13 @@ module RailsAiContext
 
         # Keyword options including hash-rocket string keys, so
         # `get "up" => "rails/health#show", as: :x` yields
-        # {"up" => "rails/health#show", as: :x}, with any enclosing
-        # with_options defaults underneath them.
-        def route_options(node)
-          current_defaults.merge(own_options(node))
-        end
-
+        # {"up" => "rails/health#show", as: :x}. A `**` the walk cannot read may set any option not written after it.
         def own_options(node)
-          args = node.arguments&.arguments || []
-          hash = args.find { |a| a.is_a?(Prism::KeywordHashNode) || a.is_a?(Prism::HashNode) }
-          return {} unless hash
-
-          hash.elements.each_with_object({}) do |assoc, acc|
-            next unless assoc.is_a?(Prism::AssocNode)
+          own_assocs(node).each_with_object({}) do |assoc, acc|
+            unless assoc.is_a?(Prism::AssocNode)
+              SPLAT_KEYS.each { |key| acc[key] = RailsAiContext::Confidence::INFERRED }
+              next
+            end
 
             key = literal_or_bound(assoc.key)
             next unless key
@@ -1491,6 +1541,15 @@ module RailsAiContext
             constant = value.is_a?(Prism::ConstantReadNode) || value.is_a?(Prism::ConstantPathNode)
             acc[key] = constant && key != :to ? RailsAiContext::Confidence::INFERRED : extract_value(value)
           end
+        end
+
+        # A call's option pairs; with_options takes its options as a positional hash too.
+        def own_assocs(node)
+          hash = hash_arg(node)
+          return option_assocs(hash) if hash
+
+          first = node.arguments&.arguments&.first
+          node.name == :with_options && first ? held_assocs(first, first) : []
         end
 
         # First positional argument when it is a plain symbol/string literal.
@@ -1534,13 +1593,18 @@ module RailsAiContext
           ([ *mods, controller ] - [ "" ]).join("/")
         end
 
+        # Joined as Rails' merge_as_scope joins them: an explicit nil under a name leaves "outer_".
         def current_name_prefix
           parts = []
           @stack.reverse_each do |frame|
             parts.unshift(frame[:name_prefix]) if frame[:name_prefix]
             break if frame[:name_root]
           end
-          parts.empty? ? nil : parts.join("_")
+          parts.reduce(nil) { |outer, part| part == NIL_AS ? nil_name_under(outer) : [ outer, part ].compact.join("_") }
+        end
+
+        def nil_name_under(outer)
+          "#{outer}_" if outer
         end
 
         def current_resource
@@ -1549,7 +1613,7 @@ module RailsAiContext
         end
 
         def route_name_for(resource_name)
-          [ current_name_prefix, resource_name ].compact.reject(&:empty?).join("_")
+          join_names(current_name_prefix, resource_name)
         end
 
         # Member/collection-scoped verb routes name themselves "<action>_<resource>"
@@ -1563,16 +1627,14 @@ module RailsAiContext
             resource_key = if scope_level[:kind]
               # In a member, collection or new block the name takes the scope's `as:` as it stands there.
               named = join_names(current_name_prefix, kind == :collection ? resource[:collection_key] : resource[:key])
-              kind == :new ? "new_#{named}" : named
+              kind == :new ? join_names("new", named) : named
             else
-              { member: resource[:singular_route_name], new: "new_#{resource[:new_route_name]}" }
-                .fetch(kind, resource[:plural_route_name])
+              resource_route_name(resource, kind)
             end
-            return nil if resource_key.nil? || resource_key.empty?
             return resource_key if !as_option && canonical_action?(segment, on_option)
 
             base = as_option ? as_option.to_s : plain_segment_name(segment)
-            return base && "#{base}_#{resource_key}"
+            return base && join_names(base, resource_key)
           end
 
           return route_name_for(as_option.to_s) if as_option
@@ -1582,6 +1644,15 @@ module RailsAiContext
           return nil if segment_name.nil? && resource
 
           generated_name(route_name_for(segment_name))
+        end
+
+        # A resource's name in a member, collection or new route, from the names outside it where the route is drawn.
+        def resource_route_name(resource, kind)
+          case kind
+          when :member then join_names(resource[:member_outer_name], resource[:key])
+          when :new then join_names("new", resource[:outer_name], resource[:key])
+          else join_names(resource[:outer_name], resource[:collection_key])
+          end
         end
 
         # Rails converts the hyphens of a path-derived name to underscores

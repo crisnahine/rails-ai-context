@@ -53,7 +53,12 @@ module RailsAiContext
           calls = (block[:calls][node.location.start_line] ||= [])
           return if calls.any? { |call| call[:range].cover?(node.location.start_offset) }
 
-          calls << { range: node.location.start_offset...node.location.end_offset, source: CallSiteExpansion.call_source(node) }
+          calls << { range: node.location.start_offset...node.location.end_offset, source: call_source(node) }
+        end
+
+        # The call less any block, its comments cut and its secrets filtered like every payload slice.
+        def call_source(node)
+          one_line_source(node, upto: (node.block.location.start_offset if node.block.is_a?(Prism::BlockNode))).strip
         end
       end
     end

@@ -79,7 +79,9 @@ RSpec.describe RailsAiContext::Introspectors::GrapeEndpoints do
     expect(endpoints([ { engine: "V1::Root", path: "/" } ])).to eq("V1::Root" => [ "`GET` `/top`" ])
   end
 
-  it "answers nothing for a mount that is not a Grape API, an empty or unparsable file, and no api dir" do
+  # Prism reads past a missing `end`, so a half-written API still answers the
+  # endpoint it declares, and a binary-encoded file is read without raising.
+  it "answers nothing for a mount that is not a Grape API, an empty file and no api dir, and reads what parses of a broken file" do
     expect(described_class.call(@root, [ { engine: "Sidekiq::Web", path: "/sidekiq" } ])).to eq({})
 
     write("app/api/empty.rb", "")
@@ -87,6 +89,9 @@ RSpec.describe RailsAiContext::Introspectors::GrapeEndpoints do
     write("lib/api/latin.rb", "# encoding: binary\nclass Latin < Grape::API\n  get(\"\xE9\") { }\nend\n".b)
 
     expect(described_class.call(@root, [ { engine: "Sidekiq::Web", path: "/sidekiq" }, { engine: nil, path: nil } ])).to eq({})
-    expect(endpoints([ { engine: "Broken", path: "/b" }, { engine: "Latin", path: nil } ]).keys).to all(be_a(String))
+    found = endpoints([ { engine: "Broken", path: "/b" }, { engine: "Latin", path: nil } ])
+    expect(found.keys).to eq(%w[Broken Latin])
+    expect(found["Broken"]).to eq([ "`GET` `/b`" ])
+    expect(found["Latin"]).to contain_exactly(a_string_starting_with("`GET` `/"))
   end
 end

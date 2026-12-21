@@ -35,6 +35,28 @@ RSpec.describe RailsAiContext::Serializers::MarkdownSerializer do
     end
   end
 
+  describe "the Stimulus section" do
+    it "says a controller it could not read was not read" do
+      context = { stimulus: { controllers: [ { name: "big-report", file: "app/javascript/controllers/big_report_controller.js",
+                                               error: "not read (unreadable or over max_file_size)" } ] } }
+
+      output = described_class.new(context).call
+
+      expect(output).to include("- `big-report` [UNAVAILABLE: not read")
+    end
+  end
+
+  describe "the Background Jobs section" do
+    it "names the Sidekiq workers of an app that has no ActiveJob jobs" do
+      context = { jobs: { jobs: [], mailers: [], channels: [],
+                          workers: [ { name: "HardWorker", file: "app/sidekiq/hard_worker.rb", options: { "queue" => "critical" } } ] } }
+
+      output = described_class.new(context).call
+
+      expect(output).to include("## Background Jobs\n- `HardWorker` (Sidekiq worker)")
+    end
+  end
+
   describe "the Testing section" do
     it "names the fabricators a Fabrication suite builds its data with" do
       context = { tests: { framework: "rspec", fabricators: { location: "spec/fabricators", count: 2 } } }
@@ -91,6 +113,17 @@ RSpec.describe RailsAiContext::Serializers::MarkdownSerializer do
     end
   end
 
+  describe "the Database Seeds section" do
+    it "says a seeds file it could not read exists, and why it was not read" do
+      context = { seeds: { seeds_file: { exists: true, error: "unreadable or over max_file_size" }, seed_files: [], models_seeded: [] } }
+
+      output = described_class.new(context).call
+
+      expect(output).to include("- Seeds file: exists (not read: unreadable or over max_file_size)")
+      expect(output).not_to include("Seeds file: missing")
+    end
+  end
+
   describe "the Custom Middleware section" do
     it "lists what an initializer inserts, and says where a listed class was inserted" do
       context = {
@@ -109,6 +142,14 @@ RSpec.describe RailsAiContext::Serializers::MarkdownSerializer do
       expect(output).to include("- `Middleware::RequestTracker` (lib/middleware/request_tracker.rb) - inserted (unshift) in config/initializers/200-first_middlewares.rb, moved (move_after) in config/environments/test.rb")
       expect(output).to include("### Stack changes from the app's config")
       expect(output).to include("- `Forum::Cors` inserted (insert_before) in config/initializers/008-rack-cors.rb")
+    end
+
+    it "names a middleware file it could not read by its path and the reason" do
+      context = { middleware: { custom_middleware: [ { file: "app/middleware/bulky.rb", error: "unreadable or over max_file_size" } ] } }
+
+      output = described_class.new(context).call
+
+      expect(output).to include("- app/middleware/bulky.rb - not read: unreadable or over max_file_size")
     end
   end
 
@@ -157,7 +198,8 @@ RSpec.describe RailsAiContext::Serializers::MarkdownSerializer do
       # The protocol further down names Pundit and CanCan as questions to ask.
       output = described_class.new(context).call[/^## Authentication.*?(?=^## )/m]
 
-      expect(output).to include("### Policy Classes (app/policies)")
+      expect(output).to include("### Policy Classes\n")
+      expect(output).not_to include("app/policies")
       expect(output).to include("- `PostPolicy`")
       expect(output).to include("- Ability class: `app/models/ability.rb`")
       expect(output).not_to include("Pundit")
@@ -259,6 +301,18 @@ RSpec.describe RailsAiContext::Serializers::MarkdownSerializer do
 
       expect(output).to include("- Layouts: application.html.erb, mailer.html.erb")
       expect(output).not_to include("{name:")
+    end
+
+    it "counts components as the components section does, leaving a base class out" do
+      app = RailsAiContext::StaticApp.new(File.expand_path("../../../fixtures/static_app", __dir__))
+      RailsAiContext.tier = :static
+      output = described_class.new(RailsAiContext::Introspector.new(app).call).call
+      views = output[/^## Views.*?(?=^## )/m]
+
+      expect(views).to include("- Components: 5 components (4 ViewComponent, 1 Phlex)")
+      expect(views).not_to include("View components: 6")
+    ensure
+      RailsAiContext.tier = :runtime
     end
   end
 
@@ -384,6 +438,20 @@ RSpec.describe RailsAiContext::Serializers::MarkdownSerializer do
         expect(output).to include("**database_stats**")
         expect(output).to include("Database connection failed")
       end
+
+      it "words each warning the way the compact root file does" do
+        expect(output).to include("- **database_stats** skipped: Database connection failed")
+      end
+    end
+
+    context "with a collector that failed inside a section" do
+      let(:context) do
+        RailsAiContext.introspect.merge(_warnings: [ { introspector: "turbo", collector: "extract_turbo_frames", error: "boom" } ])
+      end
+
+      it "says the section is partial and names the collector" do
+        expect(output).to include("- **turbo** partial: extract_turbo_frames failed: boom")
+      end
     end
 
     context "without warnings" do
@@ -462,52 +530,6 @@ RSpec.describe RailsAiContext::Serializers::MarkdownSerializer do
       allow(RailsAiContext::InstallMode).to receive(:standalone?).and_return(false)
 
       expect(described_class.new(minimal).call).to include("Run `CONTEXT_MODE=full rails ai:context` to regenerate it.")
-    end
-  end
-end
-
-RSpec.describe RailsAiContext::Serializers::RootFile do
-  let(:context) { RailsAiContext.introspect }
-
-  describe "#call" do
-    subject(:output) { described_class.new(context).call }
-
-    context "in compact mode (default)" do
-      it "includes AI Context header" do
-        expect(output).to include("AI Context")
-      end
-
-      it "includes MCP tools section" do
-        expect(output).to include("MCP tools")
-      end
-
-      it "includes the conventions section" do
-        expect(output).to include("## Conventions")
-      end
-
-      context "with introspector warnings" do
-        let(:context) do
-          ctx = RailsAiContext.introspect
-          ctx[:_warnings] = [
-            { introspector: "schema", error: "No database" }
-          ]
-          ctx
-        end
-
-        it "renders warnings in compact mode" do
-          expect(output).to include("## Warnings")
-          expect(output).to include("**schema** skipped")
-        end
-      end
-    end
-
-    context "in full mode" do
-      before { RailsAiContext.configuration.context_mode = :full }
-      after { RailsAiContext.configuration.context_mode = :compact }
-
-      it "includes behavioral rules section" do
-        expect(output).to include("## Behavioral Rules")
-      end
     end
   end
 end

@@ -18,6 +18,7 @@ module RailsAiContext
   #   Claude Code  → .mcp.json          (mcpServers key)
   #   Cursor       → .cursor/mcp.json   (mcpServers key)
   #   VS Code      → .vscode/mcp.json   (servers key)
+  #   Copilot CLI  → .github/mcp.json   (mcpServers key, tools: ["*"])
   #   OpenCode     → opencode.json      (mcp key, type: "local", command as array)
   #   Codex CLI    → .codex/config.toml (TOML, [mcp_servers.NAME] section)
   #
@@ -126,7 +127,7 @@ module RailsAiContext
       skipped = []
       failed = []
       reasons = {}
-      @notes = {}
+      notes = {}
 
       @tools.each do |tool|
         config = TOOL_CONFIGS[tool]
@@ -138,7 +139,7 @@ module RailsAiContext
         # not a reason to abandon the install.
         result = begin
           verdict = verdict(tool, path)
-          @notes[path] = verdict.note if verdict.note
+          notes[path] = verdict.note if verdict.note
           case verdict.action
           when :refuse
             reasons[path] = verdict.message
@@ -160,7 +161,7 @@ module RailsAiContext
         end
       end
 
-      { written: written, skipped: skipped, failed: failed, reasons: reasons, notes: @notes }
+      { written: written, skipped: skipped, failed: failed, reasons: reasons, notes: notes }
     end
 
     # What the write does with one tool's config at `path`, decided without
@@ -689,16 +690,15 @@ module RailsAiContext
 
     COMMENTS_PROBLEM = "it holds comments, which writing it back as JSON would drop"
 
-    # Where a JSON parser stopped, when it says (json 2.10 on), and the
-    # trailing comma a json before 2.9 stops at, when the file has one; the
-    # parser's own words can run to the whole file. json 3 refuses the
-    # comments json 2 passed over, so a file holding them is named for them
-    # whichever parser read it.
+    # Where a JSON parser stopped, when it says right (json 2.20 on: 2.10 to
+    # 2.19 number each line after the first one too low), and the trailing
+    # comma a json before 2.9 stops at, when the file has one; the parser's
+    # own words can run to the whole file. parse_json_text allows comments on
+    # every json, so a comment is never why it stopped.
     def self.parse_problem(error, text = nil)
       return error.message if error.is_a?(UnreadableError)
-      return COMMENTS_PROBLEM if text && json_comments?(text)
 
-      where = error.message[/line \d+,? column \d+/]
+      where = error.message[/line \d+,? column \d+/] if Gem::Version.new(JSON::VERSION) >= Gem::Version.new("2.20")
       "it does not parse as JSON#{" at #{where}" if where}#{' (a trailing comma?)' if text && json_trailing_comma?(text)}"
     end
 
@@ -806,12 +806,19 @@ module RailsAiContext
       # An entry under one of this write's names that is not the gem's - the
       # HTTP one SETUP.md describes - or that starts the gem's server some way
       # the gem does not write is kept in place of the gem's. The gem's own
-      # is merged into, so keys it never writes stay.
-      handmade = ->(name) { !self.class.written_argv?(self.class.json_argv(servers[name])) }
+      # is merged into, so keys it never writes stay. As toml_verdict keeps
+      # a section own_entry? does not claim.
+      handmade = lambda do |name|
+        argv = self.class.json_argv(servers[name])
+        !self.class.own_entry?(name, argv) || !self.class.written_argv?(argv)
+      end
       held, stale = stale_split(ours, &handmade)
       kept = entries.keys.select { |name| servers.key?(name) && handmade.call(name) }
-      note = kept_note(kept + held, kept.select { |name| self.class.http_entry?(name, servers[name]) },
-                       kept.select { |name| self.class.own_entry?(name, self.class.json_argv(servers[name])) } + held)
+      runs_gem = kept.select do |name|
+        argv = self.class.json_argv(servers[name])
+        self.class.own_entry?(name, argv) || self.class.runs_gem?(argv)
+      end
+      note = kept_note(kept + held, kept.select { |name| self.class.http_entry?(name, servers[name]) }, runs_gem + held)
       entries = entries.except(*kept).to_h { |name, entry| [ name, merged_entry(servers[name], entry, config) ] }
       if text && stale.empty? && entries.all? { |name, entry| servers[name] == entry }
         return Verdict.new(action: :keep, readable: true, note: note, existing: existing)
@@ -906,7 +913,8 @@ module RailsAiContext
       end
       kept = named.map(&:last).select { |name| by_name.key?(name) } - ours.map(&:first) + unwritable.map(&:name) + own_command + held
       kept = kept.uniq
-      note = kept_note(kept, kept.select { |name| self.class.toml_http?(found, name) }, own_command + held)
+      runs_gem = named.filter_map { |range, name| name if kept.include?(name) && self.class.runs_gem?(Toml.argv(lines, range, found)) }
+      note = kept_note(kept, kept.select { |name| self.class.toml_http?(found, name) }, own_command + held + runs_gem)
       binary = content.encoding == Encoding::BINARY
       # Written all the same, as it always was: the bytes are the user's.
       note = [ note, TOML_NOT_UTF8 ].compact.join("; ") if binary
@@ -1340,6 +1348,8 @@ module RailsAiContext
       sections = Toml.own_sections(lines, found).reject { |_, name| kept.key?(name) }
       if http_entries
         sections += Toml.sections(lines, found) { |name| name.match?(OWN_SERVER_NAME) }.select { |_, name| toml_http?(found, name) }
+        # In file order, so dropping from the bottom up leaves the line numbers of the tables above as they were.
+        sections.sort_by! { |range, _| range.begin }
       end
       return nil if sections.empty?
 

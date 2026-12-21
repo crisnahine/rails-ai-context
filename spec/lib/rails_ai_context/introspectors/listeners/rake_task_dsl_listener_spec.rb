@@ -81,4 +81,20 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::RakeTaskDslListener do
     expect(inside[:offset]).to be < ns[:end_offset]
     expect(after[:offset]).to be >= ns[:end_offset]
   end
+
+  it "keeps a namespace with a computed name as inferred" do
+    results = parse_and_dispatch("namespace ns do\n  task :demo\nend\n")
+    ns = results.find { |r| r[:type] == :namespace }
+    expect(ns).to include(name: RailsAiContext::Confidence::INFERRED)
+  end
+
+  it "extracts task with mixed symbol and string dependencies" do
+    results = parse_and_dispatch('task :seed => [:environment, "db:create"]')
+    tasks = results.select { |r| r[:type] == :task }
+
+    expect(tasks.size).to eq(1)
+    task = tasks.first
+    expect(task[:name]).to eq("seed")
+    expect(task[:deps]).to contain_exactly("environment", "db:create")
+  end
 end

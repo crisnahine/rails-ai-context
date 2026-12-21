@@ -23,7 +23,7 @@ the reference.
 | **[Configuration](CONFIGURATION.md)** | Every option with its default |
 | **[CLI reference](CLI.md)** | Commands, flags and argument syntax |
 | **[Introspectors](INTROSPECTORS.md)** | All 40 introspectors and the AST engine |
-| **[Complete guide](GUIDE.md)** | Every command, parameter and option in one file |
+| **[Complete guide](GUIDE.md)** | Every command and option |
 
 ## Learn
 

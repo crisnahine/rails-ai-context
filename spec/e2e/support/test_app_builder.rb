@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 module E2E
-  # Builds a fresh Rails application for e2e testing. Supports the three
-  # install paths documented in CLAUDE.md #36:
+  # Builds a fresh Rails application for e2e testing. Supports three install
+  # paths (docs/QUICKSTART.md options A and B, and B without init):
   #
   #   :in_gemfile  - add gem line to Gemfile, bundle, run generator
   #   :standalone  - build gem, install to isolated GEM_HOME, run `rails-ai-context init`
@@ -93,14 +93,13 @@ module E2E
       copy
     end
 
-    # Environment for subprocess calls that need Bundler (bundle install,
-    # bin/rails, bin/rails generate). Points Bundler at the test app's
-    # Gemfile while clearing the outer project's Bundler context. Does NOT
-    # override GEM_HOME - bundler resolves gems from the system gem set,
-    # which has rails/sqlite3/etc. pre-installed.
-    #
-    # CLI calls (version/doctor/tool/serve) use `cli_env` instead, which
-    # extends this with the isolated GEM_PATH + PATH for standalone paths.
+    # Environment for every subprocess run in the app: bundle install,
+    # bin/rails, and the CLI calls CliRunner makes (version/doctor/tool/
+    # serve). Points Bundler at the test app's Gemfile while clearing the
+    # outer project's Bundler context. Does NOT override GEM_HOME - bundler
+    # resolves gems from the system gem set, which has rails/sqlite3/etc.
+    # pre-installed. For standalone paths it also adds the isolated
+    # GEM_PATH + PATH (below).
     def env
       base = {
         "RAILS_ENV" => "test",
@@ -161,9 +160,10 @@ module E2E
     # reuse the same pre-built .gem - avoids spending ~2s on `gem build`
     # every time we spin up one of those specs.
     #
-    # Thread-safety: rspec runs specs serially by default, so a plain @@
-    # memo is fine. parallel_tests forks workers before specs load, so
-    # each worker would rebuild once - still net positive.
+    # Thread-safety: the memo is a class instance variable behind a Mutex,
+    # so threads in one process build once. parallel_tests forks workers
+    # before specs load, so each worker would rebuild once - still net
+    # positive.
     #
     # The artefact goes into the run's tmpdir, not the checkout: an earlier
     # run's could be picked up as this one's, and wherever the gemspec lists
@@ -299,7 +299,7 @@ module E2E
     end
 
     # Run `rails-ai-context init` from inside the app - pre-loads the gem
-    # without needing a Gemfile entry (CLAUDE.md #33).
+    # without needing a Gemfile entry (docs/STANDALONE.md).
     def run_cli_init!
       in_app(*cli_command, "init", stdin_input: generator_stdin_input)
     end
@@ -380,11 +380,10 @@ module E2E
     # Execute a command inside the app directory with merged env.
     # Raises with captured output on failure.
     # Pass `stdin_input:` to feed answers to interactive prompts.
-    def in_app(*cmd, env_extra: {}, stdin_input: nil)
-      merged = env.merge(env_extra.compact)
+    def in_app(*cmd, stdin_input: nil)
       opts = { chdir: app_path }
       opts[:stdin_data] = stdin_input if stdin_input
-      out, status = Open3.capture2e(merged, *self.class.script_command(cmd), **opts)
+      out, status = Open3.capture2e(env, *self.class.script_command(cmd), **opts)
       unless status.success?
         raise "command failed: #{cmd.inspect}\n#{out}"
       end

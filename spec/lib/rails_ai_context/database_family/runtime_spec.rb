@@ -246,6 +246,29 @@ RSpec.describe RailsAiContext::DatabaseFamily do
     expect(described_class::MYSQL.view_definitions(conn, [ "b" ])).to eq("hidden" => nil, "v" => nil)
   end
 
+  it "reads PostgreSQL generated columns of the schemas it is given, and of the search path when given none" do
+    conn = double("connection", database_version: 17_00_00)
+    allow(conn).to receive(:quote) { |name| "'#{name}'" }
+    read = []
+    allow(conn).to receive(:select_rows) { |sql| read << sql and [] }
+
+    described_class::POSTGRESQL.generated_columns(conn, [ "audit" ])
+    described_class::POSTGRESQL.generated_columns(conn)
+
+    expect(read.first).to include("END IN ('audit')")
+    expect(read.last).to include("n.nspname = ANY (current_schemas(false))")
+  end
+
+  it "asks PostgreSQL for a schema's bare name as the server folds it, ASCII alone or every letter, and as written" do
+    conn = double("connection")
+    allow(conn).to receive(:quote) { |name| "'#{name}'" }
+    allow(conn).to receive(:select_values).and_return([])
+
+    described_class::POSTGRESQL.schemas_named(conn, [ "\u00DCBERS" ])
+
+    expect(conn).to have_received(:select_values).with(a_string_including("IN ('\u00DCBERS', '\u00DCbers', '\u00FCbers')"))
+  end
+
   describe "MariaDB" do
     let(:conn) { mysql_class.new(true) }
 
@@ -403,6 +426,18 @@ RSpec.describe RailsAiContext::DatabaseFamily do
       FileUtils.rm_rf(dir)
     end
 
+    it "sizes each table by its own pages, and raises where dbstat is missing instead of guessing" do
+      if dbstat?(@conn)
+        @conn.execute("INSERT INTO notes (id, body) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT i, printf('%0200d', i) FROM n")
+        sizes = described_class::SQLITE.table_sizes(@conn).to_h { |row| [ row[:name], row[:bytes] ] }
+        expect(sizes["notes"]).to be > sizes["accounts"]
+
+        allow(@conn).to receive(:select_all).and_call_original
+        allow(@conn).to receive(:select_all).with(/dbstat/).and_raise(ActiveRecord::StatementInvalid, "no such table: dbstat")
+      end
+      expect { described_class::SQLITE.table_sizes(@conn) }.to raise_error(ActiveRecord::StatementInvalid, /dbstat/)
+    end
+
     it "explains a statement by the tables it reads, says which names the statement gave, and reads no table for a constant row" do
       joined = described_class::SQLITE.explain(@conn, "SELECT a.id FROM accounts a JOIN notes ON notes.id = a.id", timeout: 5)
       constant = described_class::SQLITE.explain(@conn, "SELECT 1", timeout: 5)
@@ -484,6 +519,8 @@ RSpec.describe RailsAiContext::DatabaseFamily do
 
   describe "a SQLite statement" do
     let(:dir) { Dir.mktmpdir }
+    # 400,000 rows, each after a scan of the table: it returns to Ruby between rows for minutes.
+    let(:slow_rows) { "SELECT a.n FROM big a, big d WHERE d.n <= 200 AND (SELECT count(*) FROM big b WHERE b.n <> a.n + d.n) >= 0" }
 
     def connect(database)
       stub_const("RuntimeStatementRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
@@ -516,7 +553,6 @@ RSpec.describe RailsAiContext::DatabaseFamily do
       end
 
       it "answers from the rows of a transaction the app opened with a raw BEGIN, bounds the statement there, and leaves it open" do
-        slow_rows = "SELECT a.n FROM big a, big d WHERE d.n <= 200 AND (SELECT count(*) FROM big b WHERE b.n <> a.n + d.n) >= 0"
         conn.execute("BEGIN")
         conn.execute("INSERT INTO big VALUES (2001)")
 
@@ -553,8 +589,6 @@ RSpec.describe RailsAiContext::DatabaseFamily do
 
     context "on the app's own connection" do
       let(:conn) { connect(":memory:") }
-      # 400,000 rows, each after a scan of the table: it returns to Ruby between rows for minutes.
-      let(:slow_rows) { "SELECT a.n FROM big a, big d WHERE d.n <= 200 AND (SELECT count(*) FROM big b WHERE b.n <> a.n + d.n) >= 0" }
 
       it "ends a statement that returns rows slowly at the deadline, as the timeout, and leaves the connection usable" do
         expect { described_class::SQLITE.read_only(conn, slow_rows, timeout: 0.5) }.to raise_error(described_class::TimedOut)

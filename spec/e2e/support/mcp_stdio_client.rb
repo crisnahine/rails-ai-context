@@ -2,11 +2,17 @@
 
 module E2E
   # Minimal MCP JSON-RPC 2.0 client over stdio. Spawns `rails-ai-context serve`
-  # as a subprocess, sends Content-Length-framed JSON-RPC messages, and
-  # parses responses. Used by mcp_stdio_spec.rb to verify the full
+  # as a subprocess, sends newline-delimited JSON-RPC messages (see
+  # write_message), and parses responses. Used by mcp_stdio_protocol_spec.rb
+  # and other e2e specs to verify the full
   # initialize → tools/list → tools/call handshake against a real server.
   class McpStdioClient
     class Error < StandardError; end
+
+    # Lines the server wrote to stdout that were not JSON. An MCP stdio
+    # server must write nothing else there; the reader skips them so a
+    # stray line does not end the run, and specs about stdout check here.
+    attr_reader :stdout_noise
 
     # `launch:` starts the server the way an AI tool would from its config
     # entry - { env:, command:, chdir: } - instead of the builder's own way.
@@ -15,6 +21,7 @@ module E2E
       @timeout = timeout
       @launch  = launch
       @id      = 0
+      @stdout_noise = []
     end
 
     def start!
@@ -66,13 +73,16 @@ module E2E
       write_message(payload)
     end
 
+    # The MCP handshake. Returns the initialize response, for a caller that
+    # reads serverInfo or capabilities from it.
     def initialize!
-      request("initialize", {
+      response = request("initialize", {
         protocolVersion: "2024-11-05",
         capabilities: {},
         clientInfo: { name: "e2e-harness", version: "0.0.0" }
       })
       notify("notifications/initialized")
+      response
     end
 
     def list_tools
@@ -143,7 +153,8 @@ module E2E
         begin
           msg = JSON.parse(line)
         rescue JSON::ParserError
-          # Banner line or log output - skip.
+          # Banner line or log output - skip, and keep it for stdout_noise.
+          @stdout_noise << line.chomp
           next
         end
 

@@ -38,8 +38,73 @@ module RailsAiContext
       # keeps, with no query (Reflection#has_active_cached_counter?).
       COUNTER_READS = %i[size any? empty? none?].to_set.freeze
 
-      # ActionView::Template::STRICT_LOCALS_REGEX.
-      STRICT_LOCALS = /\#\s+locals:\s+\((.*?)\)(?=\s*-?%>|\s*$)/m
+      # The Relation methods that still send a query on a loaded association, on Rails 7.0 to 8.1: of
+      # Querying's delegated list, QueryMethods, SpawnMethods, FinderMethods, Calculations, Batches and
+      # the public methods of Relation, its Delegation and CollectionProxy, each run on a loaded
+      # association. The writes are here too, as each runs once for each record a loop hands out, and so are the
+      # copies, which a relation resets.
+      QUERIES = %i[
+        << _exec_scope _select! all and and! annotate annotate! append async_average async_count async_ids async_maximum
+        async_minimum async_pick async_pluck async_sum average calculate clear concat count create create! create_or_find_by
+        create_or_find_by! create_with create_with! delete delete_all delete_by destroy destroy_all destroy_by distinct
+        distinct! dup clone deep_dup eager_load eager_load! except excluding excluding! exists? extending extending! extract_associated find
+        find_by find_by! find_or_create_by find_or_create_by! find_or_initialize_by find_sole_by from from! group group!
+        having having! in_order_of includes includes! insert insert! insert_all insert_all! invert_where invert_where! joins
+        joins! left_joins left_outer_joins left_outer_joins! limit limit! load_async lock lock! maximum merge merge! minimum
+        offset offset! only optimizer_hints optimizer_hints! or or! order order! preload preload! push readonly
+        readonly! references references! regroup regroup! reload reorder reorder! replace reselect reselect! reset
+        reverse_order reverse_order! rewhere scope scoping select skip_preloading! skip_query_cache! spawn strict_loading
+        strict_loading! sum touch_all unscope unscope! unscoped update update! update_all update_counters upsert upsert_all
+        where where! with with! with_recursive with_recursive! without
+      ].to_set.freeze
+
+      # Batches query on Rails 7.0 and walk a loaded relation's own records from 7.1.
+      BATCHES = %i[find_each find_in_batches in_batches].to_set.freeze
+
+      # The rest of those methods, which answer a loaded association from its records or its own state:
+      # finders by position, counts, plucks of columns, the Array methods Relation hands to `records`,
+      # what it hands to the model class, and the readers of what the relation was built from.
+      LOADED_READS = %i[
+        first first! last last! take take! second second! third third! fourth fourth! fifth fifth! forty_two forty_two!
+        second_to_last second_to_last! third_to_last third_to_last! sole first_or_create first_or_create! first_or_initialize
+        any? many? none? one? empty? blank? size length include? member? pluck pick ids none none! explain to_sql records to_a
+        to_ary load load_target loaded loaded? target entries new build cache_key cache_version cache_key_with_version
+        each to_xml encode_with join intersect? [] & | + - sample reverse rotate compact in_groups in_groups_of to_sentence
+        to_fs to_formatted_s as_json shuffle split slice index rindex == inspect pretty_print then prepend
+        primary_key connection lease_connection with_connection transaction name table_name sanitize_sql_like
+        arel extensions construct_join_dependency structurally_compatible? null_relation? raise_record_not_found_exception!
+        uniq! values values_for_queries where_values_hash scope_for_create table klass
+        model predicate_builder alias_tracker bind_attribute preload_associations proxy_association reset_scope
+        eager_loading? empty_scope? has_limit_or_offset? locked? readonly? scheduled?
+      ].to_set.freeze
+
+      # Ruby's Enumerable and Object methods and ActiveSupport's additions to both on Rails 7.0 to 8.1, which a relation
+      # answers itself. A fixed list, so the grade never depends on what the scanning process happens to have loaded.
+      OBJECT_READS = %i[
+        all? any? chain chunk chunk_while collect collect_concat compact count cycle detect drop drop_while each_cons
+        each_entry each_slice each_with_index each_with_object entries filter filter_map find find_all find_index first
+        flat_map grep grep_v group_by include? inject lazy map max max_by member? min min_by minmax minmax_by none? one?
+        partition reduce reject reverse_each select slice_after slice_before slice_when sort sort_by sum take take_while
+        tally to_a to_h to_set uniq zip
+        ! != !~ <=> == === __id__ __send__ class define_singleton_method display enum_for eql? equal? extend
+        freeze frozen? hash inspect instance_eval instance_exec instance_of? instance_variable_defined?
+        instance_variable_get instance_variable_set instance_variables is_a? itself kind_of? method methods nil?
+        object_id private_methods protected_methods public_method public_methods public_send remove_instance_variable
+        respond_to? send singleton_class singleton_method singleton_methods tap then to_enum to_s yield_self
+        as_json compact_blank exclude? excluding in_order_of including index_by index_with many? maximum minimum pick
+        pluck sole to_json without acts_like? blank? duplicable? in? instance_values instance_variable_names
+        presence presence_in present? to_param to_query try try! with_options
+      ].to_set.freeze
+
+      # A relation's value readers and writers (`order_values`, `limit_value=`, `where_clause`).
+      RELATION_STATE = /_(?:values?|clause)=?\z/
+
+      # With a block these are Enumerable's, over the loaded records.
+      BLOCK_READS = %i[select find sum count].to_set.freeze
+
+      # Calls that read no records off the association at all.
+      BUILDS = %i[new build create create!].to_set.freeze
+
       MAX_PARTIAL_DEPTH = 4
 
       # What an expression holds: records of `models` (several when a branch
@@ -47,17 +112,21 @@ module RailsAiContext
       # collection it came from in `loop`, and that collection's `chain` is the
       # query text that loaded it, which says what it preloads. `parent` is the
       # [models, association] a collection was read through, for Rails'
-      # automatic inverse.
-      Type = Struct.new(:models, :collection, :chain, :loop, :parent, keyword_init: true)
+      # automatic inverse. `carried` marks a chain that is the owner's nested
+      # preloads, which only the records the association loaded hold.
+      Type = Struct.new(:models, :collection, :chain, :loop, :parent, :carried, keyword_init: true)
       Env = Struct.new(:ivars, :locals, :flags, keyword_init: true)
 
-      def initialize(root, models, booted: false)
+      # `locales` the app's available locales, or what returns them, as ViewFile reads a name by.
+      def initialize(root, models, locales:, booted: false)
         @root = root.to_s
         @booted = booted
+        @locales = locales
         @models = models.is_a?(Hash) ? models.select { |_, d| d.is_a?(Hash) && !d[:error] } : {}
         @risks = []
         @counted = Set.new.compare_by_identity
         @counter_reads = Set.new.compare_by_identity
+        @requeried = {}.compare_by_identity
         @trees = {}
         @snippets = {}
         @record_partials = {}
@@ -77,6 +146,15 @@ module RailsAiContext
         ActionResolver.own_methods_in(source, nil)
           .select { |m| m[:scope] == :instance && m[:visibility] == :public }
           .to_h { |m| [ m[:name], ActionResolver.body_of(source, m)&.dig(:code).to_s ] }
+      end
+
+      # :query when Rails sends a query for `name` called on a loaded association, :read when it answers
+      # from the loaded records, nil when the name is no Relation method Rails defines.
+      def self.relation_call(name, rails_version)
+        name = name.to_sym
+        return RailsVersion.at_least?(rails_version, "7.1") ? :read : :query if BATCHES.include?(name)
+        return :query if QUERIES.include?(name) || name.match?(/\Afind_by_\w+!?\z/)
+        :read if LOADED_READS.include?(name) || OBJECT_READS.include?(name) || name.match?(RELATION_STATE)
       end
 
       private
@@ -157,7 +235,28 @@ module RailsAiContext
         types = branches(node).filter_map { |branch| type_of(branch, env, context) }
         return nil if types.empty? || types.map(&:collection).uniq.size > 1
 
-        Type.new(models: types.flat_map(&:models).uniq, collection: types.first.collection, chain: types.map(&:chain).join)
+        Type.new(models: types.flat_map(&:models).uniq, collection: types.first.collection, chain: common_chain(types.map(&:chain)),
+                 carried: types.any?(&:carried))
+      end
+
+      # A value a branch picks preloads only what every branch preloads:
+      # `params[:all] ? Post.all : Post.includes(:user)` runs a query for each
+      # post's user when it takes the first. Each association every branch
+      # preloads is kept, by name as `classify` reads it, with what every
+      # branch preloads under it; "" when a branch preloads nothing.
+      def common_chain(chains)
+        return chains.first if chains.uniq.one?
+
+        lists = chains.map { |chain| preloaded(AstCache.parse_uncached("_#{chain}").value) }
+        return "" if lists.any?(&:nil?)
+
+        bare = []
+        nested = []
+        lists.map(&:uniq).reduce(:&).each do |name|
+          inner = common_chain(chains.map { |chain| nested_chain(chain, name) })
+          inner.empty? ? bare << name.inspect : nested << "#{name.inspect} => [#{inner.delete_prefix(".includes(").delete_suffix(")")}]"
+        end
+        ".includes(#{(bare + nested).join(", ")})"
       end
 
       def branches(node)
@@ -180,19 +279,83 @@ module RailsAiContext
 
         if (targets = association_targets(receiver.models, node.name.to_s))
           many, models = targets
-          chain = receiver.loop ? receiver.loop.chain : ""
-          return Type.new(models: models, collection: many, chain: chain, parent: [ receiver.models, node.name.to_s ]) if models.any?
+          # A single record (`@post = Post.includes(comments: :user).find(id)`) carries its own query's preloads.
+          chain = nested_chain(receiver.loop ? receiver.loop.chain : receiver.chain.to_s, node.name.to_s)
+          return Type.new(models: models, collection: many, chain: chain, parent: [ receiver.models, node.name.to_s ], carried: true) if models.any?
 
           return nil
         end
         return nil unless receiver.collection
         return nil if NO_RECORDS.include?(node.name)
 
-        written = node.slice[(node.receiver.location.end_offset - node.location.start_offset)..].to_s
+        written = node.slice.byteslice((node.receiver.location.end_offset - node.location.start_offset)..).to_s
         written += scope_body(receiver.models, node.name.to_s)
-        return Type.new(models: receiver.models, collection: false, chain: receiver.chain + written) if one_record?(node.name)
+        carried = receiver.carried && reads_target?(node, receiver.models) == true
+        chain = (receiver.carried && !carried ? "" : receiver.chain) + written
+        return Type.new(models: receiver.models, collection: false, chain: chain, carried: carried) if one_record?(node.name)
 
-        Type.new(models: receiver.models, collection: true, chain: receiver.chain + written, parent: receiver.parent)
+        Type.new(models: receiver.models, collection: true, chain: chain, parent: receiver.parent, carried: carried)
+      end
+
+      # Whether `node`, called on an association of `models`, reads the records it loaded: true, false
+      # when it runs a query of its own, nil when that can't be told.
+      def reads_target?(node, models)
+        return true if node.block && BLOCK_READS.include?(node.name)
+
+        placed = self.class.relation_call(node.name, rails_version)
+        return placed == :read if placed
+        return false if models.any? { |model| model_query?(model, node.name.to_s) }
+
+        booted_read?(models, node.name)
+      end
+
+      def rails_version
+        @rails_version = RailsVersion.of(@root) unless defined?(@rails_version)
+        @rails_version
+      end
+
+      def model_query?(model, name)
+        Array(@models.dig(model, :scopes)).any? { |s| s.is_a?(Hash) && s[:name].to_s == name } ||
+          Array(@models.dig(model, :class_methods)).any? { |m| m.to_s == name }
+      end
+
+      # A booted association answers a name it does not define itself by handing it to the model class,
+      # which runs a scope or class method in a new query; a name neither defines reads nothing.
+      def booted_read?(models, name)
+        return nil unless @booted && defined?(::ActiveRecord::Associations::CollectionProxy)
+        return true if ::ActiveRecord::Associations::CollectionProxy.public_method_defined?(name)
+
+        classes = models.map { |model| model.safe_constantize }
+        return nil if classes.empty? || !classes.all? { |klass| klass.is_a?(Class) && klass < ::ActiveRecord::Base }
+
+        classes.none? { |klass| klass.respond_to?(name) }
+      end
+
+      # What the loop's query preloads one level down, through `name`:
+      # `includes(comments: :user)` gives each post's comments `.includes(:user)`,
+      # and `includes(:comments)` gives them nothing, so `comment.user` in that
+      # loop is read against the comments' own preloads, not the posts'.
+      def nested_chain(chain, name)
+        inner = []
+        AstWalk.each(AstCache.parse_uncached("_#{chain}").value).each do |call|
+          next unless call.is_a?(Prism::CallNode) && %i[includes preload eager_load].include?(call.name)
+
+          Array(call.arguments&.arguments).each { |argument| nested_preloads(argument, name, inner) }
+        end
+        inner.empty? ? "" : ".includes(#{inner.join(", ")})"
+      end
+
+      def nested_preloads(node, name, inner)
+        case node
+        when Prism::ArrayNode then node.elements.each { |element| nested_preloads(element, name, inner) }
+        when Prism::KeywordHashNode, Prism::HashNode
+          node.elements.each do |element|
+            next unless element.is_a?(Prism::AssocNode)
+
+            key = element.key
+            inner << element.value.slice if (key.is_a?(Prism::SymbolNode) || key.is_a?(Prism::StringNode)) && key.unescaped == name
+          end
+        end
       end
 
       def receiverless_type(node, env, context)
@@ -315,6 +478,7 @@ module RailsAiContext
         if COUNTER_READS.include?(node.name) && node.block.nil? && node.arguments.nil? && node.receiver.is_a?(Prism::CallNode)
           @counter_reads << node.receiver
         end
+        @requeried[node.receiver] = node if node.receiver.is_a?(Prism::CallNode) && !BUILDS.include?(node.name)
         record_access(node, env, context)
 
         collection = loop_collection(node, env, context)
@@ -345,7 +509,9 @@ module RailsAiContext
           node.receiver
         end
         type = walked && type_of(walked, env, context)
-        type if type&.collection
+        return nil unless type&.collection
+
+        type.carried && reads_target?(node, type.models) != true ? type.dup.tap { |t| t.chain = "" } : type
       end
 
       def block_param(node)
@@ -371,8 +537,12 @@ module RailsAiContext
 
         models = record.models.select { |model| association(model, read) || association_read([ model ], node.name.to_s) }
         models = models.reject { |model| cached_counter?(model, read) } if @counter_reads.include?(node)
+        many, targets = association_targets(models, read)
+        follow = @requeried[node]
+        reads = many && follow ? reads_target?(follow, targets) : true
         models.each do |model|
-          add_risk(model, read, record.loop.chain, context, counted: @counted.include?(node))
+          add_risk(model, read, record.loop.chain, context, counted: @counted.include?(node),
+                   requery: (follow.name if reads == false), unplaced: (follow.name if reads.nil?))
         end
       end
 
@@ -424,11 +594,15 @@ module RailsAiContext
         end
       end
 
-      def add_risk(model, association, chain, context, counted:)
-        risk = counted ? :high : classify(chain, association)
+      # A call the scan can't place is no read it can vouch for, so it is never graded low. Its note replaces the
+      # preload advice only where it raised the grade.
+      def add_risk(model, association, chain, context, counted:, requery: nil, unplaced: nil)
+        risk = counted || requery ? :high : classify(chain, association)
+        unplaced = nil unless risk == :low
+        risk = :medium if unplaced
         @risks << {
           model: model, association: association, controller: context[:controller], action: context[:action],
-          view: context[:view], risk: risk.to_s, suggestion: suggestion(risk, model, association, counted)
+          view: context[:view], risk: risk.to_s, suggestion: suggestion(risk, model, association, counted, requery, unplaced)
         }.compact
       end
 
@@ -463,10 +637,20 @@ module RailsAiContext
         end
       end
 
-      def suggestion(risk, model, association, counted)
+      def suggestion(risk, model, association, counted, requery, unplaced)
         if counted
           return "`.#{association}.count` runs a COUNT query for each #{model}, preloaded or not: " \
                  "preload with .includes(:#{association}) and call .size, or keep a counter_cache"
+        end
+        if requery
+          return "`.#{association}.#{requery}` runs a query for each #{model}, preloaded or not: " \
+                 "sort or filter the preloaded records in Ruby, or preload a scoped association"
+        end
+        if unplaced
+          target = association_targets([ model ], association)&.last.presence&.join(" or ") ||
+                   association(model, association)&.dig(:class_name)&.to_s&.delete_prefix("::").presence || association.classify
+          return "`.#{association}.#{unplaced}` may run a query for each #{model}: " \
+                 "a scope or class method of #{target} runs one even when :#{association} is preloaded"
         end
 
         case risk
@@ -570,7 +754,7 @@ module RailsAiContext
       # A partial's `locals:` magic comment gives each flag its default; Rails
       # compiles the list as the template method's parameters.
       def declared_flags(file)
-        declared = RailsAiContext::SafeFile.read(file).to_s[STRICT_LOCALS, 1]
+        declared = RailsAiContext::SafeFile.read(file).to_s[ErbSource::STRICT_LOCALS, 1]
         return {} unless declared
 
         definition = AstCache.parse_uncached("def _(#{declared});end").value.statements.body.first
@@ -641,8 +825,9 @@ module RailsAiContext
         @views_by_dir ||= views.group_by { |_, relative| File.dirname(relative) }
       end
 
+      # The format segment, not the second one: `index.fr.text.erb` is text.
       def format_of(file)
-        File.basename(file).split(".")[1]
+        ViewFile.format_of(file, @locales)
       end
 
       def template_tree(file)

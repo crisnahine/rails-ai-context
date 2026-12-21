@@ -23,6 +23,7 @@ require "open3"
 require "pathname"
 require "rbconfig"
 require "uri"
+require "yaml"
 
 module Site
   ROOT = File.expand_path("..", __dir__)
@@ -255,8 +256,24 @@ module Site
       "standardPreset" => RailsAiContext::Configuration::PRESETS.fetch(:standard).size.to_s,
       "maxChars" => thousands(RailsAiContext::Configuration.new.max_tool_response_chars),
       "rootBudget" => thousands(RailsAiContext::Serializers::Budget::BYTES.fetch(:root)),
+      "staticResources" => RailsAiContext::Resources::STATIC_RESOURCES.size.to_s,
+      "resourceTemplates" => RailsAiContext::Resources.resource_templates.size.to_s,
+      "ciPairs" => ci_pairs.to_s,
       "version" => RailsAiContext::VERSION
     }
+  end
+
+  # The legs the unit matrix runs, expanded by GitHub's rule: an exclude drops every leg that holds all its
+  # keys, and an include that fits no leg without changing a matrix value runs as a leg of its own.
+  def ci_pairs(root: ROOT)
+    matrix = YAML.load_file(File.join(root, ".github", "workflows", "unit-matrix.yml")).dig("jobs", "test", "strategy", "matrix")
+    axes = matrix.except("include", "exclude")
+    legs = axes.empty? ? [] : axes.reduce([ {} ]) { |acc, (key, values)| acc.product(values).map { |leg, value| leg.merge(key => value) } }
+    legs.reject! { |leg| matrix.fetch("exclude", []).any? { |rule| rule.all? { |key, value| leg[key] == value } } }
+    alone = matrix.fetch("include", []).count do |rule|
+      legs.none? { |leg| rule.all? { |key, value| !axes.key?(key) || leg[key] == value } }
+    end
+    legs.size + alone
   end
 
   # A heading's id as GitHub spells it, so a link written for the repository lands on the site too.
@@ -307,6 +324,12 @@ module Site
     unknown = html.scan(/<([A-Za-z][\w-]*)[\s>]/).flatten.map(&:downcase).uniq - HTML_ELEMENTS
     raise "the page would carry a tag browsers do not know, which hides its text: #{unknown.map { |tag| "<#{tag}>" }.join(', ')}; write it in backticks" unless unknown.empty?
 
+    # GitHub splits a table cell at any pipe not written \|, even inside
+    # backticks, so the docs escape it there; kramdown keeps the backslash.
+    html = html.gsub(%r{<t([dh])([^>]*)>(.*?)</t\1>}m) do
+      tag, attrs, cell = $1, $2, $3
+      "<t#{tag}#{attrs}>#{cell.gsub(%r{<code>(.*?)</code>}m) { "<code>#{$1.gsub('\\|', '|')}</code>" }}</t#{tag}>"
+    end
     seen = Hash.new(0)
     html = html.gsub(%r{<h([1-6])>(.*?)</h\1>}m) { "<h#{$1} id=\"#{slug($2, seen)}\">#{$2}</h#{$1}>" }
     html.gsub(%r{<blockquote>\s*<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(?:<br />)?\s*}) do
@@ -546,14 +569,20 @@ module Site
 end
 
 if $PROGRAM_NAME == __FILE__
+  usage = "usage: bundle exec ruby scripts/site.rb <out>\n       bundle exec ruby scripts/site.rb indexnow <out>"
   # Run before the deploy, while the live pages are still the old ones.
-  if ARGV.first == "indexnow" && ARGV.size == 2
+  if ARGV.first == "indexnow"
+    # Without its directory it would build the site into ./indexnow.
+    if ARGV.size != 2
+      warn usage
+      exit 2
+    end
     urls = Site.changed_urls(File.expand_path(ARGV[1]))
     puts Site.indexnow_payload(urls) unless urls.empty?
     exit 0
   end
   if ARGV.size != 1
-    warn "usage: bundle exec ruby scripts/site.rb <out>"
+    warn usage
     exit 2
   end
   begin

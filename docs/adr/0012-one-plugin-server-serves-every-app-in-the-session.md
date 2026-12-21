@@ -26,4 +26,4 @@ The costs: the first call for an app waits for its boot (the typed boot limit, 6
 - **Per-app tool names for every tool** (`shop__rails_get_schema`): 35 tools times N apps in one list, every app booted before the handshake answers, and names that run toward Claude Code's 128-character limit. Only a tool whose arguments differ in one app gets a name of its own.
 - **One process serving several apps from source**: covers the static tier only, and every reader of the process globals (configuration, tier, the shared caches, the working directory) would have to take an app.
 - **MCP roots as the list of apps**: deprecated in the protocol, absent from the mcp gem's floor, and not needed.
-- **The hook telling the model to pass `--app-path`**: the model would be told about apps its tools cannot reach. It stays only for a gem older than 5.38.0, which has no router.
+- **The hook telling the model to pass `--app-path`**: the model would be told about apps its tools cannot reach. It stays only for Windows, where the plugin serves one app per session.

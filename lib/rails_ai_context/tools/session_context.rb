@@ -20,7 +20,7 @@ module RailsAiContext
           },
           mark: {
             type: "string",
-            description: "Mark a tool+params as already queried (e.g., 'get_schema:users', 'get_model_details:User')."
+            description: "Mark a tool+params as already queried (e.g., 'get_schema:table:users', 'get_model_details:model:User')."
           }
         }
       )
@@ -40,14 +40,13 @@ module RailsAiContext
         end
 
         if mark
-          tool, params = parse_mark(mark)
-          known, section = known_tool(tool)
-          return error_response(unknown_mark_message(tool)) unless known
+          name, text = parse_mark(mark)
+          tool, section = known_tool(name)
+          return error_response(unknown_mark_message(name)) unless tool
 
-          # A recorded call's parameters run in name order, and `section` follows every other a section reads.
-          params = [ params, "section:#{section.name}" ].reject(&:empty?).join(",") if section
-          session_record(known, params)
-          return text_response("Marked `#{known}` with params `#{echo_input(params)}` as queried.")
+          params = mark_params(tool, section, text)
+          session_record(tool.tool_name, params)
+          return text_response("Marked `#{tool.tool_name}` with params `#{echo_input(params_text(params))}` as queried.")
         end
 
         case action
@@ -73,22 +72,44 @@ module RailsAiContext
           [ tool, params ]
         end
 
-        # The tool a mark names, spelled as the server names it, so a mark and the call it stands for are one
+        # The tool a mark names, as the server serves it, so a mark and the call it stands for are one
         # entry, with the config section a retired name stands for. Takes the short forms the CLI takes.
         def known_tool(name)
           return nil if name.to_s.empty?
 
           candidates = RailsAiContext::CLI::ToolRunner.candidate_names(name)
-          tools = RailsAiContext::Server.exposed_tools.map(&:tool_name)
-          found = candidates.find { |candidate| tools.include?(candidate) }
+          tools = RailsAiContext::Server.exposed_tools
+          found = candidates.filter_map { |candidate| tools.find { |tool| tool.tool_name == candidate } }.first
           return [ found, nil ] if found
 
           section = candidates.filter_map { |candidate| GetConfig.retired_section(candidate) }.find(&:served?)
-          [ "rails_get_config", section ] if section
+          [ GetConfig, section ] if section
+        end
+
+        # A mark written as the call's own `name:value` params records what that call records, so the two are one
+        # entry. Any other text is kept as written.
+        def mark_params(tool, section, text)
+          names = section ? section.params.map(&:to_s) : SafeCall.published_params(tool)
+          pairs = text.split(",").map { |part| part.split(":", 2).map(&:strip) }
+          named = pairs.all? { |pair| pair.size == 2 && names.include?(pair.first) } && pairs.map(&:first).uniq.size == pairs.size
+          unless named
+            return text unless section
+
+            # A recorded call's parameters run in name order, and `section` follows every other a section reads.
+            return [ text, "section:#{section.name}" ].reject(&:empty?).join(",")
+          end
+
+          kwargs = pairs.to_h { |key, value| [ key.to_sym, value ] }
+          kwargs[:section] = section.name if section
+          tool.session_params_for(kwargs)
+        end
+
+        def params_text(params)
+          params.is_a?(Hash) ? params.sort_by { |key, _| key.to_s }.map { |key, value| "#{key}:#{value}" }.join(",") : params
         end
 
         def unknown_mark_message(name)
-          usage = "Pass `tool:params`, e.g. `get_schema:users`."
+          usage = "Pass `tool:params`, e.g. `get_schema:table:users`."
           return "`mark` names no tool. #{usage}" if name.to_s.empty?
 
           skipped = RailsAiContext::CLI::ToolRunner.turned_off_message(name)

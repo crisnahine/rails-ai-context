@@ -39,6 +39,10 @@ module RailsAiContext
       # chain on one (`@post.comments.recent`), matched against "render <args>"; RenderedRecord reads the chain.
       IMPLICIT_RENDER = /\Arender\s*\(?\s*(@?(?:[a-z_]\w*\.)*[a-z_]\w*)\s*(?:[,)}]|\s(?:if|unless)\b|-?\s*\z)/
 
+      # `render ComponentName.new(...)`, `render(Nested::Name.new(...))`: the component a render call builds.
+      # One matcher, so the views listing and each view's own entry name the same components.
+      COMPONENT_RENDER = /render[\s(]+([A-Z]\w+(?:::\w+)*)\.new/
+
       # A helper called with arguments or a block, never a `fields:` key, a `:fields` symbol or a `fields.each`;
       # captures a bare local receiver (none for an @ivar, a Constant or a chain), its dot and `_for`.
       # Regex, as every reader here, since ERB, HAML, Slim and Phlex share it.

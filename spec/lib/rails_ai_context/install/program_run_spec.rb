@@ -76,7 +76,7 @@ RSpec.describe RailsAiContext::Install::Program, ".run" do
     expect(position { |event| event == [ :step, :record ] }).to be < config
     expect(config).to be < ignored
     expect(ignored).to be < position { |event| event == [ :step, :hook ] }
-    expect(install).to have_attributes(tools: %i[claude], previous: %i[claude cursor], removed_context: false, held: [])
+    expect(install).to have_attributes(tools: %i[claude], removed_context: false, held: [])
     expect(install.setup.to_a).to eq([ :mcp, true ])
   end
 

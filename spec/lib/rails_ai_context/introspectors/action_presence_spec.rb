@@ -56,6 +56,42 @@ RSpec.describe RailsAiContext::Introspectors::ActionPresence do
     end
   end
 
+  it "lists the sources in Ruby's ancestors order: prepends, the class, later includes first, then the superclass" do
+    files = app_base.merge(
+      "app/controllers/orders_controller.rb" =>
+        "class OrdersController < ApplicationController\n  include Early\n  prepend Front\n  include Late\nend\n",
+      "app/controllers/concerns/early.rb" => "module Early\n  include Deep\nend\n",
+      "app/controllers/concerns/deep.rb" => "module Deep\nend\n",
+      "app/controllers/concerns/late.rb" => "module Late\nend\n",
+      "app/controllers/concerns/front.rb" => "module Front\nend\n"
+    )
+    chain_for(files) do |chain|
+      names = chain.ancestors.map { |source, owner| owner || source[/module (\w+)/, 1] }
+      expect(names).to eq(%w[Front OrdersController Late Early Deep ApplicationController])
+    end
+  end
+
+  it "lists a module mixed in twice where Ruby's own ancestors put it" do
+    files = app_base.merge(
+      "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\n  include Shared\nend\n",
+      "app/controllers/orders_controller.rb" =>
+        "class OrdersController < ApplicationController\n  include Inner\n  include Outer\n  include Shared\n  prepend Shared\nend\n",
+      "app/controllers/concerns/shared.rb" => "module Shared\nend\n",
+      "app/controllers/concerns/inner.rb" => "module Inner\nend\n",
+      "app/controllers/concerns/outer.rb" => "module Outer\n  include Inner\nend\n"
+    )
+    shared = Module.new
+    inner = Module.new
+    outer = Module.new.tap { |mod| mod.include(inner) }
+    base = Class.new.tap { |klass| klass.include(shared) }
+    orders = Class.new(base).tap { |klass| [ inner, outer, shared ].each { |mod| klass.include(mod) } }.tap { |klass| klass.prepend(shared) }
+    known = { shared => "Shared", inner => "Inner", outer => "Outer", base => "ApplicationController", orders => "OrdersController" }
+    chain_for(files) do |chain|
+      names = chain.ancestors.map { |source, owner| owner || source[/module (\w+)/, 1] }
+      expect(names).to eq(orders.ancestors.filter_map { |mod| known[mod] })
+    end
+  end
+
   it "reads a controller of the engine an app's test/dummy runs inside, and finds its templates" do
     Dir.mktmpdir do |engine|
       dummy = File.join(engine, "test", "dummy")
@@ -104,7 +140,11 @@ RSpec.describe RailsAiContext::Introspectors::ActionPresence do
       "app/controllers/orders_controller.rb" => "class OrdersController < ApplicationController\n  include Pagy::Backend\nend\n",
       "app/controllers/application_controller.rb" => "class ApplicationController < Shop::BaseController\nend\n"
     }
-    chain_for(files) { |chain| expect(chain.unread).to eq(%w[Pagy::Backend Shop::BaseController]) }
+    chain_for(files) do |chain|
+      expect(chain.unread).to eq(%w[Pagy::Backend Shop::BaseController])
+      expect(chain.ancestors.map { |source, owner| source ? owner : "unread #{owner}" })
+        .to eq([ "OrdersController", "unread Pagy::Backend", "ApplicationController", "unread Shop::BaseController" ])
+    end
   end
 
   it "finds a template at the controller's prefix or an ancestor's" do

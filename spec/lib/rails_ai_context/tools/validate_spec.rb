@@ -209,7 +209,7 @@ RSpec.describe RailsAiContext::Tools::Validate do
     end
   end
 
-  describe "strong params vs schema check", skip: (!defined?(Prism) && "requires Prism (Ruby 3.3+)") do
+  describe "strong params vs schema check" do
     let(:controllers_dir) { File.join(Rails.root, "app", "controllers") }
 
     after do
@@ -243,7 +243,7 @@ RSpec.describe RailsAiContext::Tools::Validate do
     end
   end
 
-  describe "route helper validation", skip: (!defined?(Prism) && "requires Prism (Ruby 3.3+)") do
+  describe "route helper validation" do
     let(:tmp_dir) { File.join(Rails.root, "tmp") }
     let(:file_path) { File.join(tmp_dir, "local_route_helper_test.rb") }
 
@@ -424,7 +424,7 @@ RSpec.describe RailsAiContext::Tools::Validate do
     end
 
     context "with node installed" do
-      before { skip "node is not installed" unless system("which", "node", out: File::NULL, err: File::NULL) }
+      before { skip "node is not installed or cannot start" unless system("node", "--version", out: File::NULL, err: File::NULL) }
 
       it "reports a broken ES module at its own line" do
         text = validate_js("broken_controller.js", <<~JS)
@@ -542,11 +542,11 @@ RSpec.describe RailsAiContext::Tools::Validate do
 
     context "without node" do
       around do |example|
-        previous = described_class.instance_variable_get(:@node_available)
-        described_class.instance_variable_set(:@node_available, false)
+        previous = described_class.instance_variable_get(:@node_state)
+        described_class.instance_variable_set(:@node_state, :missing)
         example.run
       ensure
-        described_class.instance_variable_set(:@node_available, previous)
+        described_class.instance_variable_set(:@node_state, previous)
       end
 
       it "skips a file whose brackets balance instead of calling it valid" do
@@ -560,6 +560,34 @@ RSpec.describe RailsAiContext::Tools::Validate do
         text = validate_js("broken.js", "function a() {\n")
 
         expect(text).to include("unmatched '{' (node is not installed; this is a bracket check only)")
+      end
+    end
+    context "with a node on PATH that cannot start" do
+      around do |example|
+        skip "a shell script is no executable on Windows" if Gem.win_platform?
+
+        previous = described_class.instance_variable_get(:@node_state)
+        path = ENV.fetch("PATH")
+        Dir.mktmpdir do |bin|
+          File.write(File.join(bin, "node"), "#!/bin/sh\necho 'Library not loaded: libsimdjson' >&2\nexit 134\n")
+          File.chmod(0o755, File.join(bin, "node"))
+          described_class.instance_variable_set(:@node_state, nil)
+          ENV["PATH"] = "#{bin}#{File::PATH_SEPARATOR}#{path}"
+          example.run
+        end
+      ensure
+        ENV["PATH"] = path if path
+        described_class.instance_variable_set(:@node_state, previous)
+      end
+
+      it "skips each file with one line on why, and no loader error" do
+        text = validate_js("hello_controller.js", "export default class {}\n")
+
+        expect(text).to include("- tmp/js_check/hello_controller.js - skipped (node is on PATH but `node --version` fails, " \
+                                "so only bracket balance was checked)")
+        expect(text).not_to include("Library not loaded")
+        expect(validate_js("broken.js", "function a() {\n"))
+          .to include("unmatched '{' (node is on PATH but `node --version` fails; this is a bracket check only)")
       end
     end
   end
@@ -666,6 +694,13 @@ RSpec.describe RailsAiContext::Tools::Validate do
       expect(ok).to be true
     end
 
+    it "keeps a bracket after an escaped quote inside the string" do
+      # JS: var x = "a\"{"; holds the string a"{ and is balanced. Read the
+      # \" as a closing quote and the { lands outside the string, unmatched.
+      ok, = validate_js('var x = "a\\"{"; var y = 1;')
+      expect(ok).to be true
+    end
+
     # ── Comment handling ──────────────────────────────────────────
 
     it "ignores brackets inside line comments" do
@@ -685,6 +720,66 @@ RSpec.describe RailsAiContext::Tools::Validate do
 
     it "does not treat /* inside a string as a block comment" do
       ok, = validate_js('var x = "/* not a comment */"; var y = {};')
+      expect(ok).to be true
+    end
+
+    # ── Regex literals ────────────────────────────────────────────
+
+    it "ignores a bracket or a quote inside a regex literal" do
+      ok, = validate_js("const r = /\\(/;\nconst q = s => s.replace(/'/g, \"\");\nif (/[/)]/.test(x)) { return /}/ }\n")
+      expect(ok).to be true
+    end
+
+    it "still reads a slash after a value as division" do
+      ok, msg = validate_js("var x = (a) / 2 + b / (c;\n")
+      expect(ok).to be false
+      expect(msg).to include("unmatched '('")
+    end
+
+    it "reads a slash after a postfix ++ or -- as division" do
+      ok, = validate_js("foo(i++ / 2);\nbar(j-- / 2);\n")
+      expect(ok).to be true
+    end
+
+    it "opens a regex after a multiplying *" do
+      ok, = validate_js("const n = count * /\\(/.source.length;\n")
+      expect(ok).to be true
+    end
+
+    it "keeps a regex that starts with >" do
+      ok, = validate_js("const parts = s.split(/>/); const t = s.replace(/>)/g, \"\");\n")
+      expect(ok).to be true
+    end
+
+    it "rereads a slash as division when no regex closes on its line" do
+      ok, = validate_js("const v = [{ a: 1 } / (2 + (3))].length;\nfoo(/x/, (d));\n")
+      expect(ok).to be true
+    end
+
+    it "ends a regex at a line break after a backslash, so 4,000 lines of `=/[\\` read in a fraction of a second", :cpu_timed do
+      result = nil
+      expect(cpu_seconds { result = validate_js("=/[\\\n" * 4_000) }).to be < 1
+      expect(result.first(2)).to eq([ false, "unmatched '['" ])
+    end
+
+    it "still finds an unmatched bracket on a line a misread slash opens" do
+      ok, msg = validate_js("const half = { a: 1 } / (2;\n")
+      expect(ok).to be false
+      expect(msg).to include("unmatched '('")
+    end
+
+    it "reads the slashes of JSX tags as tags" do
+      ok, = validate_js(<<~JS)
+        export default function List({ items }) {
+          return (
+            <ul>
+              {items.map((i) => <Item key={i} />)}<Footer />
+              {items.map((i) => (<li key={i}>{i}</li>))}<li>end</li>
+              {items.map((i) => <td>{i}/{items.length}</td>)}
+            </ul>
+          );
+        }
+      JS
       expect(ok).to be true
     end
 

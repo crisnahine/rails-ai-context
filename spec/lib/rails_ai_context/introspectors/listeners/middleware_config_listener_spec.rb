@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::MiddlewareConfigListener do
   it "detects config.middleware.use" do
@@ -125,5 +124,13 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MiddlewareConfigListene
   it "includes line locations" do
     results = parse_and_dispatch("config.middleware.use Rack::Deflater")
     expect(results.first[:location]).to eq(1)
+  end
+
+  it "detects config.middleware.insert with a numeric index arg" do
+    results = parse_and_dispatch("config.middleware.insert 0, Rack::Deflater")
+
+    expect(results.size).to eq(1)
+    expect(results.first[:action]).to eq("insert")
+    expect(results.first[:middleware]).to eq("Rack::Deflater")
   end
 end

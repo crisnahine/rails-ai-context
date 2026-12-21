@@ -44,14 +44,46 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
           end
         end
       end
+
+      it "reads morph set through turbo-rails' helpers, from a layout or a view, and a single-quoted meta tag" do
+        {
+          "layouts/application.html.erb" => "<head><%= turbo_refreshes_with method: :morph, scroll: :preserve %></head>\n",
+          "posts/index.html.erb" => "<% turbo_refreshes_with(scroll: :preserve, method: :morph) %>\n",
+          "layouts/admin.html.erb" => "<head><%= turbo_refresh_method_tag(:morph) %></head>\n",
+          "layouts/plain.html.erb" => "<meta name='turbo-refresh-method' content='morph'>\n",
+          "layouts/wrapped.html.erb" => "<head><%= turbo_refreshes_with(\n  method: :morph,\n  scroll: :preserve) %></head>\n",
+          "layouts/string.html.erb" => "<head><%= turbo_refreshes_with scroll: :preserve,\n  method: \"morph\" %></head>\n",
+          "layouts/tag.html.erb" => "<head><%= turbo_refresh_method_tag(\n  \"morph\") %></head>\n",
+          "layouts/haml.html.haml" => "%head\n  = turbo_refreshes_with method: :morph\n"
+        }.each do |name, source|
+          Dir.mktmpdir do |dir|
+            FileUtils.mkdir_p(File.dirname(File.join(dir, "app/views", name)))
+            File.write(File.join(dir, "app/views", name), source)
+
+            expect(described_class.new(RailsAiContext::StaticApp.new(dir)).call[:morph_meta]).to be(true), name
+          end
+        end
+      end
+
+      it "does not read morph from replace, a commented-out helper, or a meta tag outside the layouts" do
+        {
+          "layouts/application.html.erb" => "<head><%= turbo_refreshes_with method: :replace %></head>\n",
+          "layouts/admin.html.erb" => "<head><%# turbo_refreshes_with method: :morph %></head>\n",
+          "posts/index.html.erb" => %(<p>name="turbo-refresh-method" content="morph"</p>\n),
+          "layouts/wrapped.html.erb" => "<head><%= turbo_refreshes_with(\n  method: :replace,\n  scroll: :preserve) %></head>\n<p>morph</p>\n",
+          "layouts/other.html.erb" => "<head><%= turbo_refreshes_with scroll: :preserve %><%= other method: :morph %></head>\n"
+        }.each do |name, source|
+          Dir.mktmpdir do |dir|
+            FileUtils.mkdir_p(File.dirname(File.join(dir, "app/views", name)))
+            File.write(File.join(dir, "app/views", name), source)
+
+            expect(described_class.new(RailsAiContext::StaticApp.new(dir)).call[:morph_meta]).to be(false), name
+          end
+        end
+      end
     end
 
     describe "permanent_elements" do
-      it "returns an array of elements with data-turbo-permanent" do
-        expect(result[:permanent_elements]).to be_an(Array)
-        expect(result[:permanent_elements].size).to be >= 2
-      end
-
       it "extracts id from permanent elements" do
         element_with_id = result[:permanent_elements].find { |e| e[:id] == "main-content" }
         expect(element_with_id).not_to be_nil
@@ -64,10 +96,6 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
     end
 
     describe "turbo_drive_settings" do
-      it "returns a hash of turbo drive attribute counts" do
-        expect(result[:turbo_drive_settings]).to be_a(Hash)
-      end
-
       it "counts data-turbo-action occurrences" do
         expect(result[:turbo_drive_settings][:"data-turbo-action"]).to be >= 1
       end
@@ -78,13 +106,47 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
           File.write(File.join(dir, "app/views/posts/index.html.haml"),
                      %(%a{ "data-turbo": "false", "data-turbo-action" => "replace" } x\n))
           File.write(File.join(dir, "app/views/posts/show.html.erb"),
-                     %(<%= link_to "x", "/", data: { "data-turbo" => "false" } %>\n) +
+                     %(<%= link_to "x", "/", "data-turbo" => "false" %>\n) +
                      %(<%= link_to "y", "/", "data-turbo": false %>\n))
 
           counts = described_class.new(double(root: dir)).send(:extract_turbo_drive_settings)
 
           expect(counts[:"data-turbo-false"]).to eq(3)
           expect(counts[:"data-turbo-action"]).to eq(1)
+        end
+      end
+
+      it "counts the Rails data hash keys turbo: false and turbo_preload:" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "app/views/posts"))
+          File.write(File.join(dir, "app/views/posts/index.html.erb"),
+                     %(<%= link_to "x", "/", data: { turbo: false } %>\n) +
+                     %(<%= button_to "z", "/", data: { turbo: "false" } %>\n) +
+                     %(<%= link_to "y", "/", data: { turbo_preload: true } %>\n) +
+                     %(<%= link_to "w", "/", data: { turbo: true } %>\n))
+
+          counts = described_class.new(double(root: dir)).send(:extract_turbo_drive_settings)
+
+          expect(counts[:"data-turbo-false"]).to eq(2)
+          expect(counts[:"data-turbo-preload"]).to eq(1)
+        end
+      end
+
+      it "reads the data hash the way Rails writes it: any key spelling, dasherized, and only under data:" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "app/views/posts"))
+          File.write(File.join(dir, "app/views/posts/index.html.erb"),
+                     %(<%= link_to "a", "/", data: { "turbo" => false } %>\n) +
+                     %(<%= link_to "b", "/", data: { :turbo => "false", "turbo-preload" => true } %>\n) +
+                     %(<%= link_to "c", "/", data: { turbo_action: :replace } %>\n) +
+                     %(<%= render "row", locals: { turbo: false, turbo_preload: true } %>\n) +
+                     %(<%= link_to "d", "/", data: { "data-turbo" => false, turbo_preload: nil } %>\n))
+          File.write(File.join(dir, "app/views/posts/show.html.haml"),
+                     %(%a{ data: { turbo: false } } x\n%a(data-turbo="false") y\n))
+
+          counts = described_class.new(double(root: dir)).send(:extract_turbo_drive_settings)
+
+          expect(counts).to eq("data-turbo-false": 4, "data-turbo-action": 1, "data-turbo-preload": 1)
         end
       end
 
@@ -102,10 +164,6 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
     end
 
     describe "turbo_stream_responses" do
-      it "returns an array of controller actions with turbo_stream responses" do
-        expect(result[:turbo_stream_responses]).to be_an(Array)
-      end
-
       it "detects format.turbo_stream in PostsController#create" do
         response = result[:turbo_stream_responses].find { |r| r[:controller] == "PostsController" && r[:action] == "create" }
         expect(response).not_to be_nil
@@ -136,15 +194,6 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
     end
 
     describe "turbo_native" do
-      it "returns a hash with turbo native keys" do
-        native = result[:turbo_native]
-        expect(native).to be_a(Hash)
-        expect(native).to have_key(:detected)
-        expect(native).to have_key(:native_helpers)
-        expect(native).to have_key(:native_navigation)
-        expect(native).to have_key(:native_conditionals)
-      end
-
       it "returns false for detected when no native include" do
         expect(result[:turbo_native][:detected]).to be false
       end
@@ -236,14 +285,6 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
         { model: "Comment", macro: "broadcasts_to", stream: nil, streams: [ [ { expr: "post" }, { literal: "comments" } ] ],
           file: "app/models/comment.rb", line: 7, snippet: "broadcasts_to ->(comment) { [comment.post, :comments] }" }
       ])
-    end
-
-    it "records every broadcast, subscription and frame with its file and line" do
-      result = described_class.new(app).call
-
-      expect(result[:model_broadcasts]).to include(a_hash_including(model: "Comment", macro: "broadcasts_to", file: "app/models/comment.rb", line: an_instance_of(Integer)))
-      expect(result[:stream_subscriptions]).to include(a_hash_including(stream: "@post", file: "app/views/posts/index.html.erb"))
-      expect(result[:turbo_frames]).to include(a_hash_including(id: "dom_id(@post, :edit)", file: "app/views/posts/index.html.erb"))
     end
 
     it "keeps the subscription's line and source" do
@@ -356,6 +397,28 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
         result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
 
         expect(result[:permanent_elements]).to eq([ { file: "posts/show.html.erb", id: "inside" } ])
+        expect(result[:turbo_drive_settings][:"data-turbo-false"]).to eq(1)
+        expect(result[:turbo_native][:native_conditionals]).to eq(1)
+      end
+    end
+  end
+
+  describe "views only under a pack's views root" do
+    it "reads permanent elements, drive settings and native conditionals from the files it lists frames from" do
+      Dir.mktmpdir do |dir|
+        views = File.join(dir, "packs", "web", "app", "views", "posts")
+        FileUtils.mkdir_p(views)
+        File.write(File.join(views, "show.html.erb"), <<~ERB)
+          <%= turbo_frame_tag "post" do %><% end %>
+          <div data-turbo-permanent id="player"></div>
+          <a data-turbo="false">x</a>
+          <% if turbo_native_app? %><% end %>
+        ERB
+
+        result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
+
+        expect(result[:turbo_frames].map { |frame| frame[:id] }).to eq([ "post" ])
+        expect(result[:permanent_elements]).to eq([ { file: "posts/show.html.erb", id: "player" } ])
         expect(result[:turbo_drive_settings][:"data-turbo-false"]).to eq(1)
         expect(result[:turbo_native][:native_conditionals]).to eq(1)
       end
@@ -542,6 +605,30 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
     end
   end
 
+  it "does not list a controller under native helpers or navigation for names only in a comment" do
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "app", "controllers"))
+      File.write(File.join(dir, "app", "controllers", "posts_controller.rb"), <<~RUBY)
+        class PostsController < ApplicationController
+          # later: recede_or_redirect_to and turbo_native_app?
+          def index; end
+        end
+      RUBY
+      File.write(File.join(dir, "app", "controllers", "trips_controller.rb"), <<~RUBY)
+        class TripsController < ApplicationController
+          def create
+            return recede_or_redirect_to(root_path) if hotwire_native_app?
+          end
+        end
+      RUBY
+
+      native = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:turbo_native]
+
+      expect(native[:native_helpers]).to eq([ "app/controllers/trips_controller.rb" ])
+      expect(native[:native_navigation]).to eq([ { file: "app/controllers/trips_controller.rb", method: "recede_or_redirect_to" } ])
+    end
+  end
+
   describe "model broadcasts across every model directory" do
     it "names a pack model and a namespaced model by their declared names" do
       Dir.mktmpdir do |dir|
@@ -608,6 +695,36 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
       end
     end
 
+    it "keeps a frame id or src written as an expression whole" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/views/posts"))
+        File.write(File.join(dir, "app/views/posts/show.html.erb"),
+                   %(<%= turbo_frame_tag dom_id(post) + "_edit", src: "/items?page=" + page do %>\n<% end %>\n) +
+                   %(<%= turbo_frame_tag :"post_\#{id}", src: "/x" %>\n))
+
+        result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
+
+        expect(result[:turbo_frames].map { |f| f[:id] }).to eq([ %(dom_id(post) + "_edit"), "post_\#{id}" ])
+        expect(result[:turbo_frames].map { |f| f[:src] }).to eq([ %("/items?page=" + page), "/x" ])
+      end
+    end
+
+    it "unquotes an interpolated frame id or src whose interpolation holds a quoted string" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/views/posts"))
+        File.write(File.join(dir, "app/views/posts/show.html.erb"),
+                   %(<%= turbo_frame_tag "tab_\#{params["tab"]}" do %><% end %>\n) +
+                   %(<%= turbo_frame_tag "post", src: "/items/\#{item["id"]}" do %><% end %>\n) +
+                   %(<%= turbo_frame_tag 'say "hi"' %>\n) +
+                   %(<%= turbo_frame_tag :"caf\u00e9_\#{id}" %>\n))
+
+        result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
+
+        expect(result[:turbo_frames].map { |f| f[:id] }).to eq([ %(tab_\#{params["tab"]}), "post", %(say "hi"), "caf\u00e9_\#{id}" ])
+        expect(result[:turbo_frames].map { |f| f[:src] }).to eq([ nil, %(/items/\#{item["id"]}), nil, nil ])
+      end
+    end
+
     it "reads a frame id after a space before the paren, and only from turbo_frame_tag itself" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app/views/posts"))
@@ -666,6 +783,20 @@ RSpec.describe RailsAiContext::Introspectors::TurboIntrospector do
       expect(result[:turbo_frames].map { |f| f.slice(:id, :src, :line, :snippet) }).to eq([
         { id: "lazy", src: "posts_path", line: 1, snippet: %(<%= turbo_frame_tag "lazy",) },
         { id: "eager", src: nil, line: 3, snippet: %(<%= turbo_frame_tag "eager" %>) }
+      ])
+    end
+
+    it "reads a subscription's array as the parts Turbo joins, nested arrays flattened" do
+      result = result_for("app/views/articles/show.html.erb" => <<~ERB)
+        <%= turbo_stream_from ["rooms", :lobby] %>
+        <%= turbo_stream_from [@article, ["comments"]] %>
+        <%= turbo_stream_from *streams %>
+      ERB
+
+      expect(result[:stream_subscriptions].map { |s| s[:parts] }).to eq([
+        [ { literal: "rooms" }, { literal: "lobby" } ],
+        [ { expr: "@article" }, { literal: "comments" } ],
+        nil
       ])
     end
 

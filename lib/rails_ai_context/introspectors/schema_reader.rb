@@ -14,10 +14,10 @@ module RailsAiContext
     # Callers keep their own output shapes: this reads the dump, it does not
     # decide how a table is reported.
     #
-    # `SchemaReader.for(root)` answers the question-level API (tables,
-    # column?, any_column?, defaults_for) from whichever source the app
-    # committed - schema.rb, structure.sql, or a migration replay - so no
-    # caller has to name a file or go empty-handed on a structure.sql app.
+    # `SchemaReader.for(root)` answers the question-level API (tables, column?,
+    # any_column?) from whichever source the app committed - schema.rb,
+    # structure.sql, or a migration replay - so no caller has to name a file
+    # or go empty-handed on a structure.sql app.
     class SchemaReader
       # The source-choosing entry. Mirrors the schema introspector's cascade:
       # a dump that parses to zero tables falls through to the next source.
@@ -121,11 +121,6 @@ module RailsAiContext
         parse[:schemas]
       end
 
-      # The app's Rails version, else the one the dump is stamped with: the connection's naming.
-      def rails_version
-        parse[:rails_version]
-      end
-
       # The Rails version that wrote the dump, from its stamp, else the app's: the dump's naming.
       def dump_version
         parse[:dump_version]
@@ -169,14 +164,6 @@ module RailsAiContext
       # @return [Hash] table name => why the dumper wrote a comment in its place
       def not_dumped
         parse[:not_dumped]
-      end
-
-      # Declared defaults for one table, as source text. Callers report these
-      # verbatim when the live database returns no default.
-      def defaults_for(table)
-        columns_for(table).each_with_object({}) do |column, defaults|
-          defaults[column[:name]] = column[:default] unless column[:default].nil?
-        end
       end
 
       def column?(table, name)

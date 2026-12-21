@@ -863,7 +863,7 @@ RSpec.describe RailsAiContext::SqlGate do
     end
 
     it "runs a statement with an escaped quote or an escaped backslash in a string, and reads a backslash as an ordinary character on SQLite" do
-      [ %q(SELECT 'it\'s' AS v), %q(SELECT 'a\\b' AS v), %q(SELECT id FROM posts WHERE title = 'it\'s' AND id > 1),
+      [ %q(SELECT 'it\'s' AS v), %q(SELECT 'a\\\\b' AS v), %q(SELECT 'C:\\\\' AS dir, 'a;b' AS v), %q(SELECT id FROM posts WHERE title = 'it\'s' AND id > 1),
         "SELECT id FROM posts WHERE title LIKE '%@mysql.com'", %q(SELECT "say \"hi\"" AS v) ].each do |sql|
         expect(runs?(sql, :mysql)).to be(true), sql
       end
@@ -1248,6 +1248,14 @@ RSpec.describe RailsAiContext::SqlGate do
       expect(plan_refusal(scan([ "ROW(id, email, password_digest, api_token)" ]))).to include("plan uses the secret column `password_digest`")
     end
 
+    it "says how to release a secret column the plan refuses, as the statement check does" do
+      hint = 'add "api_token" to query_allowed_columns in .rails-ai-context.yml'
+      expect(plan_refusal(scan([ "u.id" ], "Filter" => "(u.api_token IS NOT NULL)"))).to include("plan uses the secret column `api_token`", hint)
+      top = { "Node Type" => "Result", "Output" => [ "(ROW(1, 'x') < ROW($0, $1))" ],
+              "Plans" => [ { "Node Type" => "Seq Scan", "Relation Name" => "users", "Alias" => "u", "Output" => [ "u.id", "u.api_token" ] } ] }
+      expect(plan_refusal(top)).to include("passes the secret column `api_token` through", hint)
+    end
+
     it "runs a secret column as a plain pass-through output, for redaction to filter" do
       expect(plan_refusal(scan([ "id", "email", "password_digest", "u.api_token" ]))).to be_nil
     end
@@ -1356,9 +1364,9 @@ RSpec.describe RailsAiContext::SqlGate do
         { "Node Type" => "Seq Scan", "Parent Relationship" => "Outer", "Relation Name" => "users", "Alias" => "users", "Output" => columns }.merge(extra)
       end
 
-      def init_plan(node, returns = "$0")
+      def init_plan(node)
         { "Node Type" => "Result", "Output" => [ "$0" ],
-          "Plans" => [ node.merge("Parent Relationship" => "InitPlan", "Subplan Name" => "InitPlan 1 (returns #{returns})") ] }
+          "Plans" => [ node.merge("Parent Relationship" => "InitPlan", "Subplan Name" => "InitPlan 1 (returns $0)") ] }
       end
 
       def aggregate(output, child = users_scan, extra = {})
@@ -1472,9 +1480,9 @@ RSpec.describe RailsAiContext::SqlGate do
         %w[rac_p_a rac_p_b rac_parent rac_child].flat_map { |name| [ name, "public.#{name}" ] }.to_h { |name| [ name, %w[id email salt] ] }
       end
 
-      def member(relation, as, columns = %w[id email salt], extra = {})
+      def member(relation, as, columns = %w[id email salt])
         { "Node Type" => "Seq Scan", "Parent Relationship" => "Member", "Relation Name" => relation, "Schema" => "public", "Alias" => as,
-          "Output" => columns.map { |column| "#{as}.#{column}" } }.merge(extra)
+          "Output" => columns.map { |column| "#{as}.#{column}" } }
       end
 
       def append(as = "rac_p", extra = {})
@@ -1624,6 +1632,22 @@ RSpec.describe RailsAiContext::SqlGate do
         .and include("not on rails_query's list of read-only VOLATILE functions")
     end
 
+    it "asks pg_proc about a function the plan prints in double quotes" do
+      allow(connection).to receive(:select_values).and_return([ "bumpcounter" ])
+      view = { "Node Type" => "Result", "Output" => [ %("BumpCounter"()), %(public."Odd""Name"(1)) ] }
+      expect(plan_refusal(view)).to include("function bumpcounter is VOLATILE")
+      expect(connection).to have_received(:select_values).with(a_string_including("'bumpcounter'", %('odd"name')))
+    end
+
+    it "asks pg_proc about a name outside ASCII as the server folds it, and reads a whole name that holds one or a $" do
+      asked = []
+      allow(connection).to receive(:select_values) { |sql| asked << sql and [] }
+      allow(RailsAiContext::DatabaseFamily::PostgresqlRuntime).to receive(:plan).and_return({ "Node Type" => "Result", "Output" => [ %("\u00DCberBump"()) ] })
+      refusal("SELECT 1 LIMIT \u00DCberZap() + rac$zap()", :postgresql)
+      expect(asked.join).to include("'\u00DCberbump'", "'\u00FCberbump'", "'\u00DCberzap'", "'rac$zap'")
+      expect(asked.join).not_to include("'berzap'", "'zap'")
+    end
+
     it "runs functions that only read once pg_proc shows the app defines none of their names" do
       top = { "Node Type" => "Result", "Output" => [ "pg_total_relation_size('orders')", "pg_database_size('app')", "pg_is_in_recovery()" ] }
       expect(plan_refusal(top)).to be_nil
@@ -1649,7 +1673,8 @@ RSpec.describe RailsAiContext::SqlGate do
 
       it "refuses the statement when planning answers no plan" do
         allow(runtime).to receive(:plan).and_return(nil)
-        [ "SELECT * FROM users", "WITH u AS (SELECT * FROM users) SELECT * FROM u", "EXPLAIN ANALYZE SELECT * FROM users" ].each do |sql|
+        [ "SELECT * FROM users", "WITH u AS (SELECT * FROM users) SELECT * FROM u", "EXPLAIN ANALYZE SELECT * FROM users",
+          "EXPLAIN ANALYSE SELECT * FROM users" ].each do |sql|
           expect(refusal(sql, :postgresql)).to include("its plan could not be read"), sql
         end
       end
@@ -1693,9 +1718,10 @@ RSpec.describe RailsAiContext::SqlGate do
         expect(connection).not_to have_received(:select_values)
       end
 
-      it "plans whatever a leading EXPLAIN would run, in either spelling of its options" do
-        [ "EXPLAIN VALUES (1)", "EXPLAIN (ANALYZE, VERBOSE) VALUES (1)", "EXPLAIN ANALYZE VERBOSE VALUES (1)" ].each { |sql| check(sql, :postgresql) }
-        expect(runtime).to have_received(:plan).with(connection, "VALUES (1)", a_value_within(1).of(5), generic: false).exactly(3).times
+      it "plans whatever a leading EXPLAIN would run, in either form of its options and either spelling of ANALYZE" do
+        [ "EXPLAIN VALUES (1)", "EXPLAIN (ANALYZE, VERBOSE) VALUES (1)", "EXPLAIN ANALYZE VERBOSE VALUES (1)",
+          "EXPLAIN ANALYSE VALUES (1)", "explain analyse verbose VALUES (1)", "EXPLAIN (ANALYSE, VERBOSE) VALUES (1)" ].each { |sql| check(sql, :postgresql) }
+        expect(runtime).to have_received(:plan).with(connection, "VALUES (1)", a_value_within(1).of(5), generic: false).exactly(6).times
 
         check("EXPLAIN (ANALYZE) (SELECT 1)", :postgresql)
         expect(runtime).to have_received(:plan).with(connection, "(SELECT 1)", a_value_within(1).of(5), generic: false)

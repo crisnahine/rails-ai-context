@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "tmpdir"
+require "fileutils"
 
 RSpec.describe RailsAiContext::Tools::GetControllers, "hydration" do
   before do
@@ -56,16 +58,31 @@ RSpec.describe RailsAiContext::Tools::GetControllers, "hydration" do
   context "when hydration_enabled is true" do
     let(:hydration_enabled) { true }
 
+    # The hydrator parses the file on disk: the test app's
+    # app/controllers/posts_controller.rb, which names Post.
     it "includes schema hints when controller references models" do
-      # The hydrator needs a real file on disk to parse. Use the test app's controller.
-      source_path = Rails.root.join("app", "controllers", "posts_controller.rb")
-      # Only test if the source file exists (Combustion test app)
-      skip "No posts_controller.rb in test app" unless File.exist?(source_path)
-
       result = described_class.call(controller: "PostsController")
       text = result.content.first[:text]
       expect(text).to include("Schema Hints")
       expect(text).to include("Post")
+    end
+
+    { "a controller" => {}, "an action" => { action: "index" } }.each do |mode, extra|
+      it "marks #{mode}'s answer hydrated and names the models its hints hold" do
+        result = described_class.call(controller: "PostsController", **extra)
+
+        expect(described_class.hydrated?(result)).to be(true)
+        expect(described_class.hint_models(result)).to eq([ "Post" ])
+      end
+
+      it "leaves #{mode}'s hints out for a composer that asks, and still names the models" do
+        result = RailsAiContext::Tools::GetContext.compose_without_hints(described_class, controller: "PostsController", **extra)
+
+        expect(result.content.first[:text]).not_to include("Schema Hints")
+        expect(described_class.hydrated?(result)).to be(false)
+        expect(described_class.hint_models(result)).to eq([ "Post" ])
+        expect(described_class.call(controller: "PostsController", **extra).content.first[:text]).to include("## Schema Hints")
+      end
     end
   end
 
@@ -81,8 +98,20 @@ RSpec.describe RailsAiContext::Tools::GetControllers, "hydration" do
 
   context "when controller has no model references" do
     let(:hydration_enabled) { true }
+    let(:tmpdir) { Dir.mktmpdir }
 
+    # A real file, so the hydrator parses it and finds no model; with no
+    # file the tool never calls the hydrator at all.
     before do
+      FileUtils.mkdir_p(File.join(tmpdir, "app", "controllers"))
+      File.write(File.join(tmpdir, "app", "controllers", "health_controller.rb"), <<~RUBY)
+        class HealthController < ApplicationController
+          def index
+            render json: { status: "ok" }
+          end
+        end
+      RUBY
+      allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(tmpdir))
       allow(described_class).to receive(:cached_context).and_return({
         controllers: {
           controllers: {
@@ -90,7 +119,8 @@ RSpec.describe RailsAiContext::Tools::GetControllers, "hydration" do
               actions: %w[index],
               filters: [],
               strong_params: [],
-              parent_class: "ApplicationController"
+              parent_class: "ApplicationController",
+              file: "app/controllers/health_controller.rb"
             }
           }
         },
@@ -99,10 +129,11 @@ RSpec.describe RailsAiContext::Tools::GetControllers, "hydration" do
       })
     end
 
+    after { FileUtils.remove_entry(tmpdir) }
+
     it "does not include schema hints section" do
       result = described_class.call(controller: "HealthController")
       text = result.content.first[:text]
-      # No source file for HealthController, so hydrator returns empty
       expect(text).not_to include("Schema Hints")
     end
   end

@@ -303,8 +303,81 @@ RSpec.describe RailsAiContext::Introspectors::EnvConfigIntrospector do
       expect(notable["cache_store"]).to eq(":memory_store if Rails.root.join('tmp', 'caching-dev.txt').exist?, else :null_store")
     end
 
+    it "names a case arm by what it matches, so the when value does not read as the one in force" do
+      File.write(File.join(tmpdir, "config", "environments", "development.rb"), <<~RUBY)
+        Rails.application.configure do
+          case ENV["CACHE"]
+          when "redis" then config.cache_store = :redis_cache_store
+          else config.cache_store = :memory_store
+          end
+        end
+      RUBY
+
+      expect(notable["cache_store"]).to eq(":redis_cache_store when ENV[\"CACHE\"] is \"redis\", :memory_store when ENV[\"CACHE\"] is none of \"redis\"")
+    end
+
+    it "names the else of an unless after the arm it is the else of" do
+      File.write(File.join(tmpdir, "config", "environments", "development.rb"), <<~RUBY)
+        Rails.application.configure do
+          unless Rails.env.test?
+            config.cache_store = :redis_cache_store
+          else
+            config.cache_store = :null_store
+          end
+        end
+      RUBY
+
+      expect(notable["cache_store"]).to eq(":redis_cache_store unless Rails.env.test?, else :null_store")
+    end
+
+    it "keeps the whole condition on the else of an if nested under another, which runs only when the outer holds" do
+      File.write(File.join(tmpdir, "config", "environments", "development.rb"), <<~RUBY)
+        Rails.application.configure do
+          if ENV["D"]
+            if ENV["E"]
+              config.cache_store = :redis_cache_store
+            else
+              config.cache_store = :null_store
+            end
+          end
+        end
+      RUBY
+
+      expect(notable["cache_store"]).to eq(":redis_cache_store if ENV[\"D\"] and if ENV[\"E\"], :null_store if ENV[\"D\"] and unless ENV[\"E\"]")
+    end
+
+    it "keeps each condition on two guarded lines, which are no if and its else" do
+      File.write(File.join(tmpdir, "config", "environments", "development.rb"), <<~RUBY)
+        Rails.application.configure do
+          config.cache_store = :redis_cache_store unless ENV["X"]
+          config.cache_store = :null_store if ENV["X"]
+        end
+      RUBY
+
+      expect(notable["cache_store"]).to eq(":redis_cache_store unless ENV[\"X\"], :null_store if ENV[\"X\"]")
+    end
+
     it "leaves an unconditional assignment alone" do
       expect(notable["eager_load"]).to eq("false")
+    end
+
+    # The running environment's file is the one the booted app has already
+    # resolved, so it names the branch that ran, as `rails_get_config` does.
+    it "names the running app's value for the current environment's file" do
+      File.write(File.join(tmpdir, "config", "environments", "#{Rails.env}.rb"), <<~RUBY)
+        Rails.application.configure do
+          if Rails.root.join('tmp', 'caching-dev.txt').exist?
+            config.cache_store = :memory_store
+          else
+            config.cache_store = :null_store
+          end
+        end
+      RUBY
+      allow(Rails.application.config).to receive(:cache_store).and_return(:null_store)
+
+      current = introspector.call[:environments].find { |e| e[:name] == Rails.env.to_s }
+
+      expect(current[:notable]["cache_store"]).to eq(":null_store")
     end
   end
 
@@ -366,20 +439,37 @@ RSpec.describe RailsAiContext::Introspectors::EnvConfigIntrospector do
     end
   end
 
+  # Unbooted, the files are all there is: a booted app's config may be
+  # half-built, so the running environment's file names every branch.
   describe "static tier" do
-    it "is declared files-only, so call serves the same data unbooted" do
+    it "is declared files-only, so call reads the files unbooted and asks no live value" do
+      File.write(File.join(env_dir, "#{Rails.env}.rb"), <<~RUBY)
+        Rails.application.configure do
+          if ENV["CACHE"]
+            config.cache_store = :memory_store
+          else
+            config.cache_store = :null_store
+          end
+        end
+      RUBY
+      allow(Rails.application.config).to receive(:cache_store).and_return(:null_store)
+      RailsAiContext.tier = :static
+
+      result = described_class.new(RailsAiContext::StaticApp.new(app.root)).call
+      current = result[:environments].find { |e| e[:name] == Rails.env.to_s }
+
       expect(described_class.static_tier).to eq(:files_only)
-      expect(introspector.call[:count]).to eq(2)
+      expect(result[:count]).to eq(3)
+      expect(current[:notable]["cache_store"]).to eq(":memory_store if ENV[\"CACHE\"], else :null_store")
+    ensure
+      RailsAiContext.tier = :runtime
     end
   end
 
   describe "config/application.rb" do
     def application(files)
       Dir.mktmpdir do |dir|
-        files.each do |path, body|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), body)
-        end
+        write_files(dir, files)
         described_class.new(RailsAiContext::StaticApp.new(dir)).call[:application]
       end
     end

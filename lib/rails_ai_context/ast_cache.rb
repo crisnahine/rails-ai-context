@@ -62,7 +62,7 @@ module RailsAiContext
     # (1ms to 4ms on Linux, a second on HFS+ and ext3), so a same-size rewrite
     # inside one tick keeps the whole stat. As git does with its index, a stat
     # is trusted only for a file already this much older than the read.
-    # ponytail: two seconds covers 1s mtimes (HFS+, ext3); a filesystem whose
+    # shortcut: two seconds covers 1s mtimes (HFS+, ext3); a filesystem whose
     # clock is coarser still, or one another host writes with a skewed clock,
     # needs a wider window.
     RACY_WINDOW = 2
@@ -124,7 +124,7 @@ module RailsAiContext
 
     # The grammar prism parses `ruby` with: its own major.minor, the oldest prism
     # knows for an older Ruby, and nil (the newest) for one newer than prism knows.
-    # ponytail: Ruby 3.1 and 3.2 parse as 3.3; syntax only they accept reads as an error.
+    # shortcut: Ruby 3.1 and 3.2 parse as 3.3; syntax only they accept reads as an error.
     def self.prism_version(ruby)
       wanted = ruby.to_s.b[/\A\d+\.\d+/]
       return nil unless wanted

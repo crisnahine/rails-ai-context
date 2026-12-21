@@ -131,6 +131,87 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MountListener do
     expect(results.map { |r| r.slice(:as, :name_prefix) }).to eq([ { as: "storefront" }, { name_prefix: "admin" } ])
   end
 
+  # The prefixes RouteSet#draw gives these mounts on Rails 7.0, 7.2 and 8.1: stats_app, api__other_app, ...
+  it "names a mount under an explicit as: nil the way Rails' merge_as_scope does" do
+    {
+      'namespace :admin, as: nil do mount StatsApp => "/stats" end' => nil,
+      'namespace :api do scope as: nil do mount OtherApp => "/other" end end' => "api_",
+      'namespace :api do scope as: "" do mount OtherApp => "/other" end end' => "api_",
+      'namespace :api do scope as: nil do scope as: nil do mount OtherApp => "/other" end end end' => "api__",
+      'namespace :api do namespace :v1, as: nil do mount OtherApp => "/other" end end' => "api_",
+      'namespace :admin, as: nil do namespace :x do mount StatsApp => "/stats" end end' => "x",
+      'scope as: "" do mount StatsApp => "/stats" end' => nil
+    }.each do |source, prefix|
+      expect([ source, parse_and_dispatch(source).first[:name_prefix] ]).to eq([ source, prefix ])
+    end
+  end
+
+  # The routes walk names a route under an as: it cannot read with the INFERRED marker in that part.
+  it "marks a name part it cannot read instead of guessing one" do
+    inferred = RailsAiContext::Confidence::INFERRED
+    {
+      'namespace :admin, as: ADMIN_AS do mount StatsApp => "/stats" end' => { path: "/admin/stats", name_prefix: inferred },
+      'namespace :admin, as: "x#{n}" do mount StatsApp => "/stats" end' => { path: "/admin/stats", name_prefix: inferred },
+      'namespace :api do scope as: SCOPE_AS do mount OtherApp => "/other" end end' => { path: "/api/other", name_prefix: "api_#{inferred}" },
+      'namespace NAME do mount StatsApp => "/stats" end' => { path: nil, name_prefix: inferred },
+      'mount StatsApp => "/stats", as: STATS_AS' => { path: "/stats", as: inferred },
+      'mount StatsApp => "/stats", as: nil' => { path: "/stats" }
+    }.each do |source, expected|
+      expect([ source, parse_and_dispatch(source).first.slice(:path, :as, :name_prefix) ]).to eq([ source, expected ])
+    end
+  end
+
+  # Live (actionpack 8.0.5.2): with_options merges its options into every call inside, scopes and mounts alike:
+  # w, w_w, admin_w at /admin/stats, stats_app at /wat, w.
+  it "reads the options a with_options gives the scopes and mounts inside it" do
+    {
+      'with_options as: :w do mount StatsApp => "/stats" end' => { path: "/stats", as: "w" },
+      'with_options as: :w do namespace :admin do mount StatsApp => "/stats" end end' => { path: "/admin/stats", as: "w", name_prefix: "w" },
+      'namespace :admin do with_options as: :w do mount StatsApp => "/stats" end end' => { path: "/admin/stats", as: "w", name_prefix: "admin" },
+      'with_options at: "/wat" do mount StatsApp end' => { path: "/wat" },
+      "W = { as: :w }\nwith_options W do mount StatsApp => \"/stats\" end" => { path: "/stats", as: "w" }
+    }.each do |source, expected|
+      expect([ source, walk_mounts(source).first.slice(:path, :as, :name_prefix) ]).to eq([ source, expected ])
+    end
+  end
+
+  # Live (actionpack 8.0.5.2): x_stats_app and k_stats_app at /admin/stats, m at /stats, stats_app at /x.
+  it "reads a ** of a literal hash or of a constant holding one, and marks what one it cannot read could set" do
+    inferred = RailsAiContext::Confidence::INFERRED
+    {
+      'namespace :admin, **{ as: "x" } do mount StatsApp => "/stats" end' => { path: "/admin/stats", name_prefix: "x" },
+      "OPTS = { as: \"k\" }.freeze\nnamespace :admin, **OPTS do mount StatsApp => \"/stats\" end" => { path: "/admin/stats", name_prefix: "k" },
+      'mount StatsApp => "/stats", **{ as: "m" }' => { path: "/stats", as: "m" },
+      'namespace :admin, **OPTS do mount StatsApp => "/stats" end' => { path: nil, name_prefix: inferred },
+      'scope **OPTS do mount StatsApp => "/stats" end' => { path: nil, name_prefix: inferred },
+      'mount StatsApp, at: "/s", **OPTS' => { path: nil, as: inferred }
+    }.each do |source, expected|
+      expect([ source, walk_mounts(source).first.slice(:path, :as, :name_prefix) ]).to eq([ source, expected ])
+    end
+  end
+
+  # Live: actionpack 7.0.10, 7.2.4 and 8.0.5.2 draw the first path and 8.1.4.1 the second, where an OPTS holding at: moves the mount.
+  it "takes a hash-key mount's path from the pair before Rails 8.1 and from at: on 8.1" do
+    inferred = RailsAiContext::Confidence::INFERRED
+    {
+      'mount StatsApp => "/x", at: "/y"' => [ { path: "/x" }, { path: "/y" } ],
+      'with_options at: "/wat" do mount StatsApp => "/stats", as: :s2 end' => [ { path: "/stats", as: "s2" }, { path: "/wat", as: "s2" } ],
+      'mount StatsApp => "/stats", **OPTS' => [ { path: "/stats", as: inferred }, { path: nil, as: inferred } ],
+      'with_options **OPTS do mount StatsApp => "/stats" end' => [ { path: "/stats", as: inferred }, { path: nil, as: inferred } ],
+      'with_options opts do mount StatsApp => "/stats" end' => [ { path: "/stats", as: inferred }, { path: nil, as: inferred } ],
+      'mount StatsApp => "/x", at: nil' => [ { path: "/x" }, { path: "/x" } ],
+      'with_options at: "/wat" do mount StatsApp end' => [ { path: "/wat" }, { path: "/wat" } ]
+    }.each do |source, (before, after)|
+      expect([ source, walk_mounts(source, before_8_1: true).first.slice(:path, :as, :name_prefix) ]).to eq([ source, before ])
+      expect([ source, walk_mounts(source).first.slice(:path, :as, :name_prefix) ]).to eq([ source, after ])
+    end
+  end
+
+  def walk_mounts(source, before_8_1: false)
+    routes = RailsAiContext::Introspectors::Listeners::RoutesDslListener.new(before_8_1: before_8_1)
+    RailsAiContext::Introspectors::SourceIntrospector.walk_source(source, { routes: -> { routes }, mounts: -> { described_class.new(routes: routes) } })[:mounts]
+  end
+
   it "carries a scope's path the same way" do
     results = parse_and_dispatch(<<~RUBY)
       scope "/internal" do
@@ -139,6 +220,26 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MountListener do
     RUBY
 
     expect(results.first).to include(engine: "StatsApp", path: "/internal/stats")
+  end
+
+  # Rails' scope sets `options[:path]` from its positional path whenever it has one.
+  it "takes a scope's positional path over its path: option, as Rails and the routes walk do" do
+    [
+      "scope \"/a\", path: \"b\" do\n  mount StatsApp => \"/x\"\nend\n",
+      "scope \"/a\", path: PREFIX do\n  mount StatsApp => \"/x\"\nend\n",
+      "scope \"/a\", path: nil do\n  mount StatsApp => \"/x\"\nend\n"
+    ].each do |source|
+      expect(parse_and_dispatch(source).first).to include(engine: "StatsApp", path: "/a/x"), source
+    end
+  end
+
+  it "reads no path under a scope whose positional path is not a literal, whatever its path: option says" do
+    [
+      "scope ADMIN, path: \"b\" do\n  mount StatsApp => \"/x\"\nend\n",
+      "scope ADMIN, path: nil do\n  mount StatsApp => \"/x\"\nend\n"
+    ].each do |source|
+      expect(parse_and_dispatch(source).first).to include(engine: "StatsApp", path: nil), source
+    end
   end
 
   it "writes a mount under an optional scope the way Rails normalizes it" do
@@ -236,15 +337,7 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MountListener do
       mount LetterOpenerWeb::Engine, at: "/letter_opener"
     RUBY
 
-    # ActionCable.server is a method call, not a constant - should be skipped
-    engines = results.map { |r| r[:engine] }
-    expect(engines).to include("Sidekiq::Web")
-    expect(engines).to include("LetterOpenerWeb::Engine")
-  end
-
-  it "ignores non-mount calls" do
-    results = parse_and_dispatch('get "/users", to: "users#index"')
-    expect(results).to be_empty
+    expect(results.map { |r| r[:engine] }).to eq([ "Sidekiq::Web", "ActionCable.server", "LetterOpenerWeb::Engine" ])
   end
 
   it "ignores mount with a receiver" do

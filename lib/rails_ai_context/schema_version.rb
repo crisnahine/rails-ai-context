@@ -13,15 +13,14 @@ module RailsAiContext
   # (mysqldump quotes the table name with backticks, pg_dump with double
   # quotes; the version literals themselves are always single-quoted).
   module SchemaVersion
-    # From the dump the app configures, then the default files.
+    # From the first dump on disk, the one Rails loads, as `applied` reads it. A
+    # dump that records no version answers nil: another format's file left from
+    # before a schema_format switch is not what the database was loaded from.
     def self.current(root)
-      Introspectors::SchemaDumpPath.candidates(root).each do |format, path|
-        next unless File.exist?(path)
+      format, path = Introspectors::SchemaDumpPath.present(root)
+      return nil unless path
 
-        version = format == :ruby ? from_schema_rb(path) : from_structure_sql(path)
-        return version if version
-      end
-      nil
+      format == :ruby ? from_schema_rb(path) : from_structure_sql(path)
     end
 
     def self.from_schema_rb(path)

@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "prism"
-require "set"
 
 module RailsAiContext
   module Introspectors
@@ -10,7 +9,8 @@ module RailsAiContext
     # extracting associations, validations, scopes, enums, callbacks,
     # macros, and methods in a single tree traversal.
     #
-    # Can be called with a file path (cached via AstCache) or a source string.
+    # Can be called with a file path or a source string; AstCache keeps either
+    # parse, a string's by a digest of its content.
     class SourceIntrospector
       # Map result keys to listener classes. Iteration order is preserved
       # (Ruby >= 1.9), but results are accessed by key - never by index.
@@ -43,7 +43,7 @@ module RailsAiContext
         walk(path)
       end
 
-      # Introspect a source string (no caching) with default listeners.
+      # Introspect a source string (cached by content digest) with default listeners.
       def self.from_source(source)
         walk_source(source)
       end
@@ -76,7 +76,9 @@ module RailsAiContext
       end
 
       # Walk a parse result the caller already holds, so a second reader of the
-      # same source does not parse it again.
+      # same source does not parse it again. Prism has parsed the tree by now, so
+      # an error here is a bug in a listener: it raises, and `Introspector#call`
+      # records it, rather than every key reading as empty.
       def self.walk_dispatch(parse_result, listener_map)
         listeners  = listener_map.transform_values { |spec| spec.is_a?(Proc) ? spec.call : spec.new }
         listeners.each_value { |listener| listener.comments = parse_result.comments }
@@ -85,13 +87,6 @@ module RailsAiContext
         dispatcher.dispatch(parse_result.value)
 
         listeners.transform_values(&:results)
-      # A bad handler name is a programming error in a listener, not a parse
-      # failure to shrug off; degrading it to empty results is the silence
-      # this whole seam exists to end.
-      rescue ListenerRegistration::UnknownEventError
-        raise
-      rescue => e
-        RailsAiContext.debug_fail(e, listener_map.keys.each_with_object({}) { |key, h| h[key] = [] }, label: "SourceIntrospector walk_dispatch")
       end
     end
   end

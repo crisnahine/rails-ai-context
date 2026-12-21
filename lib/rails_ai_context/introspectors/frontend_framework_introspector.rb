@@ -12,8 +12,6 @@ module RailsAiContext
       extend StaticTier
       static_tier :files_only
 
-      MAX_PACKAGE_JSON_SIZE = 256 * 1024 # 256 KB
-
       # Order breaks a tie, so the specific framework comes first: react comes along with
       # preact/compat, and an app that declares preact is a Preact app.
       FRAMEWORK_MARKERS = {
@@ -57,8 +55,8 @@ module RailsAiContext
 
       SCAN_SKIP_DIRS = %w[node_modules dist build .next coverage __tests__].freeze
 
+      # UI frameworks only: vite-plugin-ruby is how the app mounts, and MOUNTING_MARKERS reports it.
       VITE_IMPORT_MARKERS = {
-        "vite-plugin-ruby" => :vite_rails,
         "@vitejs/plugin-react" => :react,
         "@vitejs/plugin-vue" => :vue,
         "@sveltejs/vite-plugin-svelte" => :svelte
@@ -273,7 +271,8 @@ module RailsAiContext
 
         # package.json workspaces
         pkg_path = File.join(root, "package.json")
-        if File.exist?(pkg_path) && File.size(pkg_path) <= MAX_PACKAGE_JSON_SIZE
+        # Under the same size limit as the dependencies read from it (SafeFile, max_file_size).
+        if File.exist?(pkg_path)
           data = parse_json(pkg_path)
           if data.is_a?(Hash) && data.key?("workspaces")
             ws = data["workspaces"]
@@ -322,8 +321,7 @@ module RailsAiContext
       READS = (MANIFESTS + CONFIG_ROOT_READERS.keys).freeze
 
       def detect_frontend_roots
-        configured = RailsAiContext.configuration.respond_to?(:frontend_paths) &&
-                     RailsAiContext.configuration.frontend_paths
+        configured = RailsAiContext.configuration.frontend_paths
         if configured.is_a?(Array) && configured.any?
           return configured.filter_map { |p| { path: p, detected_from: "configuration" } if usable_dir?(p) }
         end

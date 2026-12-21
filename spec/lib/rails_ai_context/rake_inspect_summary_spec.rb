@@ -4,10 +4,7 @@ require "spec_helper"
 require "rake"
 require "tmpdir"
 
-# `ai:inspect` and the generated context files describe the same app. A count
-# qualified on one surface and bare on the other reads as two different
-# numbers for the same question.
-RSpec.describe "the ai:inspect route count" do
+RSpec.describe "the ai:inspect summary" do
   let(:context) do
     {
       app_name: "Blog",
@@ -30,9 +27,29 @@ RSpec.describe "the ai:inspect route count" do
 
   before { allow(RailsAiContext).to receive(:introspect).and_return(context) }
 
-  it "qualifies the total the way the generated context files do" do
+  # `ai:inspect` and the generated context files describe the same app. A count
+  # qualified on one surface and bare on the other reads as two different
+  # numbers for the same question.
+  it "qualifies the route total the way the generated context files do" do
     expect(invoke_rake_task("ai:inspect"))
       .to include("Routes: 2 app routes across 1 routed controller (31 total incl. framework)")
+  end
+
+  # The models section is a Hash keyed by model name, or an { error: } Hash.
+  context "when the app has models" do
+    before { context[:models] = { "Post" => { table_name: "posts" }, "User" => { table_name: "users" } } }
+
+    it "counts the models by name" do
+      expect(invoke_rake_task("ai:inspect")).to include("Models: 2")
+    end
+  end
+
+  context "when the app has architecture conventions" do
+    before { context[:conventions] = { architecture: %w[api_only hotwire] } }
+
+    it "words each key the way rails_get_conventions does" do
+      expect(invoke_rake_task("ai:inspect")).to include("Architecture: API-only mode (no views/assets), Hotwire (Turbo + Stimulus)\n")
+    end
   end
 
   # The Codex row named .codex/config.toml beside rails ai:context:codex,
@@ -40,8 +57,41 @@ RSpec.describe "the ai:inspect route count" do
   it "pairs each command with the files that command writes" do
     rows = invoke_rake_task("ai:inspect").lines.grep(/rails ai:context:/)
 
-    expect(rows.grep(/Codex CLI/).first).to match(/Codex CLI\s+AGENTS\.md\s+rails ai:context:codex/)
+    expect(rows.grep(/Codex CLI/).first).to match(%r{Codex CLI\s+AGENTS\.md \+ app/models/AGENTS\.md \+ app/controllers/AGENTS\.md\s+rails ai:context:codex})
     expect(rows.join).not_to match(/mcp\.json|config\.toml|opencode\.json/)
+  end
+
+  # A failed introspector leaves { error: } under its key. Counting inside
+  # that hash printed "Jobs: 0" as if the app had none.
+  context "when the jobs introspector failed" do
+    let(:context) do
+      {
+        app_name: "Blog", rails_version: "8.1.0", ruby_version: "3.4.0",
+        jobs: { error: "boom" },
+        _warnings: [ { introspector: "jobs", error: "boom" } ]
+      }
+    end
+
+    it "names the failed section instead of counting zero jobs" do
+      output = invoke_rake_task("ai:inspect")
+
+      expect(output).not_to include("Jobs: 0")
+      expect(output).not_to include("Mailers: 0")
+      expect(output).to include("jobs skipped: boom")
+    end
+  end
+
+  context "when a collector failed inside a section" do
+    let(:context) do
+      {
+        app_name: "Blog", rails_version: "8.1.0", ruby_version: "3.4.0",
+        _warnings: [ { introspector: "turbo", collector: "extract_turbo_frames", error: "boom" } ]
+      }
+    end
+
+    it "says the section is partial and names the collector" do
+      expect(invoke_rake_task("ai:inspect")).to include("turbo partial: extract_turbo_frames failed: boom")
+    end
   end
 
   # The summary line states both versions at once. Answering one with a

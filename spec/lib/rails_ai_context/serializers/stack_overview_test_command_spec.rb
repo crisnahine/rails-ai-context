@@ -12,9 +12,6 @@ RSpec.describe RailsAiContext::Serializers::StackOverviewHelper, "#detect_test_c
       def initialize(context)
         @context = context
       end
-
-      # Expose private method for testing
-      public :detect_test_command
     end
   end
 

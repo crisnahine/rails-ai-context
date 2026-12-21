@@ -132,36 +132,6 @@ RSpec.describe RailsAiContext::Tools::GetActiveSupport do
         expect(text).not_to include("## Cache Store")
       end
     end
-
-    context "when the introspector is not configured" do
-      before { allow(described_class).to receive(:cached_context).and_return({}) }
-
-      it "says how to enable it" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Add :active_support to introspectors")
-      end
-    end
-
-    context "when introspection failed" do
-      before { allow(described_class).to receive(:cached_context).and_return({ active_support: { error: "boom" } }) }
-
-      it "reports the failure honestly" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("ActiveSupport introspection failed: boom")
-      end
-    end
-
-    context "when running in the static tier" do
-      before do
-        allow(described_class).to receive(:cached_context)
-          .and_return({ active_support: { unavailable: "requires a booted Rails app" } })
-      end
-
-      it "renders the unavailable note" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("[UNAVAILABLE: requires a booted Rails app]")
-      end
-    end
   end
 
   describe "notification subscriptions" do

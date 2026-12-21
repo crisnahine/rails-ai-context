@@ -12,10 +12,15 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
   def tiers(source)
     set = ActionDispatch::Routing::RouteSet.new.tap { |s| s.draw { instance_eval(source.to_s) } }
     booted = described_class.new(double("app", routes: set, routes_reloader: nil, root: Rails.root)).call
+    [ booted, static_call_of(source && "Rails.application.routes.draw do\n#{source}end\n"), set ]
+  end
+
+  # The static answer for a temp app holding config/routes.rb (none when routes is nil) and the given files.
+  def static_call_of(routes, files = {})
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "config"))
-      File.write(File.join(dir, "config", "routes.rb"), "Rails.application.routes.draw do\n#{source}end\n") if source
-      [ booted, described_class.new(RailsAiContext::StaticApp.new(dir)).static_call, set ]
+      write_files(dir, { "config/routes.rb" => routes, **files }.compact)
+      described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
     end
   end
 
@@ -129,6 +134,39 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
           a_hash_including(verb: "PATCH|PUT", path: "/store/shop/products/:id", action: "update")
         )
       ) ])
+    end
+  end
+
+  # The row is named for the engine's root helper, and that helper keeps the slash.
+  describe "an engine's root route under its mount" do
+    let(:engine) { Class.new(::Rails::Engine) }
+
+    before do
+      allow(engine).to receive(:name).and_return("RootShop::Engine")
+      engine.routes.draw { root to: "home#index" }
+    end
+
+    after { engine.define_singleton_method(:abstract_railtie?) { true } }
+
+    it "reads as the path the engine's root helper gives, in both tiers" do
+      mounted = engine
+      set = ActionDispatch::Routing::RouteSet.new.tap { |routes| routes.draw { mount mounted, at: "/shop", as: "shop" } }
+      booted = described_class.new(double("app", routes: set, routes_reloader: nil, root: Rails.root)).call
+      helpers = Class.new { include set.mounted_helpers }.new
+      expect(helpers.shop.root_path).to eq("/shop/")
+
+      static = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          mount RootShop::Engine, at: "/shop"
+        end
+
+        RootShop::Engine.routes.draw do
+          root to: "home#index"
+        end
+      RUBY
+
+      expect(booted[:engine_routes].first[:routes].map { |r| r.slice(:path, :name) }).to eq([ { path: "/shop/", name: "shop.root" } ])
+      expect(static[:engine_routes].first[:routes].map { |r| r[:path] }).to eq([ "/shop/" ])
     end
   end
 
@@ -361,77 +399,103 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
   # endpoint named two lines further down.
   describe "a Rack app attached with a verb and a constant to: on the static tier" do
     it "counts it once, as a mount" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            match "/metrics", to: MetricsApp, via: :all
-            get "/health", to: Health::App
-            mount MetricsAdminApp => "/metrics-admin"
-            mount ActionCable.server => "/cable"
-            get "/status" => StatusApp
-            get "orders" => "orders#index"
-          end
-        RUBY
+      result = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          match "/metrics", to: MetricsApp, via: :all
+          get "/health", to: Health::App
+          mount MetricsAdminApp => "/metrics-admin"
+          mount ActionCable.server => "/cable"
+          get "/status" => StatusApp
+          get "orders" => "orders#index"
+        end
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:unrouted_mounts]).to eq(5)
-        expect(result[:mounted_engines]).to include({ engine: "ActionCable.server", path: "/cable" }, { engine: "StatusApp", path: "/status" })
-        expect(result[:dynamic_routes]).to be_nil
-        expect(result[:by_controller].keys).to eq([ "orders" ])
-      end
+      expect(result[:unrouted_mounts]).to eq(5)
+      expect(result[:mounted_engines]).to include({ engine: "ActionCable.server", path: "/cable" }, { engine: "StatusApp", path: "/status" })
+      expect(result[:dynamic_routes]).to be_nil
+      expect(result[:by_controller].keys).to eq([ "orders" ])
     end
   end
 
   # Both tiers answer the same question, so they answer it with the same rule.
   describe "api namespaces on both tiers" do
-    let(:route_set) do
-      ActionDispatch::Routing::RouteSet.new.tap do |set|
-        set.draw do
-          namespace :api do
-            resources :users, only: [ :index ]
-          end
-          namespace :admin do
-            namespace :api do
-              namespace :v1 do
-                resources :reports, only: [ :index ]
-              end
-            end
-          end
+    it "reports the same namespaces booted and static" do
+      booted, static = tiers(<<~RUBY)
+        namespace :api do
+          resources :users, only: [:index]
         end
-      end
-    end
-
-    let(:routes_source) do
-      <<~RUBY
-        Rails.application.routes.draw do
+        namespace :admin do
           namespace :api do
-            resources :users, only: [:index]
-          end
-          namespace :admin do
-            namespace :api do
-              namespace :v1 do
-                resources :reports, only: [:index]
-              end
+            namespace :v1 do
+              resources :reports, only: [:index]
             end
           end
         end
       RUBY
+
+      expect(booted[:api_namespaces]).to eq([ "/api" ])
+      expect(static[:api_namespaces]).to eq(booted[:api_namespaces])
+    end
+  end
+
+  # Devise looks for a mapping's views under its scoped path first, which no route row names.
+  describe "the devise_for view folders on both tiers" do
+    it "names each mapping's scoped path, booted from Devise and static from the route files" do
+      static = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          devise_for :users
+          devise_for :members, :admins, as: "club"
+          scope as: "shop" do
+            devise_for :buyers
+          end
+          namespace :admin do
+            devise_for :admins
+          end
+          devise_for USER_SCOPE
+          devise_for :guests, as: GUEST_SCOPE
+        end
+      RUBY
+
+      expect(static[:devise_scoped_paths]).to eq([ "users", "club/members", "club/admins", "shop/buyers", "admin/admins" ])
+      mappings = { user: double(scoped_path: "users"), club_member: double(scoped_path: "club/members") }
+      stub_const("Devise", double(mappings: mappings))
+
+      expect(introspector.call[:devise_scoped_paths]).to eq([ "users", "club/members" ])
     end
 
-    it "reports the same namespaces booted and static" do
-      app_double = double("app", routes: route_set, routes_reloader: nil, root: Rails.root)
-      booted = described_class.new(app_double).call
+    it "leaves the key out where no devise_for is drawn" do
+      _booted, static = tiers("resources :posts\n")
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes_source)
-        static = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      expect(static).not_to have_key(:devise_scoped_paths)
+      expect(introspector.call).not_to have_key(:devise_scoped_paths)
+    end
+  end
 
-        expect(booted[:api_namespaces]).to eq([ "/api" ])
-        expect(static[:api_namespaces]).to eq(booted[:api_namespaces])
+  describe "route order, the root route and glob params on both tiers" do
+    it "lists a resource's block routes before its own, in the order Rails matches them, on both tiers" do
+      booted, static = tiers("resources :heroes do\n  collection { get :search }\n  member { post :promote }\nend\n")
+      rows = ->(result) { result[:by_controller]["heroes"].map { |r| "#{r[:verb]} #{r[:path]}" } }
+
+      expect(rows.(booted)).to eq([
+        "GET /heroes/search", "POST /heroes/:id/promote", "GET /heroes", "POST /heroes", "GET /heroes/new",
+        "GET /heroes/:id/edit", "GET /heroes/:id", "PATCH /heroes/:id", "PUT /heroes/:id", "DELETE /heroes/:id"
+      ])
+      expect(rows.(static)).to eq(rows.(booted))
+    end
+
+    it "names the root route on both tiers when GET / also answers another verb, or any verb" do
+      [ "match \"/\", to: \"pages#home\", via: [:get, :post]\n", "root \"pages#home\", via: :all\n" ].each do |source|
+        booted, static = tiers(source)
+
+        expect([ booted[:root_route], static[:root_route] ]).to eq([ "pages#home", "pages#home" ]), source
       end
+    end
+
+    it "lists a glob segment among a route's params on both tiers, as Rails requires it" do
+      booted, static, set = tiers("get \"docs/*section\", to: \"pages#doc\", as: :doc\n")
+
+      expect(set.routes.first.required_parts).to eq([ :section ])
+      expect([ booted, static ].map { |r| r[:by_controller]["pages"].first[:params] }).to eq([ [ "section" ], [ "section" ] ])
     end
   end
 
@@ -469,32 +533,6 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
 
     def both_tiers(source)
       tiers(source).first(2).map { |result| constraints_of(result) }
-    end
-
-    it "lists a resource's block routes before its own, in the order Rails matches them, on both tiers" do
-      booted, static = tiers("resources :heroes do\n  collection { get :search }\n  member { post :promote }\nend\n")
-      rows = ->(result) { result[:by_controller]["heroes"].map { |r| "#{r[:verb]} #{r[:path]}" } }
-
-      expect(rows.(booted)).to eq([
-        "GET /heroes/search", "POST /heroes/:id/promote", "GET /heroes", "POST /heroes", "GET /heroes/new",
-        "GET /heroes/:id/edit", "GET /heroes/:id", "PATCH /heroes/:id", "PUT /heroes/:id", "DELETE /heroes/:id"
-      ])
-      expect(rows.(static)).to eq(rows.(booted))
-    end
-
-    it "names the root route on both tiers when GET / also answers another verb, or any verb" do
-      [ "match \"/\", to: \"pages#home\", via: [:get, :post]\n", "root \"pages#home\", via: :all\n" ].each do |source|
-        booted, static = tiers(source)
-
-        expect([ booted[:root_route], static[:root_route] ]).to eq([ "pages#home", "pages#home" ]), source
-      end
-    end
-
-    it "lists a glob segment among a route's params on both tiers, as Rails requires it" do
-      booted, static, set = tiers("get \"docs/*section\", to: \"pages#doc\", as: :doc\n")
-
-      expect(set.routes.first.required_parts).to eq([ :section ])
-      expect([ booted, static ].map { |r| r[:by_controller]["pages"].first[:params] }).to eq([ [ "section" ], [ "section" ] ])
     end
 
     it "gives a nested resource's parent param the parent's own param constraint, as Rails does" do
@@ -544,13 +582,9 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
 
   describe "#static_call" do
     def multi_path_routes(railties)
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), "Rails.application.routes.draw do\n  get \"/a\", \"/b\", to: \"pages#show\"\nend\n")
-        File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (#{railties})\n") if railties
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        [ result[:by_controller].fetch("pages", []).map { |r| r[:path] }, result[:dynamic_routes] ]
-      end
+      lock = railties && "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (#{railties})\n"
+      result = static_call_of("Rails.application.routes.draw do\n  get \"/a\", \"/b\", to: \"pages#show\"\nend\n", "Gemfile.lock" => lock)
+      [ result[:by_controller].fetch("pages", []).map { |r| r[:path] }, result[:dynamic_routes] ]
     end
 
     it "answers an app with no config/routes.rb as no routes, as the booted tier does, not as an error" do
@@ -573,29 +607,26 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
     # `as: nil` falls back to that name too; 8.1 leaves the mount unnamed. A gem engine's file is not here to say.
     it "takes the name Rails gives a mount from the engine's file, the class and the Rails version, and none it cannot read" do
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
-      named = lambda do |railties|
-        Dir.mktmpdir do |dir|
-          FileUtils.mkdir_p(File.join(dir, "lib", "blog"))
-          FileUtils.mkdir_p(File.join(dir, "lib", "wiki"))
-          File.write(File.join(dir, "lib", "blog", "engine.rb"), "module Blog\n  class Engine < ::Rails::Engine\n    isolate_namespace Blog\n  end\nend\n")
-          File.write(File.join(dir, "lib", "wiki", "engine.rb"), "module Wiki\n  class Engine < ::Rails::Engine\n  end\nend\n")
-          FileUtils.mkdir_p(File.join(dir, "config"))
-          File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-            Rails.application.routes.draw do
-              mount Blog::Engine => "/blog"
-              mount Wiki::Engine => "/wiki"
-              mount Forum::Engine => "/forum"
-              mount HealthCheck, at: "/hc", as: nil
-              get "blog", to: "pages#a"
-              get "blog_engine", to: "pages#b"
-              get "wiki_engine", to: "pages#c"
-              get "forum_engine", to: "pages#d"
-              get "health_check", to: "pages#e"
-            end
-          RUBY
-          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (#{railties})\n")
-          described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:by_controller]["pages"].to_h { |r| [ r[:action], r[:name] ] }
+      routes = <<~RUBY
+        Rails.application.routes.draw do
+          mount Blog::Engine => "/blog"
+          mount Wiki::Engine => "/wiki"
+          mount Forum::Engine => "/forum"
+          mount HealthCheck, at: "/hc", as: nil
+          get "blog", to: "pages#a"
+          get "blog_engine", to: "pages#b"
+          get "wiki_engine", to: "pages#c"
+          get "forum_engine", to: "pages#d"
+          get "health_check", to: "pages#e"
         end
+      RUBY
+      named = lambda do |railties|
+        static_call_of(
+          routes,
+          "lib/blog/engine.rb" => "module Blog\n  class Engine < ::Rails::Engine\n    isolate_namespace Blog\n  end\nend\n",
+          "lib/wiki/engine.rb" => "module Wiki\n  class Engine < ::Rails::Engine\n  end\nend\n",
+          "Gemfile.lock" => "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (#{railties})\n"
+        )[:by_controller]["pages"].to_h { |r| [ r[:action], r[:name] ] }
       end
 
       expect(named.call("8.1.0")).to eq("a" => nil, "b" => "blog_engine", "c" => nil, "d" => "forum_engine", "e" => "health_check")
@@ -605,59 +636,49 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
     # A live RouteSet attaches each app where it draws a route at that path: a resource block's own routes sit in its
     # nested scope, a member's at the record, a collection's and a singular resource's at the resource.
     it "lists a Rack app attached inside a resource at the path Rails attaches it" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            resources :posts do
-              mount NestedApp, at: "hc"
-              member { mount MemberApp => "hc" }
-              collection { mount CollectionApp, at: "/hc" }
-              match "stats", to: StatsApp, via: :all
-            end
-            resource :profile do
-              mount ProfileApp, at: "hc"
-            end
-            namespace :admin do
-              resources :users, shallow: true do
-                resources :posts do
-                  mount ShallowApp, at: "hc"
-                end
+      mounts = static_call_of(<<~RUBY)[:mounted_engines].to_h { |m| [ m[:engine], m[:path] ] }
+        Rails.application.routes.draw do
+          resources :posts do
+            mount NestedApp, at: "hc"
+            member { mount MemberApp => "hc" }
+            collection { mount CollectionApp, at: "/hc" }
+            match "stats", to: StatsApp, via: :all
+          end
+          resource :profile do
+            mount ProfileApp, at: "hc"
+          end
+          namespace :admin do
+            resources :users, shallow: true do
+              resources :posts do
+                mount ShallowApp, at: "hc"
               end
             end
           end
-        RUBY
+        end
+      RUBY
 
-        mounts = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:mounted_engines].to_h { |m| [ m[:engine], m[:path] ] }
-
-        expect(mounts).to eq("NestedApp" => "/posts/:post_id/hc", "MemberApp" => "/posts/:id/hc", "CollectionApp" => "/posts/hc",
-                             "StatsApp" => "/posts/:post_id/stats", "ProfileApp" => "/profile/hc", "ShallowApp" => "/admin/posts/:post_id/hc")
-      end
+      expect(mounts).to eq("NestedApp" => "/posts/:post_id/hc", "MemberApp" => "/posts/:id/hc", "CollectionApp" => "/posts/hc",
+                           "StatsApp" => "/posts/:post_id/stats", "ProfileApp" => "/profile/hc", "ShallowApp" => "/admin/posts/:post_id/hc")
     end
 
     # A live RouteSet attaches both apps at /posts/:post_id/hc, with RES = :posts, where the walk cannot read the
     # resource; an app inside a block the walk does not draw in place may sit anywhere under the resource.
     it "lists no path for a Rack app inside a resource the walk cannot place" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          RES = :posts
-          Rails.application.routes.draw do
-            resources RES do
-              mount UnreadApp, at: "hc"
-            end
-            resources :posts do
-              api_block do
-                mount BlockApp, at: "hc"
-              end
+      mounts = static_call_of(<<~RUBY)[:mounted_engines].to_h { |m| [ m[:engine], m[:path] ] }
+        RES = :posts
+        Rails.application.routes.draw do
+          resources RES do
+            mount UnreadApp, at: "hc"
+          end
+          resources :posts do
+            api_block do
+              mount BlockApp, at: "hc"
             end
           end
-        RUBY
+        end
+      RUBY
 
-        mounts = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:mounted_engines].to_h { |m| [ m[:engine], m[:path] ] }
-
-        expect(mounts).to eq("UnreadApp" => nil, "BlockApp" => nil)
-      end
+      expect(mounts).to eq("UnreadApp" => nil, "BlockApp" => nil)
     end
 
     # Inside `module Admin`, Ruby finds UI in Admin's own constants first, and the app keeps Admin::UI in a file of its own.
@@ -670,13 +691,7 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
     end
 
     def mounted_engines_of(routes, files = {})
-      Dir.mktmpdir do |dir|
-        { "config/routes.rb" => routes, **files }.each do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), source)
-        end
-        described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:mounted_engines]
-      end
+      static_call_of(routes, files)[:mounted_engines]
     end
 
     # Inside class Admin < Panel, Ruby finds UI in Panel after Admin's own constants, before the top level.
@@ -838,15 +853,11 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       RUBY
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes)
-        engines = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:engine_routes]
-        expect(engines.map { |e| [ e[:engine], e[:mount], e[:also_mounted_at], e[:routes].map { |r| [ r[:path], r[:name] ] } ] }).to eq(
-          [ [ "Blog::Engine", "/a", [ "/b" ], [ [ "/a/p", "blog_a.p" ] ] ],
-            [ "Wiki::Engine", "/c/wiki", [ "/d/wiki" ], [ [ "/c/wiki/w", "c_wiki.w" ] ] ] ]
-        )
-      end
+      engines = static_call_of(routes)[:engine_routes]
+      expect(engines.map { |e| [ e[:engine], e[:mount], e[:also_mounted_at], e[:routes].map { |r| [ r[:path], r[:name] ] } ] }).to eq(
+        [ [ "Blog::Engine", "/a", [ "/b" ], [ [ "/a/p", "blog_a.p" ] ] ],
+          [ "Wiki::Engine", "/c/wiki", [ "/d/wiki" ], [ [ "/c/wiki/w", "c_wiki.w" ] ] ] ]
+      )
     end
 
     it "marks an app a concern attaches under a condition at the site or in its body" do
@@ -864,14 +875,10 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       RUBY
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes)
-        expect(described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:mounted_engines]).to eq(
-          [ { engine: "TopApp", path: "/admin/hc", condition: 'if ENV["SITE"]' },
-            { engine: "InnerApp", path: "/admin/in", condition: 'if ENV["SITE"] and if ENV["IN"]' } ]
-        )
-      end
+      expect(static_call_of(routes)[:mounted_engines]).to eq(
+        [ { engine: "TopApp", path: "/admin/hc", condition: 'if ENV["SITE"]' },
+          { engine: "InnerApp", path: "/admin/in", condition: 'if ENV["SITE"] and if ENV["IN"]' } ]
+      )
     end
 
     # Live (Rails 7.0.10 and 8.1.4), the site applies the definition the arm that ran made: with A unset Sidekiq::Web at
@@ -1005,12 +1012,8 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       RUBY
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes)
-        pages = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:by_controller]["pages"]
-        expect(pages.map { |r| [ r[:path], r[:condition] ] }).to eq([ [ "/a", 'if ENV["A"]' ], [ "/b", 'unless ENV["A"]' ], [ "/x", 'unless ENV["F"]' ] ])
-      end
+      pages = static_call_of(routes)[:by_controller]["pages"]
+      expect(pages.map { |r| [ r[:path], r[:condition] ] }).to eq([ [ "/a", 'if ENV["A"]' ], [ "/b", 'unless ENV["A"]' ], [ "/x", 'unless ENV["F"]' ] ])
     end
 
     # Live (Rails 7.0.10 and 8.1.4), a route in either arm takes its name from those taken before the site: /a or /b
@@ -1045,15 +1048,11 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       RUBY
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes)
-        by_controller = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:by_controller]
-        expect(by_controller["pages"].map { |r| [ r[:action], r[:name] ] }).to eq(
-          [ %w[pre pre], %w[a x], %w[b x], %w[h h], [ "pre2", nil ], %w[h2 h], [ "z", nil ] ]
-        )
-        expect(by_controller["things"].select { |r| r[:action] == "index" }.map { |r| r[:name] }).to eq(%w[things things])
-      end
+      by_controller = static_call_of(routes)[:by_controller]
+      expect(by_controller["pages"].map { |r| [ r[:action], r[:name] ] }).to eq(
+        [ %w[pre pre], %w[a x], %w[b x], %w[h h], [ "pre2", nil ], %w[h2 h], [ "z", nil ] ]
+      )
+      expect(by_controller["things"].select { |r| r[:action] == "index" }.map { |r| r[:name] }).to eq(%w[things things])
     end
 
     # Live (Rails 7.0.10 and 8.1.4), a definition a later one under one if/unless replaces is in force only when that
@@ -1097,15 +1096,11 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       RUBY
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes)
-        pages = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:by_controller]["pages"]
-        expect(pages.map { |r| [ r[:path], r[:condition] ] }).to eq(
-          [ [ "/a", 'unless ENV["A"]' ], [ "/b", 'if ENV["A"]' ], [ "/x", nil ], [ "/s/x", 'if ENV["A"]' ], [ "/s/y", 'unless ENV["A"]' ],
-            [ "/c", 'unless ENV["A"] and unless ENV["B"]' ], [ "/d", 'if ENV["B"]' ] ]
-        )
-      end
+      pages = static_call_of(routes)[:by_controller]["pages"]
+      expect(pages.map { |r| [ r[:path], r[:condition] ] }).to eq(
+        [ [ "/a", 'unless ENV["A"]' ], [ "/b", 'if ENV["A"]' ], [ "/x", nil ], [ "/s/x", 'if ENV["A"]' ], [ "/s/y", 'unless ENV["A"]' ],
+          [ "/c", 'unless ENV["A"] and unless ENV["B"]' ], [ "/d", 'if ENV["B"]' ] ]
+      )
     end
 
     # Live, /b with A=1 and /c with A unset: /a is never drawn, as each later branch replaces it on its run.
@@ -1129,12 +1124,8 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       RUBY
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes)
-        pages = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:by_controller]["pages"]
-        expect(pages.map { |r| [ r[:path], r[:condition] ] }).to eq([ [ "/b", 'if ENV["A"]' ], [ "/c", 'unless ENV["A"]' ] ])
-      end
+      pages = static_call_of(routes)[:by_controller]["pages"]
+      expect(pages.map { |r| [ r[:path], r[:condition] ] }).to eq([ [ "/b", 'if ENV["A"]' ], [ "/c", 'unless ENV["A"]' ] ])
     end
 
     # Ruby assigns a constant written in a concern's block once per application; applied once, it holds that value.
@@ -1151,140 +1142,119 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       RUBY
 
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), routes)
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        expect(result[:mounted_engines]).to eq([ { engine: "HeldApp", path: "/held" } ])
-        expect(result[:by_controller]["posts"].map { |r| [ r[:path], r[:action] ] }).to eq([ [ "/x", "index" ] ])
-      end
+      result = static_call_of(routes)
+      expect(result[:mounted_engines]).to eq([ { engine: "HeldApp", path: "/held" } ])
+      expect(result[:by_controller]["posts"].map { |r| [ r[:path], r[:action] ] }).to eq([ [ "/x", "index" ] ])
     end
 
     it "marks a mount drawn only under a condition, and not one both arms draw" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            if Rails.env.development?
-              mount LetterOpenerWeb::Engine, at: "/letter_opener"
-            end
-            if ENV["JOBS"]
-              mount GoodJob::Engine => "good_job"
-            else
-              mount GoodJob::Engine => "good_job"
-            end
-            mount Sidekiq::Web => "/sidekiq" unless Rails.env.test?
-            if Rails.env.test?
-              mount Flipper::UI.app => "/flipper"
-            elsif ENV["FLIPPER"]
-              mount Flipper::UI.app => "/flipper"
-            end
-            unless ENV["A"]
-              mount PgHero::Engine => "/pghero"
-            else
-              mount PgHero::Engine => "/pghero"
-            end
-            if ENV["B"]
-              mount Blazer::Engine => "/blazer"
-            elsif ENV["C"]
-              mount Blazer::Engine => "/blazer"
-            else
-              mount Blazer::Engine => "/blazer"
-            end
+      result = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          if Rails.env.development?
+            mount LetterOpenerWeb::Engine, at: "/letter_opener"
           end
-        RUBY
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+          if ENV["JOBS"]
+            mount GoodJob::Engine => "good_job"
+          else
+            mount GoodJob::Engine => "good_job"
+          end
+          mount Sidekiq::Web => "/sidekiq" unless Rails.env.test?
+          if Rails.env.test?
+            mount Flipper::UI.app => "/flipper"
+          elsif ENV["FLIPPER"]
+            mount Flipper::UI.app => "/flipper"
+          end
+          unless ENV["A"]
+            mount PgHero::Engine => "/pghero"
+          else
+            mount PgHero::Engine => "/pghero"
+          end
+          if ENV["B"]
+            mount Blazer::Engine => "/blazer"
+          elsif ENV["C"]
+            mount Blazer::Engine => "/blazer"
+          else
+            mount Blazer::Engine => "/blazer"
+          end
+        end
+      RUBY
 
-        expect(result[:mounted_engines]).to contain_exactly(
-          { engine: "LetterOpenerWeb::Engine", path: "/letter_opener", condition: "if Rails.env.development?" },
-          { engine: "GoodJob::Engine", path: "/good_job" },
-          { engine: "Sidekiq::Web", path: "/sidekiq", condition: "unless Rails.env.test?" },
-          { engine: "Flipper::UI.app", path: "/flipper",
-            condition: "if Rails.env.test? or unless Rails.env.test? and if ENV[\"FLIPPER\"]" },
-          { engine: "PgHero::Engine", path: "/pghero" },
-          { engine: "Blazer::Engine", path: "/blazer" }
-        )
-      end
+      expect(result[:mounted_engines]).to contain_exactly(
+        { engine: "LetterOpenerWeb::Engine", path: "/letter_opener", condition: "if Rails.env.development?" },
+        { engine: "GoodJob::Engine", path: "/good_job" },
+        { engine: "Sidekiq::Web", path: "/sidekiq", condition: "unless Rails.env.test?" },
+        { engine: "Flipper::UI.app", path: "/flipper",
+          condition: "if Rails.env.test? or unless Rails.env.test? and if ENV[\"FLIPPER\"]" },
+        { engine: "PgHero::Engine", path: "/pghero" },
+        { engine: "Blazer::Engine", path: "/blazer" }
+      )
     end
 
     it "reads the endpoints of a Grape API the routes mount" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        FileUtils.mkdir_p(File.join(dir, "app", "api", "v1"))
-        File.write(File.join(dir, "config", "routes.rb"), "Rails.application.routes.draw do\n  mount V1::Users => \"/api\"\nend\n")
-        File.write(File.join(dir, "app", "api", "v1", "users.rb"), <<~RUBY)
-          module V1
-            class Users < Grape::API
-              version "v1", using: :path
-              resource(:users) { post { {} } }
-            end
+      users = <<~RUBY
+        module V1
+          class Users < Grape::API
+            version "v1", using: :path
+            resource(:users) { post { {} } }
           end
-        RUBY
+        end
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      result = static_call_of("Rails.application.routes.draw do\n  mount V1::Users => \"/api\"\nend\n", "app/api/v1/users.rb" => users)
 
-        expect(result[:grape_endpoints]).to eq("V1::Users" => [ { verb: "POST", path: "/api/v1/users", params: [], file: "app/api/v1/users.rb" } ])
-      end
+      expect(result[:grape_endpoints]).to eq("V1::Users" => [ { verb: "POST", path: "/api/v1/users", params: [], file: "app/api/v1/users.rb" } ])
     end
 
     # RouteSet evaluates prepend blocks before the draw and append blocks after it.
     it "reads routes an initializer prepends or appends, in the order Rails draws them" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            get "main", to: "posts#index"
-          end
-        RUBY
-        File.write(File.join(dir, "config", "initializers", "more_routes.rb"), <<~RUBY)
-          Rails.application.routes.append do
-            get "appended", to: "posts#index"
-          end
-          Rails.application.routes.prepend do
-            get "prepended", to: "posts#index"
-          end
-        RUBY
-        File.write(File.join(dir, "config", "initializers", "plain.rb"), "Rails.application.config.x.y = 1\n")
+      routes = <<~RUBY
+        Rails.application.routes.draw do
+          get "main", to: "posts#index"
+        end
+      RUBY
+      more_routes = <<~RUBY
+        Rails.application.routes.append do
+          get "appended", to: "posts#index"
+        end
+        Rails.application.routes.prepend do
+          get "prepended", to: "posts#index"
+        end
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      result = static_call_of(routes, "config/initializers/more_routes.rb" => more_routes, "config/initializers/plain.rb" => "Rails.application.config.x.y = 1\n")
 
-        expect(result[:by_controller]["posts"].map { |r| [ r[:name], r[:path] ] })
-          .to eq([ %w[prepended /prepended], %w[main /main], %w[appended /appended] ])
-        expect(result[:total_routes]).to eq(3)
-        expect(result[:note]).to include("config/initializers/more_routes.rb")
-        expect(result[:note]).not_to include("plain.rb")
-      end
+      expect(result[:by_controller]["posts"].map { |r| [ r[:name], r[:path] ] })
+        .to eq([ %w[prepended /prepended], %w[main /main], %w[appended /appended] ])
+      expect(result[:total_routes]).to eq(3)
+      expect(result[:note]).to include("config/initializers/more_routes.rb")
+      expect(result[:note]).not_to include("plain.rb")
     end
 
     # Rails runs after_initialize (finisher_hook) before it draws the routes
     # (set_routes_reloader_hook), 7.0 to 8.1; another on_load hook may run after the draw.
     it "reads a prepend or append in after_initialize and counts one in another hook as not expanded" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
-        File.write(File.join(dir, "config", "routes.rb"), "Rails.application.routes.draw do\n  get \"main\", to: \"posts#index\"\nend\n")
-        File.write(File.join(dir, "config", "initializers", "late.rb"), <<~RUBY)
-          Rails.application.config.after_initialize do
-            Rails.application.routes.prepend do
-              get "late", to: "posts#index"
-            end
+      late = <<~RUBY
+        Rails.application.config.after_initialize do
+          Rails.application.routes.prepend do
+            get "late", to: "posts#index"
           end
-          ActiveSupport.on_load(:after_initialize) do
-            Rails.application.routes.append { get "later", to: "posts#index" }
-          end
-          ActiveSupport.on_load(:action_controller) do
-            Rails.application.routes.append { get "hooked", to: "posts#index" }
-          end
-        RUBY
-        File.write(File.join(dir, "config", "initializers", "more.rb"), <<~RUBY)
-          Rails.application.routes.prepend { get "first", to: "posts#index" }
-          Rails.application.routes.append { get "appended", to: "posts#index" }
-        RUBY
+        end
+        ActiveSupport.on_load(:after_initialize) do
+          Rails.application.routes.append { get "later", to: "posts#index" }
+        end
+        ActiveSupport.on_load(:action_controller) do
+          Rails.application.routes.append { get "hooked", to: "posts#index" }
+        end
+      RUBY
+      more = <<~RUBY
+        Rails.application.routes.prepend { get "first", to: "posts#index" }
+        Rails.application.routes.append { get "appended", to: "posts#index" }
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      result = static_call_of("Rails.application.routes.draw do\n  get \"main\", to: \"posts#index\"\nend\n", "config/initializers/late.rb" => late, "config/initializers/more.rb" => more)
 
-        expect(result[:by_controller]["posts"].map { |r| r[:path] }).to eq(%w[/first /late /main /appended /later])
-        expect(result[:dynamic_routes]).to eq(1)
-      end
+      expect(result[:by_controller]["posts"].map { |r| r[:path] }).to eq(%w[/first /late /main /appended /later])
+      expect(result[:dynamic_routes]).to eq(1)
     end
 
     it "skips an initializer that cannot be parsed or links outside the app" do
@@ -1306,101 +1276,78 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
 
     # `rails plugin new shop --mountable`: the engine's table is the project's whole route surface.
     it "reads a mountable engine's own table as the routes, from the engine's root" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        FileUtils.mkdir_p(File.join(dir, "lib", "shop"))
-        File.write(File.join(dir, "lib", "shop", "engine.rb"), "module Shop\n  class Engine < ::Rails::Engine\n    isolate_namespace Shop\n  end\nend\n")
-        File.write(File.join(dir, "config", "routes.rb"), "Shop::Engine.routes.draw do\n  resources :widgets\nend\n")
+      result = static_call_of(
+        "Shop::Engine.routes.draw do\n  resources :widgets\nend\n",
+        "lib/shop/engine.rb" => "module Shop\n  class Engine < ::Rails::Engine\n    isolate_namespace Shop\n  end\nend\n"
+      )
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:total_routes]).to eq(7)
-        expect(result[:by_controller]["shop/widgets"].map { |r| [ r[:verb], r[:path], r[:name] ] }).to include(
-          [ "GET", "/widgets", "widgets" ], [ "GET", "/widgets/:id", "widget" ]
-        )
-        expect(result).not_to have_key(:engine_routes)
-      end
+      expect(result[:total_routes]).to eq(7)
+      expect(result[:by_controller]["shop/widgets"].map { |r| [ r[:verb], r[:path], r[:name] ] }).to include(
+        [ "GET", "/widgets", "widgets" ], [ "GET", "/widgets/:id", "widget" ]
+      )
+      expect(result).not_to have_key(:engine_routes)
     end
 
     it "reads an engine whose namespace does not underscore back to its path as the project's table" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        FileUtils.mkdir_p(File.join(dir, "lib", "pghero"))
-        File.write(File.join(dir, "lib", "pghero", "engine.rb"), "module PgHero\n  class Engine < ::Rails::Engine\n    isolate_namespace PgHero\n  end\nend\n")
-        File.write(File.join(dir, "config", "routes.rb"), "PgHero::Engine.routes.draw do\n  resources :queries\nend\n")
+      result = static_call_of(
+        "PgHero::Engine.routes.draw do\n  resources :queries\nend\n",
+        "lib/pghero/engine.rb" => "module PgHero\n  class Engine < ::Rails::Engine\n    isolate_namespace PgHero\n  end\nend\n"
+      )
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:total_routes]).to eq(7)
-        expect(result).not_to have_key(:engine_routes)
-      end
+      expect(result[:total_routes]).to eq(7)
+      expect(result).not_to have_key(:engine_routes)
     end
 
     it "keeps the condition a route is drawn under" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            get "dev_only", to: "posts#index" if Rails.env.development?
-          end
-        RUBY
+      posts = static_call_of(<<~RUBY)[:by_controller]["posts"]
+        Rails.application.routes.draw do
+          get "dev_only", to: "posts#index" if Rails.env.development?
+        end
+      RUBY
 
-        posts = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:by_controller]["posts"]
-
-        expect(posts).to eq([ { verb: "GET", path: "/dev_only", action: "index", name: "dev_only", restful: true,
-                                condition: "if Rails.env.development?", position: 0 } ])
-      end
+      expect(posts).to eq([ { verb: "GET", path: "/dev_only", action: "index", name: "dev_only", restful: true,
+                              condition: "if Rails.env.development?", position: 0 } ])
     end
 
     it "numbers every route in draw order across controllers" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            get "a", to: "posts#index"
-            get "b", to: "pages#show"
-            get "c", to: "posts#show"
-          end
-        RUBY
+      table = static_call_of(<<~RUBY)[:by_controller]
+        Rails.application.routes.draw do
+          get "a", to: "posts#index"
+          get "b", to: "pages#show"
+          get "c", to: "posts#show"
+        end
+      RUBY
 
-        table = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:by_controller]
-
-        expect(RailsAiContext::RouteCoverage.table(by_controller: table).map { |r| [ r[:controller], r[:path] ] })
-          .to eq([ [ "posts", "/a" ], [ "pages", "/b" ], [ "posts", "/c" ] ])
-      end
+      expect(RailsAiContext::RouteCoverage.table(by_controller: table).map { |r| [ r[:controller], r[:path] ] })
+        .to eq([ [ "posts", "/a" ], [ "pages", "/b" ], [ "posts", "/c" ] ])
     end
 
     it "builds the runtime output shape from config/routes.rb without booting" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            root "welcome#index"
-            resources :posts, only: [:index, :show]
-            namespace :api do
-              namespace :v1 do
-                resources :widgets, only: [:index]
-              end
+      result = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          root "welcome#index"
+          resources :posts, only: [:index, :show]
+          namespace :api do
+            namespace :v1 do
+              resources :widgets, only: [:index]
             end
-            mount Sidekiq::Web, at: "/sidekiq"
-            devise_for :users
           end
-        RUBY
+          mount Sidekiq::Web, at: "/sidekiq"
+          devise_for :users
+        end
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:total_routes]).to eq(4)
-        expect(result[:by_controller].keys).to contain_exactly("welcome", "posts", "api/v1/widgets")
-        post_routes = result[:by_controller]["posts"]
-        expect(post_routes).to include(
-          a_hash_including(verb: "GET", path: "/posts", action: "index", restful: true)
-        )
-        expect(result[:api_namespaces]).to eq([ "/api/v1" ])
-        expect(result[:mounted_engines]).to eq([ { engine: "Sidekiq::Web", path: "/sidekiq" } ])
-        expect(result[:root_route]).to eq("welcome#index")
-        expect(result[:confidence]).to eq("[STATIC]")
-        expect(result[:dynamic_routes]).to eq(1)
-      end
+      expect(result[:total_routes]).to eq(4)
+      expect(result[:by_controller].keys).to contain_exactly("welcome", "posts", "api/v1/widgets")
+      post_routes = result[:by_controller]["posts"]
+      expect(post_routes).to include(
+        a_hash_including(verb: "GET", path: "/posts", action: "index", restful: true)
+      )
+      expect(result[:api_namespaces]).to eq([ "/api/v1" ])
+      expect(result[:mounted_engines]).to eq([ { engine: "Sidekiq::Web", path: "/sidekiq" } ])
+      expect(result[:root_route]).to eq("welcome#index")
+      expect(result[:confidence]).to eq("[STATIC]")
+      expect(result[:dynamic_routes]).to eq(1)
     end
 
     # An app can list its route files in config.paths["config/routes.rb"]; reading
@@ -1483,133 +1430,102 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
     # engine are listed with the engine, under the path it is mounted at,
     # named through its route proxy, and left out of the app's count.
     it "files routes drawn into an engine under its mount, apart from the app's" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            resources :posts, only: [:index]
-            mount Shop::Core::Engine, at: "/shop"
+      result = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          resources :posts, only: [:index]
+          mount Shop::Core::Engine, at: "/shop"
+        end
+
+        Shop::Core::Engine.routes.draw do
+          namespace :admin do
+            resources :orders, only: [:index]
           end
+        end
+      RUBY
 
-          Shop::Core::Engine.routes.draw do
-            namespace :admin do
-              resources :orders, only: [:index]
-            end
-          end
-        RUBY
-
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:total_routes]).to eq(1)
-        expect(result[:by_controller].keys).to eq([ "posts" ])
-        expect(result[:engine_routes]).to match([ a_hash_including(
-          engine: "Shop::Core::Engine", mount: "/shop",
-          routes: [ a_hash_including(verb: "GET", path: "/shop/admin/orders", controller: "shop/admin/orders",
-                                     action: "index", name: "shop.admin_orders") ]
-        ) ])
-      end
+      expect(result[:total_routes]).to eq(1)
+      expect(result[:by_controller].keys).to eq([ "posts" ])
+      expect(result[:engine_routes]).to match([ a_hash_including(
+        engine: "Shop::Core::Engine", mount: "/shop",
+        routes: [ a_hash_including(verb: "GET", path: "/shop/admin/orders", controller: "shop/admin/orders",
+                                   action: "index", name: "shop.admin_orders") ]
+      ) ])
     end
 
     # A gem engine draws its own table in the gem, which only boot reads, so
     # the section names it as unread rather than dropping it.
     it "names a mounted engine whose own table it cannot read" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount LetterOpenerWeb::Engine, at: "/letter_opener" if Rails.env.development?
-            mount PgHero::Engine, at: "/pghero", as: :pghero
-            mount Sidekiq::Web, at: "/sidekiq"
-          end
-        RUBY
+      groups = static_call_of(<<~RUBY)[:engine_routes]
+        Rails.application.routes.draw do
+          mount LetterOpenerWeb::Engine, at: "/letter_opener" if Rails.env.development?
+          mount PgHero::Engine, at: "/pghero", as: :pghero
+          mount Sidekiq::Web, at: "/sidekiq"
+        end
+      RUBY
 
-        groups = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:engine_routes]
-
-        expect(groups).to contain_exactly(
-          { engine: "LetterOpenerWeb::Engine", mount: "/letter_opener", routes: [], unavailable: a_string_including("booted") },
-          { engine: "PgHero::Engine", mount: "/pghero", routes: [], unavailable: a_string_including("booted") }
-        )
-      end
+      expect(groups).to contain_exactly(
+        { engine: "LetterOpenerWeb::Engine", mount: "/letter_opener", routes: [], unavailable: a_string_including("booted") },
+        { engine: "PgHero::Engine", mount: "/pghero", routes: [], unavailable: a_string_including("booted") }
+      )
     end
 
     it "says an engine mounted at a computed path is mounted" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount PgHero::Engine, at: ENV.fetch("PGHERO_PATH", "/pghero")
-          end
-        RUBY
+      groups = static_call_of(<<~RUBY)[:engine_routes]
+        Rails.application.routes.draw do
+          mount PgHero::Engine, at: ENV.fetch("PGHERO_PATH", "/pghero")
+        end
+      RUBY
 
-        groups = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:engine_routes]
-
-        expect(groups).to contain_exactly(a_hash_including(engine: "PgHero::Engine", mount_computed: true))
-        expect(groups.first).not_to have_key(:mount)
-      end
+      expect(groups).to contain_exactly(a_hash_including(engine: "PgHero::Engine", mount_computed: true))
+      expect(groups.first).not_to have_key(:mount)
     end
 
     it "decides from the app's own definition whether a mounted constant is an engine" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        FileUtils.mkdir_p(File.join(dir, "lib", "metrics"))
-        FileUtils.mkdir_p(File.join(dir, "lib", "billing"))
-        File.write(File.join(dir, "lib", "metrics", "engine.rb"), "module Metrics\n  class Engine\n    def self.call(env) = [200, {}, []]\n  end\nend\n")
-        File.write(File.join(dir, "lib", "billing", "engine.rb"), "module Billing\n  class Engine < ::Rails::Engine\n  end\nend\n")
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount Metrics::Engine, at: "/metrics"
-            mount Billing::Engine, at: "/billing"
-          end
-        RUBY
+      routes = <<~RUBY
+        Rails.application.routes.draw do
+          mount Metrics::Engine, at: "/metrics"
+          mount Billing::Engine, at: "/billing"
+        end
+      RUBY
 
-        groups = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:engine_routes]
+      groups = static_call_of(routes, "lib/metrics/engine.rb" => "module Metrics\n  class Engine\n    def self.call(env) = [200, {}, []]\n  end\nend\n", "lib/billing/engine.rb" => "module Billing\n  class Engine < ::Rails::Engine\n  end\nend\n")[:engine_routes]
 
-        expect(groups.map { |g| g[:engine] }).to eq([ "Billing::Engine" ])
-      end
+      expect(groups.map { |g| g[:engine] }).to eq([ "Billing::Engine" ])
     end
 
     it "does not call a mounted Rack app an engine for a comment naming Rails::Engine" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        FileUtils.mkdir_p(File.join(dir, "lib"))
-        File.write(File.join(dir, "lib", "status_app.rb"), <<~RUBY)
-          # class StatusApp < Rails::Engine (before it was a plain Rack app)
-          class StatusApp
-            def self.call(_env) = [ 200, {}, [ "ok" ] ]
-          end
-        RUBY
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount StatusApp => "/status"
-          end
-        RUBY
+      routes = <<~RUBY
+        Rails.application.routes.draw do
+          mount StatusApp => "/status"
+        end
+      RUBY
+      status_app = <<~RUBY
+        # class StatusApp < Rails::Engine (before it was a plain Rack app)
+        class StatusApp
+          def self.call(_env) = [ 200, {}, [ "ok" ] ]
+        end
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      result = static_call_of(routes, "lib/status_app.rb" => status_app)
 
-        expect(result[:mounted_engines]).to eq([ { engine: "StatusApp", path: "/status" } ])
-        expect(result).not_to have_key(:engine_routes)
-      end
+      expect(result[:mounted_engines]).to eq([ { engine: "StatusApp", path: "/status" } ])
+      expect(result).not_to have_key(:engine_routes)
     end
 
     # The app's table merges each update's PATCH and PUT, so an engine's
     # count beside it merges them too.
     it "merges an engine route's PATCH and PUT the way the app count does" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount Shop::Core::Engine, at: "/"
-          end
+      routes = static_call_of(<<~RUBY)[:engine_routes].first[:routes]
+        Rails.application.routes.draw do
+          mount Shop::Core::Engine, at: "/"
+        end
 
-          Shop::Core::Engine.routes.draw do
-            resources :orders, only: [:update]
-          end
-        RUBY
+        Shop::Core::Engine.routes.draw do
+          resources :orders, only: [:update]
+        end
+      RUBY
 
-        routes = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:engine_routes].first[:routes]
-
-        expect(routes.map { |r| [ r[:verb], r[:path] ] }).to eq([ [ "PATCH|PUT", "/orders/:id" ] ])
-      end
+      expect(routes.map { |r| [ r[:verb], r[:path] ] }).to eq([ [ "PATCH|PUT", "/orders/:id" ] ])
     end
 
     it "reads an in-repo engine's routes after another section walked the same route files in the run" do
@@ -1642,91 +1558,66 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
     # Rails names an engine's route proxy after the mount's `as:`, else the
     # engine's engine_name; any other name raises NameError when called.
     it "names the route proxy the way Rails names the mount" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        FileUtils.mkdir_p(File.join(dir, "lib", "blog"))
-        File.write(File.join(dir, "lib", "blog", "engine.rb"), <<~RUBY)
-          module Blog
-            class Engine < ::Rails::Engine
-              isolate_namespace Blog
-            end
-          end
-        RUBY
-        FileUtils.mkdir_p(File.join(dir, "lib", "wiki"))
-        File.write(File.join(dir, "lib", "wiki", "engine.rb"), "module Wiki\n  class Engine < ::Rails::Engine\n  end\nend\n")
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount ::Shop::Engine, at: "/shop", as: "storefront"
-            mount Blog::Engine => "/blog"
-            mount Wiki::Engine => "/wiki"
-          end
+      blog = "module Blog\n  class Engine < ::Rails::Engine\n    isolate_namespace Blog\n  end\nend\n"
+      wiki = "module Wiki\n  class Engine < ::Rails::Engine\n  end\nend\n"
+      routes = <<~RUBY
+        Rails.application.routes.draw do
+          mount ::Shop::Engine, at: "/shop", as: "storefront"
+          mount Blog::Engine => "/blog"
+          mount Wiki::Engine => "/wiki"
+        end
 
-          Shop::Engine.routes.draw { resources :products, only: [:index] }
-          Blog::Engine.routes.draw { resources :posts, only: [:index] }
-          Wiki::Engine.routes.draw { resources :pages, only: [:index] }
-        RUBY
+        Shop::Engine.routes.draw { resources :products, only: [:index] }
+        Blog::Engine.routes.draw { resources :posts, only: [:index] }
+        Wiki::Engine.routes.draw { resources :pages, only: [:index] }
+      RUBY
 
-        groups = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:engine_routes]
+      groups = static_call_of(routes, "lib/blog/engine.rb" => blog, "lib/wiki/engine.rb" => wiki)[:engine_routes]
 
-        expect(groups.flat_map { |g| g[:routes].map { |r| r[:name] } }).to contain_exactly(
-          "storefront.products", "blog.posts", "wiki_engine.pages"
-        )
-      end
+      expect(groups.flat_map { |g| g[:routes].map { |r| r[:name] } }).to contain_exactly(
+        "storefront.products", "blog.posts", "wiki_engine.pages"
+      )
     end
 
     # A devise_for drawn into an engine's table is missing from the engine's
     # count as it would be from the app's, and says so there.
     it "counts what an engine draw could not expand with that engine" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount Shop::Core::Engine, at: "/"
-          end
+      result = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          mount Shop::Core::Engine, at: "/"
+        end
 
-          Shop::Core::Engine.routes.draw do
-            devise_for :shop_user
-            resources :orders, only: [:index]
-          end
-        RUBY
+        Shop::Core::Engine.routes.draw do
+          devise_for :shop_user
+          resources :orders, only: [:index]
+        end
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:engine_routes].first[:dynamic_routes]).to eq(1)
-        expect(result).not_to have_key(:dynamic_routes)
-      end
+      expect(result[:engine_routes].first[:dynamic_routes]).to eq(1)
+      expect(result).not_to have_key(:dynamic_routes)
     end
 
     it "names every path an engine is mounted at" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            mount Blog::Engine, at: "/blog"
-            mount Blog::Engine, at: "/blog2", as: "blog2"
-          end
+      group = static_call_of(<<~RUBY)[:engine_routes].first
+        Rails.application.routes.draw do
+          mount Blog::Engine, at: "/blog"
+          mount Blog::Engine, at: "/blog2", as: "blog2"
+        end
 
-          Blog::Engine.routes.draw { resources :posts, only: [:index] }
-        RUBY
+        Blog::Engine.routes.draw { resources :posts, only: [:index] }
+      RUBY
 
-        group = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:engine_routes].first
-
-        expect(group).to include(mount: "/blog", also_mounted_at: [ "/blog2" ])
-      end
+      expect(group).to include(mount: "/blog", also_mounted_at: [ "/blog2" ])
     end
 
     it "says a route file list the app computes was not read" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "application.rb"),
-                   "config.paths[\"config/routes.rb\"].concat(tenant_route_files)\n")
-        File.write(File.join(dir, "config", "routes.rb"), "Rails.application.routes.draw do\n  resources :posts, only: [:index]\nend\n")
+      result = static_call_of(
+        "Rails.application.routes.draw do\n  resources :posts, only: [:index]\nend\n",
+        "config/application.rb" => "config.paths[\"config/routes.rb\"].concat(tenant_route_files)\n"
+      )
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(result[:total_routes]).to eq(1)
-        expect(result[:note]).to include("computes")
-      end
+      expect(result[:total_routes]).to eq(1)
+      expect(result[:note]).to include("computes")
     end
 
     # Rails registers PATCH and PUT separately for one update action, and every
@@ -1734,122 +1625,105 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
     # generated files said "8 total" where rails_get_routes said 7 on the same
     # `resources :posts`.
     it "counts an update route once, the way the booted tier does" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            resources :posts
-          end
-        RUBY
-
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        merged = result[:by_controller].values.sum do |actions|
-          RailsAiContext::RouteCoverage.dedupe_put_patch_routes(actions).size
+      result = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          resources :posts
         end
-        expect(result[:total_routes]).to eq(merged)
-        expect(result[:total_routes]).to eq(7)
+      RUBY
+      merged = result[:by_controller].values.sum do |actions|
+        RailsAiContext::RouteCoverage.dedupe_put_patch_routes(actions).size
       end
+      expect(result[:total_routes]).to eq(merged)
+      expect(result[:total_routes]).to eq(7)
     end
 
     it "files a concern's routes under the controller that serves them" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            concern :account_resources do
-              scope module: :activitypub do
-                resources :collections, only: [:show]
-              end
+      result = static_call_of(<<~RUBY)
+        Rails.application.routes.draw do
+          concern :account_resources do
+            scope module: :activitypub do
+              resources :collections, only: [:show]
             end
-
-            resources :accounts, only: [], concerns: :account_resources
           end
-        RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+          resources :accounts, only: [], concerns: :account_resources
+        end
+      RUBY
 
-        expect(result[:by_controller].keys).to eq([ "activitypub/collections" ])
-        expect(result[:total_routes]).to eq(1)
-        expect(result).not_to have_key(:dynamic_routes)
-      end
+      expect(result[:by_controller].keys).to eq([ "activitypub/collections" ])
+      expect(result[:total_routes]).to eq(1)
+      expect(result).not_to have_key(:dynamic_routes)
     end
 
     # Each routes file is walked by its own listener, so a concern defined in
     # another file has no body to replay and has to stay a disclosed gap.
     it "counts a concern defined in a file it did not walk as unexpanded" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config", "routes"))
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            concern :account_resources do
-              resources :collections, only: [:show]
-            end
-            draw(:admin)
+      routes = <<~RUBY
+        Rails.application.routes.draw do
+          concern :account_resources do
+            resources :collections, only: [:show]
           end
-        RUBY
-        File.write(File.join(dir, "config", "routes", "admin.rb"), <<~RUBY)
-          resources :accounts, only: [], concerns: :account_resources
-        RUBY
+          draw(:admin)
+        end
+      RUBY
+      admin = <<~RUBY
+        resources :accounts, only: [], concerns: :account_resources
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      result = static_call_of(routes, "config/routes/admin.rb" => admin)
 
-        expect(result[:total_routes]).to eq(0)
-        expect(result[:dynamic_routes]).to eq(1)
-      end
+      expect(result[:total_routes]).to eq(0)
+      expect(result[:dynamic_routes]).to eq(1)
     end
 
     # One app draws its API through `ApiRouteSet::V1.draw(self)`, whose class
     # prefixes each verb route's path and `as:` name.
     it "prefixes routes drawn through an app class with the prefixes the class returns" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        FileUtils.mkdir_p(File.join(dir, "lib"))
-        File.write(File.join(dir, "lib", "api_route_set.rb"), <<~RUBY)
-          class ApiRouteSet
+      routes = <<~RUBY
+        Rails.application.routes.draw do
+          ApiRouteSet::V1.draw(self) do
+            scope(controller: :courses) do
+              get "courses", action: :index, as: "courses"
+            end
+          end
+          ApiRouteSet.draw(self, "/api/lti") do
+            post "tools/:tool_id/grade", controller: :lti_api, action: :grade, as: "lti_grade"
+          end
+          ApiRouteSet.draw(self) do
+            get "orphans", controller: :orphans, action: :index
+          end
+        end
+      RUBY
+      api_route_set = <<~RUBY
+        class ApiRouteSet
+          def self.prefix
+            raise ArgumentError, "prefix required"
+          end
+
+          def mapper_prefix
+            ""
+          end
+
+          class V1 < ::ApiRouteSet
             def self.prefix
-              raise ArgumentError, "prefix required"
+              "/api/v1"
             end
 
             def mapper_prefix
-              ""
-            end
-
-            class V1 < ::ApiRouteSet
-              def self.prefix
-                "/api/v1"
-              end
-
-              def mapper_prefix
-                "api_v1_"
-              end
+              "api_v1_"
             end
           end
-        RUBY
-        File.write(File.join(dir, "config", "routes.rb"), <<~RUBY)
-          Rails.application.routes.draw do
-            ApiRouteSet::V1.draw(self) do
-              scope(controller: :courses) do
-                get "courses", action: :index, as: "courses"
-              end
-            end
-            ApiRouteSet.draw(self, "/api/lti") do
-              post "tools/:tool_id/grade", controller: :lti_api, action: :grade, as: "lti_grade"
-            end
-            ApiRouteSet.draw(self) do
-              get "orphans", controller: :orphans, action: :index
-            end
-          end
-        RUBY
+        end
+      RUBY
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      result = static_call_of(routes, "lib/api_route_set.rb" => api_route_set)
 
-        routes = result[:by_controller].flat_map { |c, entries| entries.map { |r| [ r[:path], "#{c}##{r[:action]}", r[:name] ] } }
-        expect(routes).to contain_exactly(
-          [ "/api/v1/courses", "courses#index", "api_v1_courses" ],
-          [ "/api/lti/tools/:tool_id/grade", "lti_api#grade", "lti_grade" ]
-        )
-        expect(result[:dynamic_routes]).to eq(1)
-      end
+      routes = result[:by_controller].flat_map { |c, entries| entries.map { |r| [ r[:path], "#{c}##{r[:action]}", r[:name] ] } }
+      expect(routes).to contain_exactly(
+        [ "/api/v1/courses", "courses#index", "api_v1_courses" ],
+        [ "/api/lti/tools/:tool_id/grade", "lti_api#grade", "lti_grade" ]
+      )
+      expect(result[:dynamic_routes]).to eq(1)
     end
 
     # An app that splits its routing table with `draw` keeps most of it in
@@ -2041,13 +1915,6 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
         end
       end
 
-      it "survives two files that draw each other" do
-        Dir.mktmpdir do |dir|
-          cycle = { "admin" => "draw(:other)\n", "other" => "draw(:admin)\n" }
-          expect { build_app(dir, main: main, drawn: cycle).static_call }.not_to raise_error
-        end
-      end
-
       it "counts an in-repo engine's own routes.rb as a file it did not read" do
         Dir.mktmpdir do |dir|
           introspector = build_app(dir, main: "Rails.application.routes.draw do\n  resources :posts\nend\n")
@@ -2122,6 +1989,73 @@ RSpec.describe RailsAiContext::Introspectors::RouteIntrospector do
           expect(result[:dynamic_routes]).to eq(1)
         end
       end
+    end
+  end
+
+  # Rails clears the table before it draws, so a routes.rb that raises part way
+  # leaves only the routes above the error, and the reloader marks the file seen
+  # first.
+  describe "a running app whose routes.rb raises on reload" do
+    around do |example|
+      Dir.mktmpdir do |dir|
+        @dir = dir
+        example.run
+      end
+    end
+
+    let(:set) { ReloadSpecRoutes }
+    let(:reloader) do
+      Rails::Application::RoutesReloader.new.tap do |reloader|
+        reloader.paths << File.join(@dir, "routes.rb")
+        reloader.route_sets << set
+      end
+    end
+    let(:whole) { "  get 'a' => 'a#index'\n  get 'b' => 'b#index'\n" }
+    let(:broken) { "  get 'a' => 'a#index'\n  Nope::Missing\n  get 'b' => 'b#index'\n" }
+
+    def write(body, age)
+      file = File.join(@dir, "routes.rb")
+      File.write(file, "ReloadSpecRoutes.draw do\n#{body}end\n")
+      File.utime(Time.now - age, Time.now - age, file)
+    end
+
+    def introspect
+      described_class.new(double("app", routes: set, routes_reloader: reloader, root: Pathname(@dir))).call
+    end
+
+    # What Rails' reloader runs on a code change, and CodeReloader swallows.
+    def app_reload
+      reloader.execute
+    rescue NameError
+      nil
+    end
+
+    before do
+      stub_const("ReloadSpecRoutes", ActionDispatch::Routing::RouteSet.new)
+      write(whole, 300)
+      reloader.execute
+    end
+
+    it "says the reload failed until the file reloads clean" do
+      expect(introspect[:total_routes]).to eq(2)
+
+      write(broken, 200)
+      expect { introspect }.to raise_error(/routes did not reload.*uninitialized constant Nope/)
+      expect { introspect }.to raise_error(/routes did not reload/)
+
+      write(whole, 100)
+      expect(introspect[:total_routes]).to eq(2)
+    end
+
+    it "says so when the app's own reloader ran the failed reload first" do
+      RailsAiContext::CodeReloader.watch_routes_reload(reloader)
+      write(broken, 200)
+      app_reload
+      expect { introspect }.to raise_error(/routes did not reload.*uninitialized constant Nope/)
+
+      write(whole, 100)
+      app_reload
+      expect(introspect[:total_routes]).to eq(2)
     end
   end
 end

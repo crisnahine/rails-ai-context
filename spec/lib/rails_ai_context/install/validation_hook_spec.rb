@@ -163,6 +163,28 @@ RSpec.describe RailsAiContext::Install::ValidationHook do
       FileUtils.remove_entry(shared) if shared
     end
 
+    # The install refuses a linked hook; uninstall must not write or delete
+    # through one either, wherever it leads.
+    it "names a linked hook and leaves it and what it leads to" do
+      dir, hook = repo_with_hook(%w[apps/web apps/admin])
+      target = File.join(dir, "scripts", "hook")
+      FileUtils.mkdir_p(File.dirname(target))
+      File.rename(hook, target)
+      File.symlink(target, hook)
+
+      expect(described_class.uninstall(File.join(dir, "apps/web"))).to eq([ :linked, hook, "apps/web" ])
+      expect(File.symlink?(hook)).to be(true)
+      expect(File.read(target)).to eq(described_class.script(%w[apps/web apps/admin], standalone: true))
+    ensure
+      FileUtils.remove_entry(dir) if dir
+    end
+
+    it "answers nil where there is no git to ask" do
+      allow(Open3).to receive(:capture3).and_raise(Errno::ENOENT, "git")
+
+      Dir.mktmpdir { |dir| expect(described_class.uninstall(dir)).to be_nil }
+    end
+
     it "names a hook changed by hand and leaves it" do
       dir, hook = repo_with_hook([ "." ], described_class.script([ "." ], standalone: true) + "echo mine\n")
 

@@ -48,7 +48,7 @@ module RailsAiContext
         unknown = Array(format).reject { |fmt| ALL_FORMATS.include?(fmt) }
         return if unknown.empty?
 
-        valid = (Install::AiTool.all.map(&:key) & ALL_FORMATS) | ALL_FORMATS
+        valid = ALL_FORMATS
         valid += [ :all ] unless format.is_a?(Array)
         raise ArgumentError, "Unknown format: #{unknown.first}. Valid formats: #{valid.join(', ')}"
       end

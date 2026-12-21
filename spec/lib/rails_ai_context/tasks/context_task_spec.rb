@@ -82,6 +82,14 @@ RSpec.describe "rails ai:context:<tool>" do
     Object.send(:remove_method, :print_result) if Object.private_method_defined?(:print_result, false)
   end
 
+  # The tip sent a user to ai:context for every format, and it writes the selected tools only.
+  it "points to the task that writes every format, not to ai:context" do
+    out = with_tool_mode(:cli) { invoke_rake_task("ai:context:claude") }
+
+    expect(out).not_to include("`rails ai:context` to generate all formats")
+    expect(out).to include("ai:context_for[all]")
+  end
+
   it "writes none for the JSON export, which is no AI tool" do
     with_tool_mode(:mcp) { invoke_rake_task("ai:context:json") }
 

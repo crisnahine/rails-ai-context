@@ -203,6 +203,17 @@ RSpec.describe RailsAiContext::Tools::Query, skip: (ENV["RAC_TEST_PG_URL"] ? fal
       expect([ joined.error?, joined.content.first[:text] ]).to match([ false, a_string_including("a@example.com", "ledger@example.com") ])
     end
 
+    it "refuses a generated column read through a view of the search path as a named secret column" do
+      conn.execute("ALTER TABLE rac_pg_audit.ledger ADD COLUMN shade text GENERATED ALWAYS AS (door_token) STORED")
+      conn.execute("CREATE VIEW rac_pg_shaded AS SELECT id, shade FROM rac_pg_audit.ledger")
+      refused([ "SELECT shade FROM rac_pg_shaded", "SELECT upper(shade) FROM rac_pg_shaded" ], "Blocked: query references secret column `shade`. Name the columns")
+      text = run("SELECT * FROM rac_pg_shaded").content.first[:text]
+      expect(text).to include("[FILTERED]")
+      expect(text).not_to include("token-value")
+    ensure
+      conn.execute("DROP VIEW IF EXISTS rac_pg_shaded")
+    end
+
     it "refuses a relation whose columns cannot be read" do
       allow(RailsAiContext::DatabaseFamily::PostgresqlRuntime).to receive(:relation_columns).and_wrap_original do |original, c, schemas = []|
         schemas.empty? ? original.call(c, schemas) : {}
@@ -986,6 +997,25 @@ RSpec.describe RailsAiContext::Tools::Query, skip: (ENV["RAC_TEST_PG_URL"] ? fal
     conn.execute(%(DROP FUNCTION IF EXISTS public.pg_sequence_last_value(regclass); DROP EXTENSION IF EXISTS "uuid-ossp"; DROP SCHEMA IF EXISTS rac_ext))
   end
 
+  it "refuses a VOLATILE function a view calls under a quoted, mixed-case name" do
+    conn.execute(%(CREATE OR REPLACE FUNCTION public."BumpCounter"() RETURNS int VOLATILE LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'))
+    conn.execute(%(CREATE OR REPLACE VIEW rac_pg_bumped AS SELECT "BumpCounter"() AS n))
+    refused([ "SELECT n FROM rac_pg_bumped" ], "Blocked: function bumpcounter is VOLATILE")
+  ensure
+    conn.execute(%(DROP VIEW IF EXISTS rac_pg_bumped; DROP FUNCTION IF EXISTS public."BumpCounter"()))
+  end
+
+  it "refuses a VOLATILE function whose name holds a capital outside ASCII, quoted or not" do
+    conn.execute(%(CREATE OR REPLACE FUNCTION public."\u00DCberBump"() RETURNS int VOLATILE LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'))
+    conn.execute(%(CREATE OR REPLACE FUNCTION \u00DCberZap() RETURNS int VOLATILE LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'))
+    conn.execute(%(CREATE OR REPLACE VIEW rac_pg_bumped AS SELECT "\u00DCberBump"() AS n, \u00DCberZap() AS z))
+    conn.execute("CREATE OR REPLACE FUNCTION rac$zap() RETURNS int VOLATILE LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'")
+    refused([ "SELECT n FROM rac_pg_bumped", "SELECT \u00DCberZap()", "SELECT 1 LIMIT \u00DCberZap()" ], "Blocked: function \u00DCber")
+    refused([ "SELECT 1 LIMIT rac$zap()" ], "Blocked: function rac$zap")
+  ensure
+    conn.execute(%(DROP VIEW IF EXISTS rac_pg_bumped; DROP FUNCTION IF EXISTS public."\u00DCberBump"(); DROP FUNCTION IF EXISTS \u00DCberZap(); DROP FUNCTION IF EXISTS rac$zap()))
+  end
+
   describe "TABLESAMPLE" do
     before do
       conn.execute("CREATE OR REPLACE FUNCTION public.bernoulli(int) RETURNS int VOLATILE LANGUAGE sql AS 'SELECT $1'")
@@ -1083,6 +1113,22 @@ RSpec.describe RailsAiContext::Tools::Query, skip: (ENV["RAC_TEST_PG_URL"] ? fal
               "EXPLAIN (GENERIC_PLAN) SELECT * FROM rac_pg_accounts WHERE id = $1 ORDER BY 3",
               "EXPLAIN (GENERIC_PLAN) SELECT id FROM rac_pg_accounts WHERE salt = $1",
               "EXPLAIN (GENERIC_PLAN) SELECT lo_get($1::oid) AS v" ], "Blocked: ")
+  end
+
+  it "reads EXPLAIN ANALYSE as EXPLAIN ANALYZE, which the server takes as two spellings of one word" do
+    [ "EXPLAIN ANALYSE SELECT id FROM rac_pg_accounts", "explain analyse verbose SELECT id FROM rac_pg_accounts",
+      "EXPLAIN (ANALYSE, VERBOSE) SELECT id FROM rac_pg_accounts" ].each do |sql|
+      response = run(sql)
+      expect([ response.error?, response.content.first[:text] ]).to match([ false, a_string_including("actual time") ]), sql
+    end
+
+    [ "SELECT row_to_json(a) FROM rac_pg_accounts a", "SELECT id FROM rac_pg_accounts WHERE salt = 'x'" ].each do |statement|
+      expected = run("EXPLAIN ANALYZE #{statement}").content.first[:text]
+      expect(expected).to start_with("Blocked: "), statement
+      [ "EXPLAIN ANALYSE #{statement}", "EXPLAIN ANALYSE VERBOSE #{statement}", "EXPLAIN (ANALYSE) #{statement}" ].each do |sql|
+        expect(run(sql).content.first[:text]).to eq(expected), sql
+      end
+    end
   end
 
   it "runs SHOW, which has no plan" do
