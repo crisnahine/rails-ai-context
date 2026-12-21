@@ -1307,7 +1307,7 @@ module RailsAiContext
             following = text.getbyte(scan + 1)
             case byte
             when 92
-              break if following.nil? || alphanumeric?(following) || escaped_host?(text, scan, host)
+              break if following.nil? || (host && alphanumeric?(following)) || escaped_host?(text, scan, host)
 
               scan += 2
             when 34, 39, 96
