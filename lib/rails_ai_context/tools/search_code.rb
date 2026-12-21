@@ -866,7 +866,7 @@ module RailsAiContext
               end
 
               lines << "### #{file} (#{category})#{route_hint}"
-              redact_rows(matches.first(5), root).each do |r|
+              matches.first(5).each do |r|
                 lines << "  #{r[:line_number]}: #{redacted(r)}"
               end
               lines << "  _(#{matches.size - 5} more)_" if matches.size > 5

@@ -985,6 +985,18 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
           end
         end
 
+        it "reads and redacts each caller file once in a trace, and still filters what a caller line holds" do
+          files = { "app/models/thing.rb" => "class Thing\n  def foo_bar\n  end\nend\n",
+                    "app/services/caller.rb" => "API_TOKEN = \"live-Zx9Yq7Wk3Lp5Vn8Rt2Mb\"; Thing.new.foo_bar\n" }
+          with_search_app(files) do
+            allow(RailsAiContext::Redaction).to receive(:redact_source_lines).and_call_original
+            callers = text_for(pattern: "foo_bar", match_type: "trace")[/## Called from.*/m]
+
+            expect(callers).to include(%(1: API_TOKEN = "[FILTERED]"; Thing.new.foo_bar))
+            expect(RailsAiContext::Redaction).to have_received(:redact_source_lines).with(anything, path: "app/services/caller.rb").once
+          end
+        end
+
         it "shows the code after a regex that names a PEM marker" do
           source = %(PATTERNS = [\n  { name: "RSA", regex: /-----BEGIN RSA PRIVATE KEY-----/ }\n].freeze\n\ndef scrub(data)\nend\n)
           with_search_app("app/services/scrubber.rb" => source) do
