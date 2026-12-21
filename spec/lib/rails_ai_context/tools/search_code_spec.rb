@@ -964,6 +964,19 @@ RSpec.describe RailsAiContext::Tools::SearchCode do
           end
         end
 
+        it "answers a right and a wrong guess at a secret's word the same way in a trace" do
+          source = "class Thing\n  API_TOKEN = \"live-Zx9Yq7Wk3Lp5Vn8Rt2Mb\"\nend\n"
+          with_search_app("app/models/thing.rb" => source) do
+            right, wrong = %w[live nope].map do |guess|
+              text_for(pattern: guess, match_type: "trace")[/## Called from.*/m]
+            end
+
+            expect(right).to include("No call sites found")
+            expect(right).not_to include("thing.rb")
+            expect(right).to eq(wrong)
+          end
+        end
+
         it "shows the code after a regex that names a PEM marker" do
           source = %(PATTERNS = [\n  { name: "RSA", regex: /-----BEGIN RSA PRIVATE KEY-----/ }\n].freeze\n\ndef scrub(data)\nend\n)
           with_search_app("app/services/scrubber.rb" => source) do

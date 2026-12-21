@@ -822,7 +822,9 @@ module RailsAiContext
         call_results, call_truncated = cap_results(call_rows)
         call_regex = build_regexp(call_pattern, timeout: 1)
         code_files = {}
-        callers = call_results.reject { |r| not_a_call_site?(r, call_regex, root, code_files) }
+        # A row whose only hit sits in a filtered value goes, as in every other mode: listed, it
+        # would confirm a guess at the secret.
+        callers = confirmed_rows(call_results, root, call_regex, 0).reject { |r| not_a_call_site?(r, call_regex, root, code_files) }
 
         # Exclude the definition file+line to avoid self-reference
         def_locations = def_results.map { |r| "#{r[:file]}:#{r[:line_number]}" }.to_set
