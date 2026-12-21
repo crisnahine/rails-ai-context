@@ -13,7 +13,8 @@ module RailsAiContext
     PLAIN_SPAN = { "'" => /'(?:''|[^'])*'?/m, '"' => /"(?:""|[^"])*"?/m, "`" => /`(?:``|[^`])*`?/m }.freeze
     # A backslash escapes the next character: every MySQL string, and a PostgreSQL E'...' one.
     ESCAPED_SPAN = { "'" => /'(?:\\.|''|[^'\\])*'?/m, '"' => /"(?:\\.|""|[^"\\])*"?/m }.freeze
-    # The quote of an E'...' string: the E stands right before it, as a word of its own.
+    # The quote of an E'...' string: the E stands right before it, as a word of its own. SQLite and MySQL have no
+    # E string: SQLite reads e'\' as the word e and the string '\'.
     E_QUOTE = /(?<=(?<![\p{Word}$]|[^\x00-\x7F])[eE])'/
     # SQLite reads [name] as an identifier.
     BRACKETED = /\[[^\]\n]*\]/
@@ -75,7 +76,7 @@ module RailsAiContext
     # brackets: whether [name] quotes a name in this text. backslash: whether one escapes the next character of a string.
     def self.quoted(scanner, family, brackets: family.sqlite?, backslash: family.backslash_escapes?)
       case scanner.peek(1)
-      when "'" then [ :string, scanner.scan(backslash || scanner.check(E_QUOTE) ? ESCAPED_SPAN["'"] : PLAIN_SPAN["'"]) ]
+      when "'" then [ :string, scanner.scan(backslash || (family.postgres_rules? && scanner.check(E_QUOTE)) ? ESCAPED_SPAN["'"] : PLAIN_SPAN["'"]) ]
       when '"' then [ :quoted, scanner.scan(backslash ? ESCAPED_SPAN['"'] : PLAIN_SPAN['"']) ]
       when "`" then [ :quoted, scanner.scan(PLAIN_SPAN["`"]) ]
       when "[" then brackets && (span = scanner.bracketed) ? [ :quoted, span ] : nil

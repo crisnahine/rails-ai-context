@@ -1054,9 +1054,9 @@ RSpec.describe RailsAiContext::SqlGate do
     it "keeps a comment marker inside a literal, a quoted identifier or a dollar quote" do
       [
         "SELECT 'it''s -- fine' AS v", %(SELECT "a--b", `c/*d*/e` FROM t), "SELECT 'see /* draft */ end' AS v",
-        "SELECT E'\\'', 'x /* y */ z'", "SELECT data\n  #>> '{a,b}' AS v FROM t"
+        "SELECT data\n  #>> '{a,b}' AS v FROM t"
       ].each { |sql| expect(text(sql)).to eq(sql) }
-      [ "SELECT $tag$a -- b$tag$ AS v", "SELECT $$a /* b */ c$$ AS v", "SELECT $é$a -- b$é$ AS v" ].each do |sql|
+      [ "SELECT E'\\'', 'x /* y */ z'", "SELECT $tag$a -- b$tag$ AS v", "SELECT $$a /* b */ c$$ AS v", "SELECT $é$a -- b$é$ AS v" ].each do |sql|
         expect(text(sql, :postgresql)).to eq(sql)
       end
     end
@@ -1069,8 +1069,13 @@ RSpec.describe RailsAiContext::SqlGate do
     it "reads an E as a string prefix only when it is a word of its own, in the text to run and in every check" do
       hidden = "SELECT 1 AS \u00a0e'a\\' AS v; SELECT 2 --'"
       %i[sqlite postgresql].each { |family| expect(refusal(hidden, family)).to eq("Blocked: multiple statements (no semicolons)"), family.to_s }
-      expect(text("SELECT e'a\\' /* kept */ ' AS v")).to eq("SELECT e'a\\' /* kept */ ' AS v")
+      expect(text("SELECT e'a\\' /* kept */ ' AS v", :postgresql)).to eq("SELECT e'a\\' /* kept */ ' AS v")
       expect(text("SELECT me'a\\' /* out */ AS v")).to eq("SELECT me'a\\'   AS v")
+    end
+
+    it "reads e'...' on SQLite as the word e and a plain string, as SQLite does" do
+      expect(text("SELECT e'a\\' /* out */ ' AS v")).to eq("SELECT e'a\\'   ' AS v")
+      expect(refusal("SELECT e'\\' AS v; SELECT 2 --'")).to eq("Blocked: multiple statements (no semicolons)")
     end
 
     it "reads a string prefix letter that follows a non-ASCII character as the end of a name on PostgreSQL" do

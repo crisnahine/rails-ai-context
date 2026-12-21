@@ -41,6 +41,8 @@ RSpec.describe RailsAiContext::SqlScan do
       [ :mysql, "a /*!50100 b, c */, d", ",", [ "a /*!50100 b, c */", "d" ] ],
       [ :sqlite, "[a, b], c", ",", [ "[a, b]", "c" ] ],
       [ :sqlite, %q('a\', b), ",", [ %q('a\'), "b" ] ],
+      [ :sqlite, %q(e'\', b), ",", [ %q(e'\'), "b" ] ],
+      [ :sqlite, %q(E'a\', b'), ",", [ %q(E'a\'), "b'" ] ],
       [ :sqlite, "a # b, c", ",", [ "a # b", "c" ] ],
       [ :mysql, "x[1,2], y", ",", [ "x[1,2]", "y" ] ]
     ].each do |family, text, separator, parts|

@@ -1012,6 +1012,13 @@ RSpec.describe RailsAiContext::Tools::Query do
       end
     end
 
+    it "reads e'...' as a word and a plain string, as SQLite does, so it hides no alias list" do
+      sql = "WITH s AS (SELECT s0.e'\\' FROM (SELECT 1 e) s0), t(a, b, c) AS (SELECT * FROM users) SELECT c FROM t --'"
+      failed, text = answer(sql)
+      expect([ failed, text ]).to match([ true, a_string_starting_with("Blocked: a column-alias list") ]), text
+      expect(text).not_to include("MARKER-DIGEST-1")
+    end
+
     it "answers SQLite's own error for TABLE, which SQLite has no statement for" do
       [ "SELECT 1 < (TABLE users)", "SELECT * FROM (TABLE users) t" ].each do |sql|
         expect(answer(sql)).to match([ true, a_string_starting_with("SQL error: SQLite3::SQLException: near \"TABLE\": syntax error") ]), sql
