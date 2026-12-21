@@ -88,6 +88,20 @@ RSpec.describe "files under sensitive_patterns" do
     expect(walk.call).to include("app/models/vault/base_record.rb")
   end
 
+  it "reads a source file linked to a sensitive file as that file, in a walk and in every tool" do
+    File.write(File.join(@dir, "config/master.key"), "class Sneaky < ApplicationRecord\n  broadcasts_to :linked_planted_stream\nend\n")
+    File.write(File.join(@dir, "config/credentials.yml.enc"), "class SneakyJob < ApplicationJob\n  queue_as :linked_planted_queue\nend\n")
+    File.symlink("../../config/master.key", File.join(@dir, "app/models/sneaky.rb"))
+    File.symlink("../../config/credentials.yml.enc", File.join(@dir, "app/jobs/sneaky_job.rb"))
+    app = RailsAiContext::StaticApp.new(@dir)
+    walk = RailsAiContext::RunCache.around_app(app) { RailsAiContext::FileWalk.each_file(File.join(@dir, "app"), root: @dir).to_a }
+
+    expect(walk.grep(/sneaky/)).to eq([])
+    answers(@dir) { [] }.each do |tool, text|
+      expect(text).not_to include("linked_planted", "config/master.key", "config/credentials.yml.enc"), "#{tool} reads a linked sensitive file"
+    end
+  end
+
   def booted_text_under_pattern
     config = RailsAiContext.configuration
     previous = [ RailsAiContext.tier, config.sensitive_patterns ]
