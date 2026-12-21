@@ -147,10 +147,13 @@ module RailsAiContext
         info
       end
 
+      # Any scheme: Rails' own postgresql://, mysql2:// and trilogy:// carry a password as well.
+      DATABASE_URL = %r{\A[a-z][a-z0-9+.-]*://}i
+
       def anonymize_db_name(name)
         return name unless name
 
-        if name.start_with?("postgres://", "mysql://", "sqlite://")
+        if name.match?(DATABASE_URL)
           URI.parse(name).path.sub("/", "")
         else
           name

@@ -358,6 +358,20 @@ RSpec.describe RailsAiContext::Introspectors::MultiDatabaseIntrospector do
     end
   end
 
+  describe "a booted database whose name is a URL" do
+    it "keeps only the database name whatever the scheme, so no password is listed" do
+      configurations = ActiveRecord::DatabaseConfigurations.new(
+        Rails.env => { "primary" => { "adapter" => "postgresql", "database" => "postgresql://u:s3cr3t@db.internal/app" },
+                       "cache" => { "adapter" => "mysql2", "database" => "mysql2://u:s3cr3t@db.internal/cache" } }
+      )
+      allow(ActiveRecord::Base).to receive(:configurations).and_return(configurations)
+
+      databases = described_class.new(Rails.application).call[:databases]
+
+      expect(databases.map { |d| d[:database] }).to eq(%w[app cache])
+    end
+  end
+
   describe "a boot that failed, so the live configurations are empty" do
     it "falls back to the file rather than reporting no databases" do
       allow(ActiveRecord::Base.configurations).to receive(:configs_for).and_return([])
