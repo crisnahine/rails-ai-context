@@ -118,6 +118,7 @@ module RailsAiContext
       DOTENV_PREFIX = /[ \t]*(?:export[ \t]+)?/
       YAML_KEY_PREFIX = /[ \t]*(?:-[ \t]+)?["']?/
       YAML_ITEM_PREFIX = /[ \t]*-[ \t]+/
+      YAML_ITEM = /\A[ \t]*-(?:[ \t]|\z)/
       CMD_PREFIX = /[ \t]*@?set[ \t]+(?:\/\w[ \t]+)?/i
       DOCKER_PREFIX = /[ \t]*(?:ENV|ARG)[ \t]/i
       EDGES = /["'`\\]/
@@ -988,18 +989,20 @@ module RailsAiContext
 
         # The value of a credential's name written on the lines under it: a scalar, a list, or a mapping whose
         # keys other than the descriptive ones may hold it. YAML lets the list sit at the name's own indent.
-        # A quote left open by an item is carried inside, so the value goes on once the quote closes.
+        # A quote or scalar left open by an item is carried inside, so the value goes on once it ends.
         def continue_nextval(line, column, path, placeholder, inner = nil)
+          inner = nil if inner&.first == :block && !line.strip.empty? && line[/\A[ \t]*/].size <= inner[1]
           if inner
             shown, rest = continue(line, inner, path: path, &placeholder)
             return [ shown, [ :nextval, column, rest ].compact ]
           end
-          return [ line, [ :nextval, column ] ] if line.strip.empty?
+          return [ line, [ :nextval, column ] ] if line.strip.empty? || line.lstrip.start_with?("#")
 
           indent = line[/\A[ \t]*/].size
-          return [ line, nil ] if indent < column || (indent == column && !(kind_of(path).yaml && line.match?(YAML_ITEM_PREFIX)))
+          item = kind_of(path).yaml && line.match?(YAML_ITEM)
+          return [ line, nil ] if indent < column || (indent == column && !item)
 
-          lead = line[/\A(?:[ \t]*-[ \t]+|[ \t]*)/]
+          lead = line[/\A(?:[ \t]*-(?:[ \t]+|\z)|[ \t]*)/]
           mapping = line.match(MAPPING_LINE)
           at = lead.size
           if mapping
@@ -1011,11 +1014,11 @@ module RailsAiContext
 
             at = colon + 1 + line[(colon + 1)..][/\A[ \t]*/].size
           end
-          # A plain scalar goes on over the lines deeper than the name; a list item's lines, and the items after
-          # it, are read here again.
+          # A plain or block scalar goes on over the lines deeper than its key or dash, and the line that ends
+          # it is read here again.
           shown, carry = redact_value(line, at, path: path, column: column, &placeholder)
-          carry = nil if carry&.first == :block && lead.include?("-")
-          return [ shown, [ :nextval, column, carry ] ] if carry&.first == :quote
+          carry = [ :block, mapping ? lead.size : (item ? indent : column) ] if carry&.first == :block
+          return [ shown, [ :nextval, column, carry ] ] if carry && %i[quote block].include?(carry.first)
 
           [ shown, carry || [ :nextval, column ] ]
         end
