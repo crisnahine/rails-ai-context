@@ -101,6 +101,24 @@ RSpec.describe RailsAiContext::Introspectors::ConfigIntrospector do
         expect(default).not_to include("sk_live_#{'b' * 24}")
         expect(default).to include("[FILTERED]")
       end
+
+      it "filters a plain literal default under a secret's name and keeps the others" do
+        File.write(fixture_model, <<~RUBY)
+          class Current < ActiveSupport::CurrentAttributes
+            attribute :api_token, default: "Zx9kQ2mP7vLrT4wN"
+            attribute :password, :locale, default: "hunter2secret"
+            attribute :session_token, default: -> { "inline9secret" }
+            attribute :refresh_token, default: nil
+            attribute :region, default: -> { ENV["REGION"] }
+          end
+        RUBY
+
+        defaults = result[:current_attribute_details]["Current"][:attributes].to_h { |a| [ a[:name], a[:default] ] }
+        expect(defaults).to eq(
+          "api_token" => '"[FILTERED]"', "password" => '"[FILTERED]"', "locale" => '"[FILTERED]"',
+          "session_token" => "[FILTERED]", "refresh_token" => "nil", "region" => '-> { ENV["REGION"] }'
+        )
+      end
     end
 
     context "with a model file that nests the CurrentAttributes class" do

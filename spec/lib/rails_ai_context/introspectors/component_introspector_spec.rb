@@ -97,6 +97,28 @@ RSpec.describe RailsAiContext::Introspectors::ComponentIntrospector do
     end
   end
 
+  describe "a prop default under a secret's name" do
+    it "filters the literal and keeps a plain default" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "components"))
+        File.write(File.join(dir, "app", "components", "map_component.rb"), <<~RUBY)
+          class MapComponent < ViewComponent::Base
+            def initialize(api_key = "Zx9kQ2mP7vLrT4wN", zoom: 4, access_token: "hunter2secret", style: "streets", secret: nil)
+            end
+          end
+        RUBY
+
+        result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
+        defaults = result[:components].first[:props].to_h { |p| [ p[:name], p[:default] ] }
+
+        expect(defaults).to eq(
+          "api_key" => '"[FILTERED]"', "zoom" => "4", "access_token" => '"[FILTERED]"',
+          "style" => '"streets"', "secret" => "nil"
+        )
+      end
+    end
+  end
+
   # Every app of any size puts a class or two of its own between a component
   # and ViewComponent::Base, and one level of name compare typed all of them
   # "unknown" - on one app 156 of 559.

@@ -207,7 +207,7 @@ module RailsAiContext
           parameters.optionals.each do |p|
             next unless p.is_a?(Prism::OptionalParameterNode)
             prop = { name: p.name.to_s, positional: true }
-            prop[:default] = RailsAiContext::Redaction.source_slice(NodeSource.text(p.value)) if p.value
+            prop[:default] = prop_default(p) if p.value
             props << prop
           end
         end
@@ -220,7 +220,7 @@ module RailsAiContext
               props << { name: p.name.to_s }
             when Prism::OptionalKeywordParameterNode
               prop = { name: p.name.to_s }
-              prop[:default] = RailsAiContext::Redaction.source_slice(NodeSource.text(p.value)) if p.value
+              prop[:default] = prop_default(p) if p.value
               props << prop
             end
           end
@@ -236,6 +236,12 @@ module RailsAiContext
         end
 
         props
+      end
+
+      def prop_default(param)
+        RailsAiContext::Redaction.redact_default(
+          param.name, value: NodeSource.literal_value(param.value), source: NodeSource.text(param.value)
+        )
       end
 
       def find_initialize_def(node)

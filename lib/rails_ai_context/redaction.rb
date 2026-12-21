@@ -518,6 +518,14 @@ module RailsAiContext
         { value: walked, source: scrub_slice(source, changed: walked != value) }
       end
 
+      # A default written for one or more names (`attribute :password, :locale, default: "..."`): the
+      # one literal shows under each, so a secret's name among them filters it for all.
+      def redact_default(names, value:, source:)
+        names = Array(names)
+        judged = names.find { |name| secret_name?(name) } || names.first
+        redact_assignment(judged, value: value, source: source)[:source]
+      end
+
       def credential_shaped?(value)
         value.to_s.match?(CREDENTIAL_SHAPE)
       end

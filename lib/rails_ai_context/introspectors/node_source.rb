@@ -26,6 +26,19 @@ module RailsAiContext
         "#{node.slice}\n#{body_start(first).join(body_end(last)).slice}"
       end
 
+      # A plain literal's value, which redaction judges under the name it is assigned to; any other
+      # node is its text, never a policy value, so under a secret's name it is filtered.
+      def literal_value(node)
+        case node
+        when Prism::StringNode then node.unescaped
+        when Prism::SymbolNode then node.unescaped.to_sym
+        when Prism::TrueNode then true
+        when Prism::FalseNode then false
+        when Prism::NilNode then nil
+        else text(node)
+        end
+      end
+
       def heredocs(node)
         found = []
         pending = [ node ]

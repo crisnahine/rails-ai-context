@@ -132,7 +132,9 @@ module RailsAiContext
         })[:calls]
         attributes = calls.select { |call| call[:macro] == :attribute }.flat_map do |call|
           node = call[:option_nodes][:default]
-          default = node && RailsAiContext::Redaction.source_slice(node.slice)
+          default = node && RailsAiContext::Redaction.redact_default(
+            call[:args], value: NodeSource.literal_value(node), source: NodeSource.text(node)
+          )
           call[:args].map { |name| default ? { name: name.to_s, default: default } : { name: name.to_s } }
         end
         { attributes: attributes, hooks: calls.map { |call| call[:macro].to_s }.reject { |m| m == "attribute" }.uniq }
