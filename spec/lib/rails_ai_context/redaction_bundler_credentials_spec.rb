@@ -450,9 +450,9 @@ RSpec.describe RailsAiContext::Redaction, "gem server credentials" do
     "E16-empty-then-next" => "an env file does not continue a value on the next line",
     "R50-rb-comment-after" => "the comment repeats the marker",
     "S48-cfg-no-space-eq" => "`bundle config a.b=value` is not a Bundler form",
-    "N61-cfg-single-label-host" => "Bundler reads a name with no dot and no port as a setting",
-    "N62-env-single-label" => "Bundler reads BUNDLE_GEMSERVER as a setting",
-    "N63-env-single-label-2" => "Bundler reads BUNDLE_GEMS as a setting",
+    "N61-cfg-single-label-host" => "a host with no dot and no port is Bundler's too, but its name cannot be told from a setting",
+    "N62-env-single-label" => "Bundler reads BUNDLE_GEMSERVER for a host `gemserver`, but the name cannot be told from a setting",
+    "N63-env-single-label-2" => "Bundler reads BUNDLE_GEMS for a host `gems`, but the name cannot be told from a setting",
     "N69-env-lower-bundle" => "Bundler reads upper-case names only",
     "C5-mixed-case-name" => "Bundler reads upper-case names only",
     "E15-lowercase-var" => "Bundler reads upper-case names only",
@@ -460,8 +460,7 @@ RSpec.describe RailsAiContext::Redaction, "gem server credentials" do
     "S17-vars-assigned-first" => "the secret is assigned on an earlier statement, to variables the name does not name",
     "S35-xargs" => "the secret is piped to the command, not written after the host",
     "N64-url-basic-auth-curl" => "`curl -u` is not a Bundler setting",
-    "N77-env-host-localhost" => "a name with no dot and no port is a setting to Bundler",
-    "N79-env-single-label" => "a name with no dot and no port is a setting to Bundler",
+    "N79-env-single-label" => "Bundler reads BUNDLE_GEMS for a host `gems`, but the name cannot be told from a setting",
     "N85-yaml-value-with-space-hash" => "` #` starts a YAML comment",
     "N132-ini-section" => "an INI file is no Bundler setting file",
     "R61-config-attr" => "a Ruby attribute that is not a BUNDLE_ name or a gem server"
@@ -523,6 +522,12 @@ RSpec.describe RailsAiContext::Redaction, "gem server credentials" do
       shown = filtered(path, text)
       expect(shown).to eq(text), "[#{path}] #{text.inspect} became #{shown.inspect}"
     end
+  end
+
+  it "filters BUNDLE_LOCALHOST, the password Bundler reads for a gem server on localhost, and keeps a setting" do
+    expect(described_class.redact_source("BUNDLE_LOCALHOST=usr7k:Pw9T4il", path: "deploy.sh")).to eq("BUNDLE_LOCALHOST=[FILTERED]")
+    expect(described_class.redact_source("export BUNDLE_LOCALHOST=usr7k:Pw9T4il", path: "bin/setup")).to eq("export BUNDLE_LOCALHOST=[FILTERED]")
+    expect(described_class.redact_source("BUNDLE_PATH=vendor/bundle", path: "deploy.sh")).to eq("BUNDLE_PATH=vendor/bundle")
   end
 
   it "reads an invalid byte, or text in UTF-16, instead of raising" do

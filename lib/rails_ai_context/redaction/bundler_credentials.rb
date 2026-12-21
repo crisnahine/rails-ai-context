@@ -124,9 +124,12 @@ module RailsAiContext
 
       class << self
         # BUNDLE_<HOST>, the host's dots written `__`, a URL or a host with a port: where Bundler reads a gem server's password.
+        # Bundler reads a name with no dot too (credentials_for falls back to the bare host), but such a name cannot be told
+        # from a setting like BUNDLE_PATH, so only BUNDLE_LOCALHOST, which no setting is, counts among those.
         def credential?(name)
           upper = name.upcase
           return false unless upper.start_with?("BUNDLE_")
+          return true if upper == "BUNDLE_LOCALHOST"
           return false unless name.include?("://") || name.index("__", 7) || name.match?(/:\d+\z/)
           return false if upper.start_with?("BUNDLE_GEM__") && GEM_SETTINGS.include?(upper.delete_prefix("BUNDLE_GEM__"))
           return false if upper == "BUNDLE_GITHUB__HTTPS"
