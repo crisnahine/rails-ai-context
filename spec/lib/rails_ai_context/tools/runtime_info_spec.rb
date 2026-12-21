@@ -124,14 +124,7 @@ RSpec.describe RailsAiContext::Tools::RuntimeInfo do
     end
 
     context "when ActiveRecord is not defined" do
-      before do
-        @original_ar = ActiveRecord
-        hide_const("ActiveRecord")
-      end
-
-      after do
-        # ActiveRecord is restored automatically by hide_const
-      end
+      before { hide_const("ActiveRecord") }
 
       it "degrades gracefully for connection pool section" do
         result = described_class.call(section: "connections")
@@ -221,6 +214,50 @@ RSpec.describe RailsAiContext::Tools::RuntimeInfo do
 
         expect(text).to include("curr_items: 12")
         expect(text).not_to include("=>")
+      end
+
+      # RedisCacheStore#stats answers the server's whole INFO, so a store that
+      # has #redis is read for its hit rate and memory, not listed key by key.
+      it "reads a Redis store's hit rate and memory out of its INFO" do
+        info = { "redis_version" => "7.2.4", "keyspace_hits" => "3", "keyspace_misses" => "1", "used_memory_human" => "1.02M" }
+        store = double("RedisCacheStore", redis: Object.new, stats: info)
+        allow(store).to receive(:is_a?).and_return(false)
+        allow(Rails).to receive(:cache).and_return(store)
+
+        text = described_class.call(section: "cache").content.first[:text]
+
+        expect(text).to include("**Hit rate:** 75.0% (3 hits, 1 miss)")
+        expect(text).to include("**Memory:** 1.02M")
+        expect(text).not_to include("redis_version")
+      end
+
+      # A store given several URLs is a Redis::Distributed, whose INFO is one hash per node.
+      it "sums the hit rate and memory over a store with several Redis nodes" do
+        nodes = [
+          { "run_id" => "a1", "keyspace_hits" => "3", "keyspace_misses" => "1", "used_memory" => "1048576", "used_memory_human" => "1.00M" },
+          { "run_id" => "b2", "keyspace_hits" => "1", "keyspace_misses" => "3", "used_memory" => "1048576", "used_memory_human" => "1.00M" }
+        ]
+        store = double("RedisCacheStore", redis: Object.new, stats: nodes)
+        allow(store).to receive(:is_a?).and_return(false)
+        allow(Rails).to receive(:cache).and_return(store)
+
+        text = described_class.call(section: "cache").content.first[:text]
+
+        expect(text).to include("**Hit rate:** 50.0% (4 hits, 4 misses)")
+        expect(text).to include("**Memory:** 2 MB across 2 nodes")
+        expect(text).not_to include("not available")
+      end
+
+      it "counts two databases of one Redis server once" do
+        info = { "run_id" => "a1", "keyspace_hits" => "3", "keyspace_misses" => "1", "used_memory" => "1048576", "used_memory_human" => "1.00M" }
+        store = double("RedisCacheStore", redis: Object.new, stats: [ info, info.dup ])
+        allow(store).to receive(:is_a?).and_return(false)
+        allow(Rails).to receive(:cache).and_return(store)
+
+        text = described_class.call(section: "cache").content.first[:text]
+
+        expect(text).to include("**Hit rate:** 75.0% (3 hits, 1 miss)")
+        expect(text).to include("**Memory:** 1.00M\n")
       end
     end
 
@@ -335,6 +372,21 @@ RSpec.describe RailsAiContext::Tools::RuntimeInfo do
       expect(described_class.call(section: "database", detail: "full").content.first[:text]).not_to include("Index usage", "Index Usage")
     end
 
+    it "labels the sizes SQLite itself reports for the app's tables, and says they were not read where it has no dbstat" do
+      conn = ActiveRecord::Base.connection
+      conn.create_table(:widgets) { |t| t.string :name }
+      conn.execute("INSERT INTO widgets (name) VALUES ('a')")
+
+      if dbstat?(conn)
+        expect(database_section).to match(/^\| widgets \| \d+ KB \|$/)
+      else
+        expect(database_section).to include("_Table sizes were not read: the read failed or took longer than query_timeout._")
+        expect(database_section).not_to include("| widgets |")
+      end
+    ensure
+      conn.drop_table(:widgets, if_exists: true)
+    end
+
     it "says table sizes and index usage are not available on an adapter with no family" do
       allow(ActiveRecord::Base.connection).to receive(:adapter_name).and_return("SQLServer")
 
@@ -345,8 +397,6 @@ RSpec.describe RailsAiContext::Tools::RuntimeInfo do
     end
   end
 
-  # SQLite reports no table sizes, so this is the only reachable seam for the
-  # byte labels the database section prints.
   describe "index usage" do
     it "orders PostgreSQL's least used indexes by table and index name" do
       conn = double("connection")
@@ -393,6 +443,19 @@ RSpec.describe RailsAiContext::Tools::RuntimeInfo do
       text = described_class.call(section: "database", detail: "summary").content.first[:text]
 
       expect(text).to include("_2 more tables..._")
+    end
+
+    # Each level's description names the table count it shows.
+    it "describes each detail level by the tables it shows" do
+      allow(described_class).to receive(:gather_table_sizes).and_return((1..40).map { |n| { name: "t#{n}", bytes: n } })
+      description = described_class.input_schema.to_h.dig(:properties, :detail, :description)
+
+      { "summary" => 5, "standard" => 30, "full" => 30 }.each do |level, shown|
+        expect(description).to include("#{level}: the #{shown} largest tables")
+        expect(described_class.call(section: "database", detail: level).content.first[:text]).to include("_#{40 - shown} more tables..._")
+      end
+      expect(described_class.call(section: "cache", detail: "full").content.first[:text])
+        .to eq(described_class.call(section: "cache", detail: "summary").content.first[:text])
     end
   end
 

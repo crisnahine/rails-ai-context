@@ -47,6 +47,29 @@ RSpec.describe RailsAiContext::Serializers::ClaudeRulesSerializer do
     end
   end
 
+  # `rails g model admin/user` makes Admin::User on admin_users; a model may set self.table_name.
+  it "puts a table's enums under it by the model's table_name, not the table's class name" do
+    ctx = serializer_context(
+      schema: { adapter: "postgresql", total_tables: 3, tables: {
+        "admin_users" => { columns: [ { name: "id" }, { name: "status", type: "integer" } ], primary_key: "id" },
+        "bars" => { columns: [ { name: "id" }, { name: "name", type: "string" } ], primary_key: "id" },
+        "legacy_bars" => { columns: [ { name: "id" }, { name: "kind", type: "integer" } ], primary_key: "id" }
+      } },
+      models: {
+        "Admin::User" => { associations: [], validations: [], table_name: "admin_users", enums: { "status" => { "active" => 0 } } },
+        "Bar" => { associations: [], validations: [], table_name: "legacy_bars", enums: { "kind" => { "old" => 0 } } }
+      }
+    )
+
+    Dir.mktmpdir do |dir|
+      described_class.new(ctx).call(dir)
+      content = File.read(File.join(dir, ".claude", "rules", "rails-schema.md"))
+
+      expect(content).to include("- **admin_users** (2 cols) - status:integer\n  status: active\n")
+      expect(content).to include("- **bars** (2 cols) - name:string\n- **legacy_bars** (2 cols) - kind:integer\n  kind: old\n")
+    end
+  end
+
   it "lists the first 30 models and counts the rest, as the schema rule does" do
     models = (0..30).to_h { |i| [ format("Post%02d", i), { associations: [], validations: [], table_name: format("post%02ds", i) } ] }
 
@@ -55,7 +78,7 @@ RSpec.describe RailsAiContext::Serializers::ClaudeRulesSerializer do
       content = File.read(File.join(dir, ".claude", "rules", "rails-models.md"))
 
       expect(content).to include("# ActiveRecord Models (31)", "- **Post29** (table: post29s)")
-      expect(content).not_to include("- Post30")
+      expect(content).not_to include("- **Post30**")
       expect(content).to include("- ...1 more model")
       expect(content).to include("rails_get_model_details")
     end
@@ -97,7 +120,7 @@ RSpec.describe RailsAiContext::Serializers::ClaudeRulesSerializer do
       tools_file = File.join(dir, ".claude", "rules", "rails-mcp-tools.md")
       expect(File.exist?(tools_file)).to be true
       content = File.read(tools_file)
-      expect(content).to include("Tools (#{RailsAiContext::Server::TOOLS.size})")
+      expect(content).to include("Tools (#{RailsAiContext::Server.exposed_tools.size})")
       expect(content).to include("rails_get_schema")
       expect(content).to include('detail:"summary"')
     end
@@ -172,50 +195,50 @@ RSpec.describe RailsAiContext::Serializers::ClaudeRulesSerializer do
 
     # The auto-attach glob has to name the dump file the app actually committed,
     # or the rule never fires on a :sql app: db/schema.rb is never opened there.
-    #
-    # Rails 7.1 moved schema_format from ActiveRecord::Base to ActiveRecord.
-    # Only one of the two is real on any given matrix leg, so each is pinned
-    # here by making it the one that answers.
-    [ ActiveRecord, ActiveRecord::Base ].each do |owner|
-      context "with schema_format on #{owner}" do
-        # The accessor the running Rails does not have has to be conjured, so
-        # partial-double verification is off for the stubbing itself.
-        def stub_schema_format(owner, value)
-          without_partial_double_verification do
-            [ ActiveRecord, ActiveRecord::Base ].each do |mod|
-              allow(mod).to receive(:respond_to?).and_call_original
-              allow(mod).to receive(:respond_to?).with(:schema_format).and_return(mod == owner)
-            end
-            allow(owner).to receive(:schema_format).and_return(value)
-          end
-        end
+    # ActiveRecord.schema_format is there on every Rails from 7.0.
+    it "names db/structure.sql when the app configures :sql" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "db"))
+        File.write(File.join(dir, "db", "schema.rb"), "# stale\n")
+        allow(Rails).to receive(:root).and_return(Pathname.new(dir))
+        allow(ActiveRecord).to receive(:schema_format).and_return(:sql)
 
-        it "names db/structure.sql when the app configures :sql" do
-          Dir.mktmpdir do |dir|
-            FileUtils.mkdir_p(File.join(dir, "db"))
-            File.write(File.join(dir, "db", "schema.rb"), "# stale\n")
-            allow(Rails).to receive(:root).and_return(Pathname.new(dir))
-            stub_schema_format(owner, :sql)
+        described_class.new(context).call(dir)
+        content = File.read(File.join(dir, ".claude", "rules", "rails-schema.md"))
+        expect(content).to include('- "db/structure.sql"')
+        expect(content).not_to include('- "db/schema.rb"')
+      end
+    end
 
-            described_class.new(context).call(dir)
-            content = File.read(File.join(dir, ".claude", "rules", "rails-schema.md"))
-            expect(content).to include('- "db/structure.sql"')
-            expect(content).not_to include('- "db/schema.rb"')
-          end
-        end
+    it "names db/schema.rb when the app configures :ruby" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "db"))
+        File.write(File.join(dir, "db", "structure.sql"), "CREATE TABLE users (id integer);\n")
+        allow(Rails).to receive(:root).and_return(Pathname.new(dir))
+        allow(ActiveRecord).to receive(:schema_format).and_return(:ruby)
 
-        it "names db/schema.rb when the app configures :ruby" do
-          Dir.mktmpdir do |dir|
-            FileUtils.mkdir_p(File.join(dir, "db"))
-            File.write(File.join(dir, "db", "structure.sql"), "CREATE TABLE users (id integer);\n")
-            allow(Rails).to receive(:root).and_return(Pathname.new(dir))
-            stub_schema_format(owner, :ruby)
+        described_class.new(context).call(dir)
+        content = File.read(File.join(dir, ".claude", "rules", "rails-schema.md"))
+        expect(content).to include('- "db/schema.rb"')
+        expect(content).not_to include('- "db/structure.sql"')
+      end
+    end
 
-            described_class.new(context).call(dir)
-            content = File.read(File.join(dir, ".claude", "rules", "rails-schema.md"))
-            expect(content).to include('- "db/schema.rb"')
-            expect(content).not_to include('- "db/structure.sql"')
-          end
+    # Rails 8.0.3+ dumps in the format database.yml gives the database, over ActiveRecord.schema_format.
+    it "names the dump of database.yml's schema_format over the app-wide one" do
+      lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    activerecord (8.0.3)\n\nDEPENDENCIES\n  activerecord\n"
+      { "sql" => [ :ruby, "db/structure.sql", "db/schema.rb" ], "ruby" => [ :sql, "db/schema.rb", "db/structure.sql" ] }.each do |declared, (global, named, other)|
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "config"))
+          File.write(File.join(dir, "config", "database.yml"), "#{RailsAiContext.environment_name}:\n  primary:\n    adapter: sqlite3\n    schema_format: #{declared}\n")
+          File.write(File.join(dir, "Gemfile.lock"), lock)
+          allow(Rails).to receive(:root).and_return(Pathname.new(dir))
+          allow(ActiveRecord).to receive(:schema_format).and_return(global)
+
+          described_class.new(context).call(dir)
+          content = File.read(File.join(dir, ".claude", "rules", "rails-schema.md"))
+          expect(content).to include(%(- "#{named}"))
+          expect(content).not_to include(%(- "#{other}"))
         end
       end
     end

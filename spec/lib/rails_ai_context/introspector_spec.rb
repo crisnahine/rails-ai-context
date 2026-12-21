@@ -169,8 +169,6 @@ RSpec.describe RailsAiContext::Introspector do
     end
 
     it "collects _warnings when an introspector fails" do
-      # Use a minimal config with a known-bad introspector name won't work here,
-      # so instead stub one introspector to raise
       allow_any_instance_of(RailsAiContext::Introspectors::GemIntrospector)
         .to receive(:call).and_raise(RuntimeError, "simulated failure")
 
@@ -197,16 +195,23 @@ RSpec.describe RailsAiContext::Introspector do
       expect(result.dig(:components, :components, 0, :error)).to eq("undefined method in app/components/a.rb:9")
     end
 
-    it "only includes warnings for introspectors that actually failed" do
+    it "names a gem file in an error message from its gem, with no install prefix" do
+      gem_root = File.join(Gem.path.first, "gems")
+      allow_any_instance_of(RailsAiContext::Introspectors::GemIntrospector)
+        .to receive(:call).and_raise(RuntimeError, "#{gem_root}/x-1/lib/x.rb:3: boom")
+
       result = introspector.call
 
-      if result[:_warnings]
-        result[:_warnings].each do |w|
-          # Every warning must correspond to an introspector with an :error key
-          expect(result[w[:introspector].to_sym]).to be_a(Hash)
-          expect(result[w[:introspector].to_sym][:error]).to eq(w[:error])
-        end
-      end
+      expect(result[:_warnings]).to include(introspector: "gems", error: "x-1/lib/x.rb:3: boom")
+    end
+
+    it "only includes warnings for introspectors that actually failed" do
+      allow_any_instance_of(RailsAiContext::Introspectors::GemIntrospector)
+        .to receive(:call).and_raise(RuntimeError, "simulated failure")
+
+      result = introspector.call
+
+      expect(result[:_warnings]).to eq([ { introspector: "gems", error: "simulated failure" } ])
     end
 
     it "isolates introspector failures even when Rails.logger is nil" do
@@ -329,6 +334,57 @@ RSpec.describe RailsAiContext::Introspector do
       expect(RailsAiContext::Introspector.new(files_app).call[:app_name]).to eq("StaticApp")
     end
 
+    let(:fixture_app) { RailsAiContext::StaticApp.new(File.expand_path("../../fixtures/static_app", __dir__)) }
+
+    # A collector rescue keeps the rest of the section; the part it lost is a warning, not an empty list.
+    it "keeps the section and names the collector that failed inside it" do
+      allow(RailsAiContext.configuration).to receive(:introspectors).and_return(%i[turbo])
+      allow_any_instance_of(RailsAiContext::Introspectors::TurboIntrospector).to receive(:frame_id).and_raise(RuntimeError, "boom")
+
+      result = RailsAiContext::Introspector.new(fixture_app).call
+
+      expect(result[:turbo]).not_to have_key(:error)
+      expect(result[:turbo][:turbo_frames]).to eq([])
+      expect(result[:turbo][:stream_subscriptions]).not_to be_empty
+      expect(result[:_warnings]).to eq([ { introspector: "turbo", collector: "extract_turbo_frames", error: "boom" } ])
+    end
+
+    it "lists five failed collectors of a section and counts the rest" do
+      allow(RailsAiContext.configuration).to receive(:introspectors).and_return(%i[turbo])
+      allow_any_instance_of(RailsAiContext::Introspectors::TurboIntrospector).to receive(:call) do
+        7.times { |i| RailsAiContext.debug_fail(RuntimeError.new("broke in #{fixture_app.root}/app/views/#{i}.erb"), [], label: "read #{fixture_app.root}/app/views/#{i}.erb") }
+        {}
+      end
+
+      warnings = RailsAiContext::Introspector.new(fixture_app).call[:_warnings]
+
+      expect(warnings.size).to eq(6)
+      expect(warnings.first).to eq(introspector: "turbo", collector: "read app/views/0.erb", error: "broke in app/views/0.erb")
+      expect(warnings.last).to eq(introspector: "turbo", collector: "2 more collectors", error: "run with DEBUG=1 to see each", count: 2)
+    end
+
+    it "warns each section that reads a value whose cached read had a collector fail" do
+      allow(RailsAiContext.configuration).to receive(:introspectors).and_return(%i[turbo stimulus])
+      shared = -> { RailsAiContext::RunCache.fetch(:shared) { RailsAiContext.debug_fail(RuntimeError.new("boom"), [], label: "shared read") } && {} }
+      allow_any_instance_of(RailsAiContext::Introspectors::TurboIntrospector).to receive(:call) { shared.call }
+      allow_any_instance_of(RailsAiContext::Introspectors::StimulusIntrospector).to receive(:call) { shared.call }
+
+      warnings = RailsAiContext::Introspector.new(fixture_app).call[:_warnings]
+
+      expect(warnings).to eq([ { introspector: "turbo", collector: "shared read", error: "boom" },
+                               { introspector: "stimulus", collector: "shared read", error: "boom" } ])
+    end
+
+    it "names a section that raised once, with no collector warnings beside it" do
+      allow(RailsAiContext.configuration).to receive(:introspectors).and_return(%i[turbo])
+      allow_any_instance_of(RailsAiContext::Introspectors::TurboIntrospector).to receive(:frame_id).and_raise(RuntimeError, "boom")
+      allow_any_instance_of(RailsAiContext::Introspectors::TurboIntrospector).to receive(:detect_turbo_native).and_raise(RuntimeError, "native broke")
+
+      result = RailsAiContext::Introspector.new(fixture_app).call
+
+      expect(result[:_warnings]).to eq([ { introspector: "turbo", error: "native broke" } ])
+    end
+
     it "does not count unavailable sections as warnings" do
       result = RailsAiContext::Introspector.new(static_app).call
       Array(result[:_warnings]).each do |w|
@@ -418,13 +474,19 @@ RSpec.describe RailsAiContext::Introspector do
       end
     end
 
-    it "raises ConfigurationError for unknown introspector names" do
+    it "the :full preset holds every introspector in INTROSPECTOR_MAP" do
+      missing = described_class::INTROSPECTOR_MAP.keys - RailsAiContext::Configuration::PRESETS[:full]
+      expect(missing).to be_empty,
+        "INTROSPECTOR_MAP has #{missing.inspect} but PRESETS[:full], the default set, does not run it - add it to PRESETS[:full]"
+    end
+
+    it "records an unknown introspector name as that section's error instead of raising" do
       config = RailsAiContext.configuration
       original = config.introspectors
       config.introspectors = [ :nonexistent_thing ]
-      expect { described_class.new(Rails.application).call }
+      result = nil
+      expect { result = described_class.new(Rails.application).call }
         .not_to raise_error # errors are captured per-introspector via rescue
-      result = described_class.new(Rails.application).call
       expect(result[:nonexistent_thing]).to include(error: /Unknown introspector/)
     ensure
       config.introspectors = original

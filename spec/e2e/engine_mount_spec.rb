@@ -11,14 +11,11 @@ require_relative "e2e_helper"
 # mount 500ing on `uninitialized constant McpController` because only the
 # middleware path was covered.
 #
-# Dedicated app: this spec appends the mount line to config/routes.rb.
+# A copy of the shared app: this spec appends the mount line to config/routes.rb.
 RSpec.describe "E2E: MCP over mounted engine", type: :e2e do
   before(:all) do
-    @builder = E2E::TestAppBuilder.new(
-      parent_dir: E2E.root,
-      name: "engine_mount_app",
-      install_path: :in_gemfile
-    ).build!
+    source = E2E.shared_app(install_path: :in_gemfile)
+    @builder = source.copy_to(parent_dir: File.join(E2E.root, "engine_mount"), name: "blog")
 
     routes_path = File.join(@builder.app_path, "config", "routes.rb")
     routes = File.read(routes_path)

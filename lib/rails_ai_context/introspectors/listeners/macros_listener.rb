@@ -232,14 +232,10 @@ module RailsAiContext
         end
 
         def extract_attribute_macro(node)
-          attrs   = extract_symbol_args(node)
-          options = extract_keyword_options(node)
-
-          attrs.each do |attr_name|
+          extract_symbol_args(node).each do |attr_name|
             @results << {
               macro:      node.name,
               attribute:  attr_name.to_s,
-              options:    options,
               written:    written_options(node),
               location:   node.location.start_line,
               confidence: confidence_for(node)
@@ -295,11 +291,10 @@ module RailsAiContext
           }
         end
 
+        # Only the macro's name is read here; TurboIntrospector reads the stream from its own walk.
         def extract_broadcast_macro(node)
-          target = extract_symbol_args(node).first
           @results << {
             macro:      node.name,
-            target:     target&.to_s,
             location:   node.location.start_line,
             confidence: confidence_for(node)
           }

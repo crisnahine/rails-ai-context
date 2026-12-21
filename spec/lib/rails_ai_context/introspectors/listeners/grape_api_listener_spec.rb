@@ -70,6 +70,51 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::GrapeApiListener do
     ])
   end
 
+  it "reads group inside a params block as requires, and group outside one as a namespace" do
+    found = records(<<~RUBY).select { |r| r[:kind] == :endpoint }.map { |r| [ r[:path], r[:namespace], r[:params] ] }
+      class Users < Grape::API
+        params do
+          requires :id, type: Integer
+          group :address, type: Hash do
+            requires :street
+          end
+        end
+        get(":id") {}
+        group :admin do
+          get(:stats) {}
+        end
+      end
+    RUBY
+
+    expect(found).to eq([
+      [ ":id", [], [ { name: "id", type: "Integer", required: true }, { name: "address", type: "Hash", required: true } ] ],
+      [ "stats", [ "admin" ], [] ]
+    ])
+  end
+
+  it "reads group nested deeper in a params block as a param, not a namespace" do
+    found = records(<<~RUBY).select { |r| r[:kind] == :endpoint }.map { |r| [ r[:namespace], r[:params].map { |p| p[:name] } ] }
+      class Users < Grape::API
+        params do
+          requires :id, type: Integer
+          requires :user, type: Hash do
+            group :address, type: Hash do
+              requires :street
+            end
+          end
+          given :id do
+            group :extra, type: Hash do
+              optional :note
+            end
+          end
+        end
+        get(":id") {}
+      end
+    RUBY
+
+    expect(found).to eq([ [ [], %w[id user] ] ])
+  end
+
   it "records nothing outside a class" do
     expect(records("get '/x'\nnamespace(:a) { post }\n")).to eq([])
   end

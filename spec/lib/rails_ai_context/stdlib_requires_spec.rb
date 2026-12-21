@@ -182,19 +182,13 @@ RSpec.describe "the standard library the shipped code names" do
     expect(offenders).to be_empty, offenders.join("\n")
   end
 
-  # The install path loads before the entry file, so the entry's requires do
-  # not count there, and nothing but the exe's own requires counts in the exe.
-  it "is required on the install path by the file itself or one loaded before it" do
+  # The install path loads before the entry file, and its files are also loaded
+  # alone and in other orders, so only each file's own requires count there.
+  it "is required on the install path by the file itself" do
     order = install_path
     expect(order).to include("lib/rails_ai_context/install/uninstall.rb", "lib/rails_ai_context/install_mode.rb")
 
-    loaded = []
-    offenders = order.flat_map do |path|
-      source = read(path)
-      loaded.concat(scan(source)[:features])
-      report(path, source, loaded)
-    end
-    offenders.concat(report(exe, read(exe), []))
+    offenders = (order + [ exe ]).flat_map { |path| report(path, read(path), []) }
 
     expect(offenders).to be_empty, offenders.join("\n")
   end

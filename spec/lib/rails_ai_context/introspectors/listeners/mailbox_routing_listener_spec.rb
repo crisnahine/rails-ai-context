@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::MailboxRoutingListener do
   it "detects routing declarations" do
@@ -36,6 +35,21 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MailboxRoutingListener 
     )
   end
 
+  it "records a callback written as a block or a lambda, block first as Rails runs it" do
+    results = parse_and_dispatch(<<~RUBY)
+      class InboxMailbox < ApplicationMailbox
+        before_processing do
+          bounced! unless mail.from.present?
+        end
+        after_processing -> { log }, :log_receipt
+      end
+    RUBY
+
+    callbacks = results.select { |r| r[:type] == :callback }.map { |c| [ c[:callback_type], c[:method] ] }
+    marker = RailsAiContext::Introspectors::Listeners::CallbacksListener::INLINE_BLOCK
+    expect(callbacks).to eq([ [ "before_processing", marker ], [ "after_processing", marker ], [ "after_processing", "log_receipt" ] ])
+  end
+
   it "includes line locations" do
     results = parse_and_dispatch(<<~RUBY)
       routing /test/i => :test
@@ -52,5 +66,14 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MailboxRoutingListener 
     RUBY
 
     expect(results).to be_empty
+  end
+
+  it "detects routing with a regex containing pipe" do
+    results = parse_and_dispatch('routing /forward|bounce/i => :handle')
+    routing = results.select { |r| r[:type] == :routing }
+
+    expect(routing.size).to eq(1)
+    expect(routing.first[:action]).to eq("handle")
+    expect(routing.first[:pattern]).to include("forward|bounce")
   end
 end

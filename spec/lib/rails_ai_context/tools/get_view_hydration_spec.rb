@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "fileutils"
+require "tmpdir"
 
 RSpec.describe RailsAiContext::Tools::GetView, "hydration" do
   before do
@@ -89,6 +91,21 @@ RSpec.describe RailsAiContext::Tools::GetView, "hydration" do
       text = result.content.first[:text]
       expect(text).to include("`has_many` :comments")
     end
+
+    it "marks the answer hydrated and names the models its hints hold" do
+      result = described_class.call(controller: "posts", detail: "standard")
+
+      expect(described_class.hydrated?(result)).to be(true)
+      expect(described_class.hint_models(result)).to eq([ "Post" ])
+    end
+
+    it "leaves the hints out for a composer that asks, and still names the models" do
+      result = RailsAiContext::Tools::GetContext.compose_without_hints(described_class, controller: "posts", detail: "standard")
+
+      expect(result.content.first[:text]).not_to include("Schema Hints")
+      expect(described_class.hydrated?(result)).to be(false)
+      expect(described_class.hint_models(result)).to eq([ "Post" ])
+    end
   end
 
   context "when hydration_enabled is false" do
@@ -118,7 +135,23 @@ RSpec.describe RailsAiContext::Tools::GetView, "hydration" do
   context "when views have no model ivars" do
     let(:hydration_enabled) { true }
 
+    # A real file, so the ivar reader runs on it: a template missing on disk
+    # is never read, so the reader never runs.
+    around do |example|
+      Dir.mktmpdir("view-no-ivars") do |root|
+        FileUtils.mkdir_p(File.join(root, "app/views/static"))
+        File.write(File.join(root, "app/views/static/about.html.erb"), <<~ERB)
+          <style>@page { size: A4; }</style>
+          <p>Write to team@example.com</p>
+          <%= link_to "Home", root_path %>
+        ERB
+        @root = root
+        example.run
+      end
+    end
+
     before do
+      allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(@root))
       allow(described_class).to receive(:cached_context).and_return({
         view_templates: {
           templates: {

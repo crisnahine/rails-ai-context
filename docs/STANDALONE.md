@@ -138,7 +138,7 @@ Standalone mode works with all Ruby version managers:
 
 Codex starts an MCP server with a cleared environment that still keeps `PATH` and a few more. The `.codex/config.toml` entry lists `env_vars = ["GEM_HOME", "GEM_PATH", "GEM_ROOT", "RUBY_VERSION", "BUNDLE_PATH"]`, which Codex passes from the shell it was started in, so Codex finds Ruby and gems under any version manager. Nothing machine-specific is saved, so switching Ruby needs no new install.
 
-A config an earlier release wrote saved this machine's `PATH` and `GEM_HOME` instead. `rails ai:doctor` warns about one, and re-running `rails-ai-context init` replaces it.
+A config an earlier release wrote saved this machine's `PATH` and `GEM_HOME` instead. `rails-ai-context doctor` warns about one, and re-running `rails-ai-context init` replaces it.
 
 ## Updating
 
@@ -185,22 +185,7 @@ at all. See [CONFIGURATION.md](CONFIGURATION.md#mcp-only).
 
 ## Troubleshooting
 
-### "Bundler::GemNotFound" on `rails-ai-context serve`
-
-The gem's `$LOAD_PATH` restoration may have failed. Check:
-
-```bash
-gem list rails-ai-context    # Is it installed?
-ruby -v                       # Right Ruby version?
-```
-
-### "YAML config not loading"
-
-The file is read from the app root, once, at boot. Check:
-
-1. You are inside the app, or passed `--app-path`. A command run from a subdirectory reads the config of the app root it walks up to, and names it on stderr.
-2. The key is one the gem knows. An unknown key warns on stderr and is ignored; `custom_tools` is initializer-only.
-3. The file is readable and parses. A directory at that path, an unreadable file or broken YAML warns on stderr and keeps the defaults.
+A `Bundler::GemNotFound` from `rails-ai-context serve` and a `.rails-ai-context.yml` that seems not to load are covered in [Troubleshooting](TROUBLESHOOTING.md#standalone-mode-issues).
 
 ### Commands hang
 

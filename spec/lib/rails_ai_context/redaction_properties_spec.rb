@@ -106,8 +106,8 @@ RSpec.describe "Redaction properties" do
       "A named credential survived in #{survivors.size} case(s):\n#{survivors.first(10).join("\n")}"
   end
 
-  # Story 10: a consumer pattern-matching the marker must not find it on one
-  # field and the datum on the other.
+  # A consumer pattern-matching the marker must not find it on one field and
+  # the datum on the other.
   it "marks both fields or neither" do
     disagreements = []
 

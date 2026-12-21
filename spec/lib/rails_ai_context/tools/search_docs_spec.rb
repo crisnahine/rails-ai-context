@@ -157,6 +157,16 @@ RSpec.describe RailsAiContext::Tools::SearchDocs do
       expect(text).to include("guides")
     end
 
+    it "accepts every source its schema offers, and offers every source it accepts" do
+      offered = described_class.input_schema.to_h.dig(:properties, :source, :enum)
+
+      expect(offered).to eq(described_class::VALID_SOURCES)
+      offered.each do |source|
+        text = described_class.call(query: "active record", source: source).content.first[:text]
+        expect(text).not_to include("Invalid source"), source
+      end
+    end
+
     it "handles missing index file gracefully" do
       described_class.instance_variable_set(:@docs_index, nil)
       allow(File).to receive(:exist?).with(described_class::INDEX_PATH).and_return(false)
@@ -274,6 +284,17 @@ RSpec.describe RailsAiContext::Tools::SearchDocs do
       ensure
         FileUtils.rm_rf(outside) if outside
       end
+
+      it "makes no folder at the target when tmp is a symlink out of the app" do
+        outside = Dir.mktmpdir
+        File.symlink(outside, root.join("tmp"))
+
+        described_class.call(query: "active record basics", fetch: true)
+
+        expect(Dir.children(outside)).to be_empty
+      ensure
+        FileUtils.rm_rf(outside) if outside
+      end
     end
 
     context "with fetch: true and network failure" do
@@ -296,20 +317,29 @@ RSpec.describe RailsAiContext::Tools::SearchDocs do
       end
     end
 
-    it "defaults negative limit to 5" do
-      result = described_class.call(query: "active record", limit: -3)
-      text = result.content.first[:text]
+    # The mock index has only three Active Record topics, so these two need
+    # more matches than either bound to see it.
+    def stub_widget_guides(count)
+      topics = (1..count).map do |i|
+        { "id" => format("guide_%02d", i), "title" => format("Guide %02d", i), "summary" => "", "source" => "rails", "keywords" => %w[widgets] }
+      end
+      allow(RailsAiContext::SafeFile).to receive(:read).with(described_class::INDEX_PATH).and_return(JSON.generate("topics" => topics))
+    end
 
-      expect(text).to include("Found")
-      expect(text).to include("Active Record")
+    it "defaults negative limit to 5" do
+      stub_widget_guides(24)
+      text = described_class.call(query: "widgets", limit: -3).content.first[:text]
+
+      expect(text).to include("Found 5 results")
+      expect(text.scan(/^## \d+\. Guide/).size).to eq(5)
     end
 
     it "caps limit at 20" do
-      result = described_class.call(query: "active record", limit: 100)
-      text = result.content.first[:text]
+      stub_widget_guides(24)
+      text = described_class.call(query: "widgets", limit: 100).content.first[:text]
 
-      # Should not error; results are just capped at available count
-      expect(result).to be_a(MCP::Tool::Response)
+      expect(text).to include("Found 20 results")
+      expect(text.scan(/^## \d+\. Guide/).size).to eq(20)
     end
 
     it "resolves {branch} in URLs with detected Rails version" do
@@ -321,12 +351,17 @@ RSpec.describe RailsAiContext::Tools::SearchDocs do
     end
 
     it "scores title matches higher than keyword matches" do
-      result = described_class.call(query: "callbacks", limit: 1)
-      text = result.content.first[:text]
+      # The keyword-only topic comes first, so it wins every tie.
+      topics = [
+        { "id" => "hooks", "title" => "Model Hooks", "summary" => "", "source" => "rails", "keywords" => %w[callbacks] },
+        { "id" => "callbacks", "title" => "Callbacks Guide", "summary" => "", "source" => "rails", "keywords" => [] }
+      ]
+      allow(RailsAiContext::SafeFile).to receive(:read).with(described_class::INDEX_PATH).and_return(JSON.generate("topics" => topics))
 
-      # "Active Record Callbacks" has "callbacks" in the title (10 pts)
-      # vs other topics that might only have it as a keyword (1 pt)
-      expect(text).to include("Active Record Callbacks")
+      text = described_class.call(query: "callbacks", limit: 1).content.first[:text]
+
+      expect(text).to include("Callbacks Guide")
+      expect(text).not_to include("Model Hooks")
     end
 
     it "keeps index order among topics with the same score" do
@@ -340,6 +375,15 @@ RSpec.describe RailsAiContext::Tools::SearchDocs do
       evens = (2..24).step(2).map { |i| format("Guide %02d", i) }
       odds = (1..23).step(2).map { |i| format("Guide %02d", i) }
       expect(text.scan(/Guide \d\d/).uniq).to eq((evens + odds).first(20))
+    end
+
+    it "links every topic in the bundled index to a page of its own" do
+      topics = JSON.parse(File.read(described_class::INDEX_PATH))
+      urls = topics.map { |topic| described_class.send(:url_for, topic, "main") }
+
+      expect(urls).to all(be_a(String))
+      expect(urls.tally.select { |_, n| n > 1 }.keys).to eq([])
+      expect(urls.grep(/hotwire-native-site/).size).to eq(topics.count { |t| t["source"] == "hotwire_native" })
     end
 
     it "retries after transient index load failure" do

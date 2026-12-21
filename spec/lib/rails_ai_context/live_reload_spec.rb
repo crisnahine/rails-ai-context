@@ -13,9 +13,11 @@ RSpec.describe RailsAiContext::LiveReload do
       expect(live_reload.mcp_server).to eq(mcp_server)
     end
 
-    it "computes an initial fingerprint" do
-      # The instance should have a fingerprint set (tested via handle_change behavior)
-      expect { live_reload }.not_to raise_error
+    # The gate compares a change batch with the fingerprint taken here, so a
+    # batch that changed nothing tells the client nothing.
+    it "takes the fingerprint the first change batch is checked against" do
+      expect(mcp_server).not_to receive(:notify_resources_list_changed)
+      expect { live_reload.handle_change([ "/app/models/user.rb" ]) }.not_to output(/Change watch error/).to_stderr
     end
   end
 

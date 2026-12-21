@@ -52,7 +52,7 @@ RSpec.describe RailsAiContext::Serializers::RootFile do
         schema: { adapter: "postgresql", tables: {}, total_tables: 180 },
         models: models,
         routes: { total_routes: 1500, by_controller: {} },
-        gems: { notable: [ { name: "devise", category: :auth } ] },
+        gems: { notable_gems: [ { name: "devise", category: :auth } ] },
         conventions: { architecture: [ "MVC", "Service objects" ], patterns: [], config_files: [] },
         jobs: { jobs: [], mailers: [], channels: [] },
         auth: { authentication: {}, authorization: {} },
@@ -63,9 +63,10 @@ RSpec.describe RailsAiContext::Serializers::RootFile do
       line_count = output.lines.count
 
       expect(line_count).to be <= 175
-      expect(output).to include("Tools (#{RailsAiContext::Server::TOOLS.size})")
+      expect(output).to include("Tools (#{RailsAiContext::Server.exposed_tools.size})")
       expect(output).to include("rails_get_schema")
       expect(output).to include("rails_diagnose")
+      expect(output).to include("devise")
     end
 
     it "counts pending migrations only when the payload says what is applied" do
@@ -129,6 +130,12 @@ RSpec.describe RailsAiContext::Serializers::RootFile do
       expect(output).to include("MyApp")
       expect(output).to include("Rails 8.0")
     end
+
+    it "renders the introspector warnings" do
+      output = described_class.new(context.merge(_warnings: [ { introspector: "schema", error: "No database" } ])).call
+
+      expect(output).to include("## Warnings", "**schema** skipped")
+    end
   end
 
   describe "full mode" do
@@ -142,7 +149,25 @@ RSpec.describe RailsAiContext::Serializers::RootFile do
       }
       output = described_class.new(context).call
       expect(output).to be_a(String)
-      expect(output).to include("## Behavioral Rules")
+      expect(output).to include("## Commands")
+    end
+
+    it "includes the commands and conventions sections" do
+      output = described_class.new(context).call
+
+      expect(output).to include("## Commands")
+      expect(output).to include("## Conventions")
+    end
+
+    it "states the Stimulus registration rule the compact file states" do
+      ctx = { app_name: "A", stimulus: { controllers: [ { name: "x" } ], auto_registers: true } }
+      RailsAiContext.configuration.context_mode = :compact
+      compact = described_class.new(ctx).call
+      RailsAiContext.configuration.context_mode = :full
+
+      rule = compact[/^- Stimulus controllers auto-register.*$/]
+      expect(rule).not_to be_nil
+      expect(described_class.new(ctx).call).to include(rule)
     end
   end
 

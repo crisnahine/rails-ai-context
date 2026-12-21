@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
 module E2E
-  # Boots a real Rails server (via `bin/rails server`) in the test app on a
-  # free local port and tears it down cleanly. Used by mcp_http_spec.rb to
-  # verify the HTTP transport end-to-end with actual Net::HTTP requests.
+  # Starts an MCP HTTP server in the test app on a free local port and tears
+  # it down cleanly: by default the gem's own `serve --transport http`, or
+  # the command given (see below). Used by mcp_http_protocol_spec.rb and
+  # engine_mount_spec.rb to verify the HTTP transport end-to-end with actual
+  # Net::HTTP requests.
   class HttpServerHarness
     attr_reader :port
 
@@ -90,10 +92,6 @@ module E2E
         raise "unexpected Content-Type: #{content_type.inspect}\nbody: #{res.body}"
       end
     end
-
-    public
-
-    private
 
     def find_free_port
       s = TCPServer.new("127.0.0.1", 0)

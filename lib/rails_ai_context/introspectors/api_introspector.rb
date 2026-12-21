@@ -16,8 +16,6 @@ module RailsAiContext
       # config/application.rb, which is what AppKind reads.
       def static_call
         { api_only: AppKind.api_only?(app.root) }.merge(detections([]))
-      rescue StandardError
-        { unavailable: StaticTier.unavailable_reason }
       end
 
       def call
@@ -99,6 +97,8 @@ module RailsAiContext
         classes = SERIALIZER_KINDS.flat_map do |kind|
           SourceScan.each(root, kind: kind).map { |record| serializer_candidate(kind, record) }
         end
+        names = classes.map { |c| c[:name] }.to_set
+        classes = classes.map { |c| c.merge(superclass: app_superclass(c, names)) }
         framework = descendants_of(classes) do |c|
           SERIALIZER_BASES.include?(c[:superclass]) || (c[:includes] & SERIALIZER_MIXINS).any?
         end
@@ -119,7 +119,14 @@ module RailsAiContext
         includes = SourceIntrospector.walk_source(record.source, {
           includes: -> { Listeners::GenericMacroListener.new(:include) }
         })[:includes].flat_map { |hit| hit[:values].map { |v| v.to_s.delete_prefix("::") } }
-        { kind: kind, name: name, superclass: own&.superclass&.delete_prefix("::"), includes: includes, mixin: mixin }
+        { kind: kind, name: name, superclass: own&.superclass&.delete_prefix("::"), nesting: own&.nesting, includes: includes, mixin: mixin }
+      end
+
+      # The app class a superclass names as Ruby reads it where it is written: `class UserResource < BaseResource`
+      # inside `module Api` inherits Api::BaseResource. A superclass outside these files keeps its written name.
+      def app_superclass(candidate, names)
+        written = candidate[:superclass] or return nil
+        SuperclassChain.resolve_in_scope(candidate[:name], written, nesting: candidate[:nesting]) { |name| name if names.include?(name) } || written
       end
 
       # The names the block picks, and every class that inherits one of them.
@@ -354,12 +361,16 @@ module RailsAiContext
         return nil unless source && (named || source.include?("Rack::Cors"))
 
         parsed = AstCache.parse_string(source)
-        node = parsed&.value
-        return nil unless node
+        return nil unless parsed&.value
+
+        node = parsed.value
+        # Node text comes from the file with its comments blanked byte for byte, so a comment inside a
+        # multi-line condition is not folded onto one line where it would hide the rest.
+        text = RubySource.without_comments_bytes(source)
 
         allows = []
         inserts = []
-        collect_allow_blocks(node, allows, inserts)
+        collect_allow_blocks(node, allows, inserts, text)
         inserts = inserts.select { |name| name.delete_prefix("::") == "Rack::Cors" } unless named
         origins = allows.flat_map { |allow| allow[:origins].map { |o| o[:value] } }.uniq
 
@@ -387,60 +398,60 @@ module RailsAiContext
       # than a rack-cors `allow` block.
       MIDDLEWARE_INSERTS = %i[use insert insert_before insert_after unshift swap].freeze
 
-      def collect_allow_blocks(node, found, inserts)
+      def collect_allow_blocks(node, found, inserts, text)
         return unless node.is_a?(Prism::Node)
 
         if node.is_a?(Prism::CallNode) && node.name == :allow && node.block
           entry = { origins: [], resources: [] }
-          collect_cors_calls(node.block, entry, nil)
+          collect_cors_calls(node.block, entry, nil, text)
           found << entry if entry[:origins].any? || entry[:resources].any?
           return
         end
 
-        inserts << inserted_middleware(node) if middleware_insert?(node)
-        node.compact_child_nodes.each { |child| collect_allow_blocks(child, found, inserts) }
+        inserts << inserted_middleware(node, text) if middleware_insert?(node, text)
+        node.compact_child_nodes.each { |child| collect_allow_blocks(child, found, inserts, text) }
       end
 
-      def middleware_insert?(node)
+      def middleware_insert?(node, text)
         node.is_a?(Prism::CallNode) && MIDDLEWARE_INSERTS.include?(node.name) &&
           node.receiver.is_a?(Prism::CallNode) && node.receiver.name == :middleware &&
-          inserted_middleware(node)
+          inserted_middleware(node, text)
       end
 
       # The stack position comes first and the middleware last, in every verb
       # that takes both.
-      def inserted_middleware(node)
+      def inserted_middleware(node, text)
         constant = Array(node.arguments&.arguments).select { |arg| arg.is_a?(Prism::ConstantReadNode) || arg.is_a?(Prism::ConstantPathNode) }.last
-        constant && one_line_source(constant)
+        constant && one_line_source(constant, text)
       end
 
-      def collect_cors_calls(node, entry, condition)
+      def collect_cors_calls(node, entry, condition, text)
         return unless node.is_a?(Prism::Node)
 
         case node
         # An `else` is the branch none of the conditions picked, however many
         # `elsif`s came before it; an `elsif` names its own condition.
         when Prism::IfNode
-          collect_cors_calls(node.statements, entry, one_line_source(node.predicate))
-          collect_cors_calls(node.subsequent, entry, :otherwise)
+          collect_cors_calls(node.statements, entry, one_line_source(node.predicate, text), text)
+          collect_cors_calls(node.subsequent, entry, :otherwise, text)
           return
         when Prism::UnlessNode
-          collect_cors_calls(node.statements, entry, "not #{one_line_source(node.predicate)}")
-          collect_cors_calls(node.else_clause, entry, :otherwise)
+          collect_cors_calls(node.statements, entry, "not #{one_line_source(node.predicate, text)}", text)
+          collect_cors_calls(node.else_clause, entry, :otherwise, text)
           return
         when Prism::CallNode
           if node.receiver.nil? && %i[origins resource].include?(node.name)
             args = Array(node.arguments&.arguments)
             if node.name == :origins
-              origin_entries(node, args).each { |origin| entry[:origins] << with_condition(origin, condition) }
+              origin_entries(node, args, text).each { |origin| entry[:origins] << with_condition(origin, condition) }
             else
-              value = args.flat_map { |arg| literal_values(arg) }.first || one_line_source(args.first)
+              value = args.flat_map { |arg| literal_values(arg) }.first || one_line_source(args.first, text)
               entry[:resources] << value if value
             end
           end
         end
 
-        node.compact_child_nodes.each { |child| collect_cors_calls(child, entry, condition) }
+        node.compact_child_nodes.each { |child| collect_cors_calls(child, entry, condition, text) }
       end
 
       def with_condition(origin, condition)
@@ -451,7 +462,7 @@ module RailsAiContext
 
       # An origin list the file computes - a block rack-cors calls per request,
       # or an expression read at boot - is still a configured list.
-      def origin_entries(node, args)
+      def origin_entries(node, args, text)
         if node.block
           return [ { value: "a block", computed: true,
                      echoes_request_origin: echoes_request_origin?(node.block) }.compact ]
@@ -459,7 +470,7 @@ module RailsAiContext
 
         args.flat_map do |arg|
           values = literal_values(arg)
-          values.any? ? values.map { |value| { value: value } } : [ { value: one_line_source(arg), computed: true } ]
+          values.any? ? values.map { |value| { value: value } } : [ { value: one_line_source(arg, text), computed: true } ]
         end
       end
 
@@ -484,14 +495,12 @@ module RailsAiContext
         end
       end
 
-      def one_line_source(node)
-        node ? RailsAiContext::Redaction.source_slice(NodeSource.text(node).gsub(/\s+/, " ").strip) : nil
+      def one_line_source(node, text)
+        node ? RailsAiContext::Redaction.source_slice(NodeSource.text(node, text).gsub(/\s+/, " ").strip) : nil
       end
 
+      # PackageJson reads every manifest the app has, frontend/ and client/ included.
       def detect_api_client_generation
-        package_path = File.join(root, "package.json")
-        return [] unless File.exist?(package_path)
-
         codegen_tools = %w[openapi-typescript @graphql-codegen/cli orval]
 
         codegen_tools.select { |tool| RailsAiContext::PackageJson.present?(root, tool) }
@@ -517,11 +526,12 @@ module RailsAiContext
         lock = RailsAiContext::GemLock.for(app.root)
         return nil if lock.missing?
 
+        # Named in the Gemfile: Avo locks pagy and ActiveAdmin kaminari for their own pages.
         strategies = []
-        strategies << "pagy" if lock.present?("pagy")
-        strategies << "kaminari" if lock.present?("kaminari")
-        strategies << "will_paginate" if lock.present?("will_paginate")
-        strategies << "cursor" if lock.present?("graphql-pro") # cursor-based pagination
+        strategies << "pagy" if lock.direct?("pagy")
+        strategies << "kaminari" if lock.direct?("kaminari")
+        strategies << "will_paginate" if lock.direct?("will_paginate")
+        strategies << "cursor" if lock.direct?("graphql-pro") # cursor-based pagination
         strategies.empty? ? nil : strategies
       rescue => e
         RailsAiContext.debug_fail(e, nil, label: "detect_pagination")

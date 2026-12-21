@@ -6,7 +6,6 @@ module RailsAiContext
     # in the running process. Values are NEVER returned for sensitive vars
     # (SECRET_KEY_BASE, DATABASE_URL, REDIS_URL, etc.) - only presence
     # (boolean). Safe, non-sensitive vars report their value.
-    # Covers RAILS_NERVOUS_SYSTEM.md §36 (ENV vars Rails reads).
     class EnvIntrospector < Base
       extend StaticTier
       static_tier :files_only
@@ -110,6 +109,7 @@ module RailsAiContext
 
       # The names the app reads beyond the known catalogue, from the scan
       # the env section of rails_get_config reads too, so the tool and the context file agree.
+      # A failed scan raises, for Introspector#call to record, rather than reading as "no names".
       def scan_env_references
         real_root = File.realpath(root)
         refs = {}
@@ -124,8 +124,6 @@ module RailsAiContext
           end
         end
         refs.map { |name, files| { name: name, files: files, set: ENV.key?(name) && !ENV[name].to_s.empty? } }.sort_by { |h| h[:name] }
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "scan_env_references")
       end
     end
   end

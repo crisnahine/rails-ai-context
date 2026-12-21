@@ -3,6 +3,7 @@
 require "spec_helper"
 require "tmpdir"
 require "fileutils"
+require "open3"
 
 # Each app is written to disk for the walk and loaded into this process, where Rails reflection
 # says what the class declares. The walk's answer must agree.
@@ -18,16 +19,21 @@ RSpec.describe RailsAiContext::ClassDeclarations do
     end
   end
 
-  # Writes the files and runs them here, in the order given; answers which file declares a constant.
-  def app(files)
+  # Writes the files; answers which file declares a constant.
+  def written(files)
     @files = {}
     files.each do |relative, source|
       path = File.join(@dir, relative)
       FileUtils.mkdir_p(File.dirname(path))
       File.write(path, source)
-      TOPLEVEL_BINDING.eval(source, path)
       RailsAiContext::Introspectors::DeclaredConstant.declarations(source, all: true).each { |d| @files[d.name] ||= path }
     end
+  end
+
+  # Writes the files and runs them here, in the order given.
+  def app(files)
+    written(files)
+    files.each { |relative, source| TOPLEVEL_BINDING.eval(source, File.join(@dir, relative)) }
   end
 
   def walk(name, keys: %i[callbacks associations])
@@ -75,6 +81,22 @@ RSpec.describe RailsAiContext::ClassDeclarations do
     expect(booted_saves(Tracker::Item)).to eq(%w[base_first stamp own_first own_last])
     expect(saves("Tracker::Item")).to eq(booted_saves(Tracker::Item))
     expect(walk("Tracker::Item").declarations[:callbacks].map { |callback| callback[:declared_in] }).to eq([ "Tracker::Record", "Tracker::Record", nil, nil ])
+  end
+
+  it "walks the superclasses it is given with no lookup, and refuses a call that gives neither" do
+    app(record.merge("app/models/tracker/item.rb" => <<~RUBY))
+      module Tracker
+        class Item < Record
+          before_save :own_first
+        end
+      end
+    RUBY
+    listeners = RailsAiContext::Introspectors::ModelIntrospector::LISTENERS
+    given = described_class.for("Tracker::Item", keys: %i[callbacks], file: @files["Tracker::Item"], listeners: listeners, root: @dir,
+                                                 prefer: "model", bases: [ [ "Tracker::Record", @files["Tracker::Record"] ] ])
+
+    expect(given.declarations[:callbacks].map { |callback| callback[:method].to_s }).to eq(booted_saves(Tracker::Item))
+    expect { described_class.for("Tracker::Item", keys: %i[callbacks], listeners: listeners, root: @dir) }.to raise_error(ArgumentError, /lookup: or bases:/)
   end
 
   it "reads one class of a file that declares two" do
@@ -161,6 +183,60 @@ RSpec.describe RailsAiContext::ClassDeclarations do
     expect(static["Tracker::Item"][:callbacks]).to eq("before_save" => booted_saves(Tracker::Item))
   end
 
+  describe "a model base the app reopens outside app/models" do
+    # A base reopened here would stay reopened for every later example, so Ruby loads the files apart.
+    def booted_apart(name, paths)
+      script = 'require "active_record"; ActiveRecord::Base; ARGV.drop(1).each { |path| load path }; ' \
+               'puts Object.const_get(ARGV.first)._save_callbacks.map { |callback| callback.filter }.join(" ")'
+      out, status = Open3.capture2e(RbConfig.ruby, "-e", script, name, *paths)
+      expect(status).to be_success, out
+      out.split
+    end
+
+    def configured(files)
+      files.map do |relative, source|
+        path = File.join(@dir, relative)
+        FileUtils.mkdir_p(File.dirname(path))
+        File.write(path, source)
+        path
+      end
+    end
+
+    it "runs a reopened ActiveRecord::Base's and an on_load block's callbacks first, in load order" do
+      initializers = configured(
+        "config/initializers/active_record.rb" => "class ActiveRecord::Base\n  before_save :everywhere\nend\n",
+        "config/initializers/stamps.rb" => "ActiveSupport.on_load(:active_record) do\n  before_save :hooked\nend\n"
+      )
+      written(record.merge("app/models/tracker/item.rb" => "module Tracker\n  class Item < Record\n    before_save :own\n  end\nend\n"))
+      models = %w[app/models/concerns/tracker/stamped.rb app/models/tracker/record.rb app/models/tracker/item.rb].map { |relative| File.join(@dir, relative) }
+
+      booted = booted_apart("Tracker::Item", initializers + models)
+      found = walk("Tracker::Item")
+
+      expect(booted).to eq(%w[everywhere hooked base_first stamp own])
+      expect(saves("Tracker::Item")).to eq(booted)
+      expect(found.declarations[:callbacks].map { |callback| callback[:declared_in] })
+        .to eq([ "ActiveRecord::Base", "ActiveRecord::Base", "Tracker::Record", "Tracker::Record", nil ])
+    end
+
+    it "runs an ApplicationRecord class_eval after ApplicationRecord's own body, and leaves out what a method body declares" do
+      initializers = configured(
+        "config/initializers/active_record.rb" => "class ActiveRecord::Base\n  before_save :everywhere\n  def touch_later\n    before_save :never\n  end\nend\n"
+      )
+      written("app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n  before_save :app_first\nend\n",
+              "app/models/tracker/item.rb" => "module Tracker\n  class Item < ApplicationRecord\n    before_save :own\n  end\nend\n")
+      later = configured("config/initializers/application_record.rb" => "ApplicationRecord.class_eval do\n  before_save :app_later\nend\n")
+      models = %w[app/models/application_record.rb app/models/tracker/item.rb].map { |relative| File.join(@dir, relative) }
+
+      booted = booted_apart("Tracker::Item", [ initializers.first, models.first, later.first, models.last ])
+      found = walk("Tracker::Item")
+
+      expect(booted).to eq(%w[everywhere app_first app_later own])
+      expect(saves("Tracker::Item")).to eq(booted)
+      expect(found.declarations[:callbacks].map { |callback| callback[:declared_in] }).to eq([ "ActiveRecord::Base", "ApplicationRecord", "ApplicationRecord", nil ])
+    end
+  end
+
   it "says which superclass and which concern it could not read" do
     path = File.join(@dir, "app/models/tracker/item.rb")
     FileUtils.mkdir_p(File.dirname(path))
@@ -172,16 +248,6 @@ RSpec.describe RailsAiContext::ClassDeclarations do
   end
 
   describe "class-body calls it did not read" do
-    def written(files)
-      @files = {}
-      files.each do |relative, source|
-        path = File.join(@dir, relative)
-        FileUtils.mkdir_p(File.dirname(path))
-        File.write(path, source)
-        RailsAiContext::Introspectors::DeclaredConstant.declarations(source, all: true).each { |d| @files[d.name] ||= path }
-      end
-    end
-
     def unread_calls(source)
       written("app/models/tracker/item.rb" => source)
       walk("Tracker::Item", keys: %i[callbacks associations validations scopes macros]).unread_calls

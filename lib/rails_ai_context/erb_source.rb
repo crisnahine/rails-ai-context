@@ -10,6 +10,11 @@ module RailsAiContext
     # Erubi prints `<%%` and what follows as text; a bare `<%%>` is still an empty tag.
     TAG = /<%(?!%(?!>))={0,2}-?(.*?)-?%>/m
 
+    # ActionView::Template::STRICT_LOCALS_REGEX as of Rails 8.0, held here so
+    # the static tier reads a strict locals comment the same way, and the
+    # N+1 scan and partial_interface read it alike.
+    STRICT_LOCALS = /\#\s+locals:\s+\((.*?)\)(?=\s*-?%>|\s*$)/m
+
     module_function
 
     # @return [Boolean] whether the source carries any ERB tag at all

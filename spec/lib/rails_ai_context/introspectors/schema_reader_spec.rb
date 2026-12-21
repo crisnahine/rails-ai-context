@@ -192,7 +192,11 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
     end
   end
 
-  describe "#defaults_for" do
+  describe "column defaults" do
+    def defaults_for(reader, table)
+      Array(reader.tables.dig(table, :columns)).to_h { |column| [ column[:name], column[:default] ] }.compact
+    end
+
     it "reads literal defaults" do
       reader = reader_for(<<~RUBY)
         create_table "users" do |t|
@@ -202,7 +206,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
         end
       RUBY
 
-      expect(reader.defaults_for("users")).to eq({
+      expect(defaults_for(reader, "users")).to eq({
         "role" => "member", "attempts" => "0", "active" => "true"
       })
     end
@@ -216,7 +220,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
         end
       RUBY
 
-      expect(reader.defaults_for("users")).to eq({ "role" => "member" })
+      expect(defaults_for(reader, "users")).to eq({ "role" => "member" })
     end
 
     it "reads a proc default as its source, which line matching skipped" do
@@ -226,7 +230,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
         end
       RUBY
 
-      expect(reader.defaults_for("events")).to eq({ "occurred_at" => '-> { "CURRENT_TIMESTAMP" }' })
+      expect(defaults_for(reader, "events")).to eq({ "occurred_at" => '-> { "CURRENT_TIMESTAMP" }' })
     end
 
     it "treats an explicit nil default as no default" do
@@ -237,7 +241,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
         end
       RUBY
 
-      expect(reader.defaults_for("users")).to eq({ "role" => "member" })
+      expect(defaults_for(reader, "users")).to eq({ "role" => "member" })
     end
 
     it "omits columns with no default" do
@@ -248,13 +252,13 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
         end
       RUBY
 
-      expect(reader.defaults_for("users")).to eq({ "role" => "member" })
+      expect(defaults_for(reader, "users")).to eq({ "role" => "member" })
     end
 
     it "returns an empty hash for an unknown table" do
       reader = reader_for('create_table "users" do |t|; t.string "email"; end')
 
-      expect(reader.defaults_for("orders")).to eq({})
+      expect(defaults_for(reader, "orders")).to eq({})
     end
   end
 
@@ -505,8 +509,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
 
   describe "pk_type" do
     it "adds the implied id column when a pk type is given" do
-      path = File.join(Dir.tmpdir, "rac_schema_reader_pk_#{rand(1_000_000)}.rb")
-      File.write(path, <<~RUBY)
+      reader = reader_for(<<~RUBY, pk_type: "bigint")
         ActiveRecord::Schema[7.1].define(version: 1) do
           create_table "users", force: :cascade do |t|
             t.string "email"
@@ -517,11 +520,8 @@ RSpec.describe RailsAiContext::Introspectors::SchemaReader do
         end
       RUBY
 
-      reader = described_class.new(path, pk_type: "bigint")
       expect(reader.column?("users", "id")).to be true
       expect(reader.column?("posts_tags", "id")).to be false
-    ensure
-      FileUtils.rm_f(path)
     end
   end
 

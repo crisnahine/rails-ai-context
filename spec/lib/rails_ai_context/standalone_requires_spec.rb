@@ -103,19 +103,4 @@ RSpec.describe "the files the install path loads on their own" do
     expect(status.exitstatus).to eq(0), out
     expect(out.strip).to eq("false")
   end
-
-  # Loading is not enough: Set and Date resolve as constants under Ruby 3.2+
-  # whatever anyone required, and the method form is where 3.1 differs.
-  it "does not reach for a stdlib method the file never required" do
-    offenders = STANDALONE_FILES.filter_map do |file|
-      path = File.join(lib, "rails_ai_context", "#{file}.rb")
-      source = File.read(path)
-      needed = []
-      needed << "set"  if source.match?(/\bto_set\b|\bSet\.(new|\[)/) && !source.include?('require "set"')
-      needed << "date" if source.match?(/\bDate\.(today|parse|new)\b/) && !source.include?('require "date"')
-      "#{file} uses #{needed.join(", ")} without requiring it" if needed.any?
-    end
-
-    expect(offenders).to be_empty
-  end
 end

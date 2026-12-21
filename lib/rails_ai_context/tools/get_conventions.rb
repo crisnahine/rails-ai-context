@@ -5,13 +5,8 @@ module RailsAiContext
     class GetConventions < BaseTool
       tool_name "rails_get_conventions"
       section_renderer!
-      description "Detect app architecture and conventions: API-only vs Hotwire, design patterns, directory layout. " \
-        "Use when: starting work on an unfamiliar codebase, choosing implementation patterns, or checking what frameworks are in use. " \
-        "No parameters needed. Returns architecture style, detected patterns (STI, service objects), and notable config files."
 
       input_schema(properties: {})
-
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
       def self.call(server_context: nil)
         fetch_section(:conventions, subject: "Convention detection") do |conventions|
@@ -20,13 +15,13 @@ module RailsAiContext
           # Architecture
           if conventions[:architecture]&.any?
             lines << "## Architecture"
-            conventions[:architecture].each { |a| lines << "- #{humanize_arch(a)}" }
+            conventions[:architecture].each { |a| lines << "- #{arch_label(a)}" }
           end
 
           # Patterns
           if conventions[:patterns]&.any?
             lines << "" << "## Detected patterns"
-            conventions[:patterns].each { |p| lines << "- #{humanize_pattern(p)}" }
+            conventions[:patterns].each { |p| lines << "- #{pattern_label(p)}" }
           end
 
           # Directory structure
@@ -87,8 +82,8 @@ module RailsAiContext
 
           # Convention Fingerprint - one-paragraph summary of the app's detected conventions
           fingerprint_parts = []
-          fingerprint_parts << conventions[:architecture].map { |a| humanize_arch(a) }.join(", ") if conventions[:architecture]&.any?
-          fingerprint_parts << conventions[:patterns].map { |p| humanize_pattern(p) }.join(", ") if conventions[:patterns]&.any?
+          fingerprint_parts << conventions[:architecture].map { |a| arch_label(a) }.join(", ") if conventions[:architecture]&.any?
+          fingerprint_parts << conventions[:patterns].map { |p| pattern_label(p) }.join(", ") if conventions[:patterns]&.any?
           top_dirs = (conventions[:directory_structure] || {}).sort_by.with_index { |(_, v), i| [ -v, i ] }.first(5).map { |k, _| k }
           fingerprint_parts << "key dirs: #{top_dirs.join(', ')}" if top_dirs.any?
           if fingerprint_parts.any?
@@ -118,7 +113,7 @@ module RailsAiContext
         "concerns_models" => "Model concerns (app/models/concerns/)",
         "concerns_controllers" => "Controller concerns (app/controllers/concerns/)",
         "validators" => "Custom validators (app/validators/)",
-        "policies" => "Policy objects (app/policies/)",
+        "policies" => "Policy objects",
         "serializers" => "Serializers (app/serializers/)",
         "notifiers" => "Notifiers (app/notifiers/)",
         "phlex" => "Phlex views",
@@ -147,11 +142,13 @@ module RailsAiContext
         "nested_set" => "Tree/nested set structures"
       }.freeze
 
-      private_class_method def self.humanize_arch(key)
+      # The words for an architecture or pattern key, here and in the
+      # generated context files alike, so both name a convention the same way.
+      def self.arch_label(key)
         ARCH_LABELS[key] || key.humanize
       end
 
-      private_class_method def self.humanize_pattern(key)
+      def self.pattern_label(key)
         PATTERN_LABELS[key] || key.humanize
       end
 
@@ -313,7 +310,7 @@ module RailsAiContext
 
         if create_flows.any?
           sections << "" << "### Create Action Pattern (follow this for new actions)"
-          create_flows.each { |f| sections << "- #{f}" }
+          sections.concat(capped_list(create_flows) { |f| "- #{f}" })
           sections << ""
 
           has_permission_check = create_flow_parts_seen.include?("permission check")
@@ -368,8 +365,6 @@ module RailsAiContext
           end
           sections << "end"
           sections << "```"
-          sections << ""
-          sections << "Detected in: #{create_flows.map { |f| f.split(': ').first }.join(', ')}"
         end
 
         if show_only_controllers.any?
@@ -439,14 +434,15 @@ module RailsAiContext
 
         info << "**Locales:** #{locales.join(', ')} (#{locales.size} total)"
 
-        # Detect default locale from config
+        # The default the i18n section read (a running I18n, or every config file and initializer), so this
+        # tool and rails_get_i18n name one default; without it, application.rb read the i18n section's way.
+        default = RailsAiContext::Payload.section(cached_context, :i18n)&.dig(:default_locale)
         app_config = rails_app.root.join("config", "application.rb")
-        if File.exist?(app_config)
+        if default.nil? && File.exist?(app_config)
           content = RailsAiContext::RubySource.without_comments(RailsAiContext::SafeFile.read(app_config) || "")
-          if (match = content.match(/config\.i18n\.default_locale\s*=\s*[:"'](\w+)/))
-            info << "**Default locale:** #{match[1]}"
-          end
+          default = content.match(Introspectors::I18nIntrospector::DEFAULT_LOCALE_ASSIGNMENT)&.[](2)
         end
+        info << "**Default locale:** #{default}" if default
 
         # Detect primary UI language by sampling flash messages from controllers
         controllers_dir = rails_app.root.join("app", "controllers").to_s
@@ -454,8 +450,9 @@ module RailsAiContext
           samples = []
           safe_glob(controllers_dir, "**/*.rb", real_root).first(10).each do |path|
             content = RailsAiContext::SafeFile.read(path) or next
-            RailsAiContext::RubySource.without_comments(content)
-              .scan(/(?:notice|alert|flash\[:\w+\]):\s*"([^"]+)"/).each { |m| samples << m[0] }
+            # Both forms: `notice: "..."` and `flash[:notice] = "..."` (or flash.now).
+            code_scan(RailsAiContext::RubySource.without_comments(content), RailsAiContext::RubySource.code_only(content),
+              /(?:\b(?:notice|alert):|\bflash(?:\.now)?\[:\w+\]\s*=)\s*"([^"]+)"/).each { |m| samples << m[0] }
           end
           if samples.any?
             # Check if majority contains non-ASCII (CJK, Korean, etc.)

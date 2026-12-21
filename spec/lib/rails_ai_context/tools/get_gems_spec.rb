@@ -59,6 +59,24 @@ RSpec.describe RailsAiContext::Tools::GetGems do
         expect(text).not_to include("config/initializers/devise.rb")
       end
 
+      # Only notable gems are listed, so a hint keyed by any other name never shows.
+      it "keys every config hint by a gem the tool can list" do
+        expect(described_class::GEM_CONFIG_HINTS.keys - RailsAiContext::Introspectors::GemIntrospector::NOTABLE_GEMS.keys).to eq([])
+      end
+
+      it "names the Sentry initializer beside sentry-rails" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
+          File.write(File.join(dir, "config", "initializers", "sentry.rb"), "Sentry.init {}\n")
+          allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
+          allow(described_class).to receive(:cached_context).and_return(
+            gems: { notable_gems: [ { name: "sentry-rails", version: "5.0.0", category: "monitoring", note: "Error tracking via Sentry." } ] }
+          )
+
+          expect(described_class.call.content.first[:text]).to include("_(config: config/initializers/sentry.rb)_")
+        end
+      end
+
       # The app names its file sidekiq_production.yml, and the hint pointed
       # at a config/sidekiq.yml that does not exist.
       it "names the Sidekiq config files the app has, and none when it has none" do
@@ -108,10 +126,11 @@ RSpec.describe RailsAiContext::Tools::GetGems do
         expect(text).not_to include("pg")
       end
 
-      it "returns helpful message for empty category" do
+      it "shows only jobs gems when category is jobs" do
         result = described_class.call(category: "jobs")
         text = result.content.first[:text]
         expect(text).to include("sidekiq")
+        expect(text).not_to include("devise")
       end
     end
 
@@ -173,12 +192,17 @@ RSpec.describe RailsAiContext::Tools::GetGems do
     end
 
     it "sorts gems by category then name" do
+      # Fed in reverse, so the output order comes from the sort and not
+      # from the fixture, which already lists each category by name.
+      gems_data[:notable_gems] = gems_data[:notable_gems].reverse
       result = described_class.call
       text = result.content.first[:text]
       # "api" comes before "auth" alphabetically
       api_pos = text.index("## Api")
       auth_pos = text.index("## Auth")
       expect(api_pos).to be < auth_pos
+      expect(text.index("**devise**")).to be < text.index("**pundit**")
+      expect(text.index("**pg**")).to be < text.index("**redis**")
     end
   end
 

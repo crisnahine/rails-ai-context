@@ -81,11 +81,14 @@ module RailsAiContext
 
       def remove_hook(surface, app_root:)
         outcome, hook, app = ValidationHook.uninstall(app_root)
+        app = "this app" if app == "."
         case outcome
         when :removed then surface.say "  Removed the pre-commit hook #{hook}", :ok
         when :trimmed then surface.say "  Removed #{app} from the pre-commit hook #{hook}", :ok
         when :hand_changed
           surface.say "#{hook} still runs rails-ai-context - it was changed by hand, so remove that part yourself", :warn
+        when :linked
+          surface.say "Left the pre-commit hook #{hook} as it is - #{SafeFile::LINKED}; take #{app} out of it by hand", :warn
         end
         %i[removed trimmed].include?(outcome)
       rescue SystemCallError => e

@@ -218,7 +218,7 @@ RSpec.describe RailsAiContext::WorkspaceServer do
   end
 
   it "says once, in an app's first answer, where its version file names another Ruby than the one its server runs" do
-    other = RUBY_VERSION.start_with?("2.") ? "3.3.0" : "2.7.8"
+    other = "2.7.8"
     File.write(File.join(@dir, "alpha", ".ruby-version"), "ruby-#{other}\n")
     File.write(File.join(@dir, "svc", "beta", ".ruby-version"), "#{RUBY_VERSION}\n")
     replies = serve(call(1, { app: "alpha", detail: "summary" }), call(2, { app: "beta", detail: "summary" }))
@@ -277,6 +277,39 @@ RSpec.describe RailsAiContext::WorkspaceServer do
 
     File.write(File.join(alpha, ".mise.toml"), "[tools.ruby]\nversion = \"#{RUBY_VERSION}\"\n")
     expect(described_class.version_note(alpha, RbConfig.ruby)).to be_nil
+  end
+
+  it "reads the Ruby of mise's local and nested files, a local file over the shared one" do
+    alpha = File.join(@dir, "alpha")
+    File.write(File.join(alpha, ".tool-versions"), "ruby #{RUBY_VERSION}\n")
+    FileUtils.mkdir_p(File.join(alpha, ".config"))
+    File.write(File.join(alpha, ".config", "mise.toml"), "[tools]\nruby = \"2.6.10\"\n")
+    expect(described_class.version_note(alpha, RbConfig.ruby)).to include(".config/mise.toml names Ruby 2.6.10")
+
+    File.write(File.join(alpha, "mise.toml"), "[tools]\nruby = \"2.7.8\"\n")
+    File.write(File.join(alpha, "mise.local.toml"), "[tools]\nruby = \"#{RUBY_VERSION}\"\n")
+    expect(described_class.version_note(alpha, RbConfig.ruby)).to be_nil
+    expect(described_class.version_files(alpha, { "HOME" => "/h" })).to include(File.join(alpha, "mise.local.toml"), File.join(alpha, ".config", "mise.toml"))
+  end
+
+  it "takes mise/config.toml over .mise/config.toml, as mise and the lockfile reader do" do
+    alpha = File.join(@dir, "alpha")
+    FileUtils.mkdir_p([ File.join(alpha, "mise"), File.join(alpha, ".mise") ])
+    File.write(File.join(alpha, "mise", "config.toml"), "[tools]\nruby = \"2.7.8\"\n")
+    File.write(File.join(alpha, ".mise", "config.toml"), "[tools]\nruby = \"2.6.10\"\n")
+
+    expect(described_class.version_note(alpha, RbConfig.ruby)).to include("mise/config.toml names Ruby 2.7.8")
+    expect(RailsAiContext::GemLock.for(alpha).ruby_versions.except("Gemfile.lock")).to eq("mise/config.toml" => "2.7.8")
+  end
+
+  it "reads the Ruby of a mise conf.d fragment and watches it" do
+    alpha = File.join(@dir, "alpha")
+    fragment = File.join(alpha, ".config", "mise", "conf.d", "ruby.toml")
+    FileUtils.mkdir_p(File.dirname(fragment))
+    File.write(fragment, "[tools]\nruby = \"2.6.10\"\n")
+
+    expect(described_class.version_note(alpha, RbConfig.ruby)).to include(".config/mise/conf.d/ruby.toml names Ruby 2.6.10")
+    expect(described_class.version_files(alpha, { "HOME" => "/h" })).to include(fragment)
   end
 
   # mise reads these shapes as the app's Ruby, so a parent folder's file never decides.
@@ -577,6 +610,16 @@ RSpec.describe RailsAiContext::WorkspaceServer do
         expect(text(client.ask("tools/call", { name: "rails_get_config_alpha", arguments: { app: "alpha" } }))).not_to be_empty
         expect(started).to eq([ File.join(@dir, "alpha") ])
         expect(client.notes).to eq([])
+      end
+    end
+
+    it "asks for a section, as the app's own server does, when skip_tools turns the default app section off" do
+      File.write(File.join(@dir, "alpha", ".rails-ai-context.yml"), "skip_tools:\n  - rails_get_config\n")
+      session(described_class.new(target, command: command)) do |client|
+        reply = client.ask("tools/call", { name: "rails_get_config_alpha", arguments: { app: "alpha" } })
+        expect(text(reply)).to start_with("`section` is required in this app").and include("gems")
+        expect(text(reply)).not_to include("Take it out of skip_tools")
+        expect(started).to eq([])
       end
     end
   end

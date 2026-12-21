@@ -5,7 +5,6 @@ module RailsAiContext
     # Extracts ActiveSupport runtime surface that other introspectors don't
     # cover: Concerns registry (`app/**/concerns`), Deprecators registry,
     # MessageEncryptor/MessageVerifier usage, and TaggedLogging tags.
-    # Covers RAILS_NERVOUS_SYSTEM.md §17 (ActiveSupport).
     class ActiveSupportIntrospector < Base
       extend StaticTier
       static_tier :alternate_source
@@ -76,7 +75,8 @@ module RailsAiContext
               end
               validator = SuperclassChain.validator_base(content, name: mod_name, lookup: lookup)
               entry[:validator] = validator if validator
-              entry[:uses_active_support_concern] = true if content.include?("ActiveSupport::Concern")
+              # A word match over code_only text, so a comment naming the constant does not count.
+              entry[:uses_active_support_concern] = true if RailsAiContext::RubySource.code_only(content).include?("ActiveSupport::Concern")
               entry[:included_blocks] = hits.count { |h| h[:macro] == :included }
               entry[:class_methods_block] = hits.any? { |h| h[:macro] == :class_methods }
               entry
@@ -96,9 +96,9 @@ module RailsAiContext
         registry = app.deprecators
         return [] unless registry
 
-        keys = if registry.respond_to?(:each) && registry.respond_to?(:map)
-          registry.map { |name, _d| name.to_s }
-        elsif registry.instance_variable_defined?(:@deprecators)
+        # Deprecators#each yields the deprecators, not their names, and the
+        # class has no public reader for the names, so they come off the hash.
+        keys = if registry.instance_variable_defined?(:@deprecators)
           (registry.instance_variable_get(:@deprecators) || {}).keys.map(&:to_s)
         else
           []
@@ -217,7 +217,8 @@ module RailsAiContext
         # Initializer pattern: Rails.logger = ActiveSupport::TaggedLogging.new(…)
         PathResolver.initializer_paths(root).each do |path|
           content = RailsAiContext::SafeFile.read(path) or next
-          if content.include?("ActiveSupport::TaggedLogging")
+          # A word match over code_only text, so a commented-out logger line does not count.
+          if RailsAiContext::RubySource.code_only(content).include?("ActiveSupport::TaggedLogging")
             result[:configured] = true
             result[:initializer] = path.sub("#{root}/", "")
             break

@@ -93,7 +93,11 @@ RSpec.describe RailsAiContext::Introspectors::SuperclassChain do
     end
 
     it "gives up past the depth cap rather than walking forever" do
-      sources = (1..20).to_h { |i| [ "Level#{i}", "class Level#{i} < Level#{i + 1}\nend\n" ] }
+      # The top level reaches the base, so only the cap can make the answer empty.
+      sources = (1..20).to_h do |i|
+        parent = i == 20 ? "ActiveModel::Validator" : "Level#{i + 1}"
+        [ "Level#{i}", "class Level#{i} < #{parent}\nend\n" ]
+      end
       chain = described_class.to("class Deep < Level1\nend\n",
                                  bases: %w[ActiveModel::Validator],
                                  lookup: ->(name) { sources[name] })
@@ -103,6 +107,17 @@ RSpec.describe RailsAiContext::Introspectors::SuperclassChain do
 
     it "is empty when the source declares nothing" do
       expect(described_class.to("# just a comment\n", bases: %w[ActiveModel::Validator])).to eq([])
+    end
+
+    it "reads a nested class's parent from the namespace it is written in" do
+      sources = { "Shop::BaseService" => "module Shop\n  class BaseService < ActiveInteraction::Base\n  end\nend\n" }
+      asked = []
+      chain = described_class.to("module Shop\n  class Checkout < BaseService\n  end\nend\n",
+                                 bases: %w[ActiveInteraction::Base],
+                                 lookup: ->(name) { asked << name && sources[name] })
+
+      expect(chain.map(&:name)).to eq(%w[Shop::Checkout Shop::BaseService])
+      expect(asked.first).to eq("Shop::BaseService")
     end
   end
 
@@ -231,6 +246,19 @@ RSpec.describe RailsAiContext::Introspectors::SuperclassChain do
     # TimeBasedJob and KnowledgeBaseImporter are the work, not the base of it.
     it "does not read the word base inside an ordinary name" do
       %w[TimeBasedJob RoleBasedAccessWorker KnowledgeBaseImporter DatabaseCleanupJob].each do |name|
+        expect(described_class.abstract_base?(name, inherited: true)).to be(false), name
+      end
+    end
+
+    # Application and one word is Rails' base; more words is a job that happens to start with it.
+    it "does not call an Application-prefixed job with no subclass a base" do
+      %w[ApplicationSubmittedJob ApplicationNotificationsJob].each do |name|
+        expect(described_class.abstract_base?(name, inherited: false)).to be(false), name
+      end
+    end
+
+    it "does not read Base at the front of a longer word as the role" do
+      %w[BasketSyncJob BaselineReport].each do |name|
         expect(described_class.abstract_base?(name, inherited: true)).to be(false), name
       end
     end

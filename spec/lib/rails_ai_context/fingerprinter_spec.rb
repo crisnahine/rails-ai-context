@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "open3"
 require "tmpdir"
 
 RSpec.describe RailsAiContext::Fingerprinter do
@@ -29,6 +30,32 @@ RSpec.describe RailsAiContext::Fingerprinter do
       expect(a).to eq(b)
     end
 
+    # Pages carry the digest as their cache key, and an agent compares it
+    # across a server restart that may load another gem version.
+    it "moves with the gem version" do
+      before = described_class.compute(app)
+      stub_const("RailsAiContext::VERSION", "#{RailsAiContext::VERSION}.next")
+
+      expect(described_class.compute(app)).not_to eq(before)
+    end
+
+    # The process cannot reload the gem's own files, so reading them could never
+    # move the digest. A fresh Ruby, so no earlier compute has run in it.
+    it "reads none of the gem's own files" do
+      lib = File.expand_path("../../../lib", __dir__)
+      script = <<~RUBY
+        require "rails_ai_context"
+        roots = []
+        RailsAiContext::PathResolver.singleton_class.prepend(Module.new { define_method(:glob) { |dir, *rest, **opts| roots << dir.to_s; super(dir, *rest, **opts) } })
+        RailsAiContext::Fingerprinter.compute(RailsAiContext::StaticApp.new(ARGV[0]))
+        puts roots.include?(File.expand_path("..", ARGV[1]))
+      RUBY
+      out, err, status = Open3.capture3(RbConfig.ruby, "-I", lib, "-e", script, app.root.to_s, lib)
+
+      expect([ status.success?, err ]).to eq([ true, "" ])
+      expect(out).to eq("false\n")
+    end
+
     it "detects changes to .rake files" do
       before = described_class.compute(app)
       File.utime(Time.now + 5, Time.now + 5, File.join(app.root, "lib/tasks/example.rake"))
@@ -48,6 +75,19 @@ RSpec.describe RailsAiContext::Fingerprinter do
         File.utime(Time.now + 5, Time.now + 5, File.join(root, file))
         expect(described_class.compute(app)).not_to eq(before), file
       end
+    end
+
+    it "detects an edit to the USAGE file a generator's usage line is read from" do
+      root = app.root.to_s
+      FileUtils.mkdir_p(File.join(root, "lib/generators/widget"))
+      File.write(File.join(root, "lib/generators/widget/widget_generator.rb"), "class WidgetGenerator < Rails::Generators::Base\nend\n")
+      usage = File.join(root, "lib/generators/widget/USAGE")
+      File.write(usage, "Description:\n    Makes a widget\n")
+      before = described_class.compute(app)
+      File.write(usage, "Description:\n    Makes a gadget\n")
+      File.utime(Time.now + 5, Time.now + 5, usage)
+
+      expect(described_class.compute(app)).not_to eq(before)
     end
 
     it "detects a change to every app, test and spec source an introspector reads into the context" do
@@ -249,16 +289,14 @@ RSpec.describe RailsAiContext::Fingerprinter do
     end
 
     it "watches a packwerk pack's models, so a pack edit invalidates the cache" do
-      require "tmpdir"
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "packs", "billing", "app", "models"))
-        dirs = described_class.send(:watched_dirs, root)
+        dirs = described_class.watched_dirs(root)
         expect(dirs).to include(File.join(root, "packs", "billing", "app", "models"))
       end
     end
 
     it "watches every concern home the resolver names" do
-      require "tmpdir"
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app", "serializers", "concerns"))
         expect(described_class.scope_dirs(root)).to include(File.join(root, "app", "serializers", "concerns"))
@@ -266,11 +304,10 @@ RSpec.describe RailsAiContext::Fingerprinter do
     end
 
     it "watches a dir once, through the watched dir that holds it" do
-      require "tmpdir"
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "lib", "api"))
         File.write(File.join(root, "lib", "api", "base.rb"), "")
-        dirs = described_class.send(:watched_dirs, root)
+        dirs = described_class.watched_dirs(root)
         expect(dirs).to include(File.join(root, "lib"))
         expect(dirs).not_to include(File.join(root, "lib", "api"))
         expect(described_class.changed_since(root, Time.now - 60)).to eq([ "lib/api" ])
@@ -289,7 +326,7 @@ RSpec.describe RailsAiContext::Fingerprinter do
     end
 
     # Each one outside the watched dirs that an introspector or the env scan reads or checks for.
-    ROOT_READS = %w[Dockerfile Dockerfile.dev docker-compose.yml docker-compose.yaml Procfile Procfile.dev Capfile app.json
+    ROOT_READS = %w[Dockerfile Dockerfile.dev compose.yaml compose.yml docker-compose.yml docker-compose.yaml Procfile Procfile.dev Capfile app.json
                     fly.toml render.yaml render.yml railway.toml railway.json Jenkinsfile .gitlab-ci.yml .travis.yml
                     bitbucket-pipelines.yml buildkite.yml .buildkite/pipeline.yml .circleci/config.yml .github/workflows/ci.yml
                     .rubocop.yml .standard.yml .erb_lint.yml .erb-lint.yml .rspec Steepfile sorbet/config
@@ -421,18 +458,11 @@ RSpec.describe RailsAiContext::Fingerprinter do
   end
 
   describe "a bundler's build output" do
-    def write_all(root, files)
-      files.each do |file, body|
-        FileUtils.mkdir_p(File.dirname(File.join(root, file)))
-        File.write(File.join(root, file), body)
-      end
-    end
-
     let(:spec_body) { %({"openapi": "3.0.0"}\n) }
 
     it "moves neither the fingerprint nor the per-call look, nor reads as an API spec, in the default or a configured folder" do
       root = app.root.to_s
-      write_all(root, "config/shakapacker.yml" => "default: &default\n  public_output_path: webpack_out\ntest:\n  <<: *default\n  public_output_path: webpack_out_test\n" \
+      write_files(root, "config/shakapacker.yml" => "default: &default\n  public_output_path: webpack_out\ntest:\n  <<: *default\n  public_output_path: webpack_out_test\n" \
                                                 "production:\n  public_root_path: app/static\n  public_output_path: out\n",
                       "config/vite.json" => %({"all": {"publicOutputDir": "built_vite"}, "test": {"publicDir": "public", "publicOutputDir": "built_vite_test"}}\n))
       before = described_class.compute(app)
@@ -440,7 +470,7 @@ RSpec.describe RailsAiContext::Fingerprinter do
       snapshot.changed?
 
       outputs = %w[public/packs-test public/vite-dev public/vite-test app/assets/builds public/webpack_out public/webpack_out_test public/built_vite public/built_vite_test]
-      write_all(root, outputs.to_h { |dir| [ File.join(dir, "openapi.json"), spec_body ] }.merge("app/static/out/application.js" => "x\n"))
+      write_files(root, outputs.to_h { |dir| [ File.join(dir, "openapi.json"), spec_body ] }.merge("app/static/out/application.js" => "x\n"))
 
       expect(described_class.compute(app)).to eq(before)
       expect(snapshot.changed?).to be(false)
@@ -450,7 +480,7 @@ RSpec.describe RailsAiContext::Fingerprinter do
 
     it "keeps a configured folder outside the app or at the public root in the look" do
       root = app.root.to_s
-      write_all(root, "config/shakapacker.yml" => "default:\n  public_output_path: \"\"\n", "config/vite.json" => %({"all": {"publicOutputDir": "../../elsewhere"}}\n))
+      write_files(root, "config/shakapacker.yml" => "default:\n  public_output_path: \"\"\n", "config/vite.json" => %({"all": {"publicOutputDir": "../../elsewhere"}}\n))
 
       expect(described_class.build_dirs(root)).to eq([])
     end

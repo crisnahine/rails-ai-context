@@ -19,10 +19,11 @@ module RailsAiContext
     # The block ActiveSupport::Concern runs for each.
     CONCERN_BLOCKS = { include: :included, prepend: :prepended }.freeze
     # Rails:: covers the route helpers Rails 8 mixes into every controller
-    # (Rails::Engine::LazyRouteSet::MountedHelpers).
+    # (Rails::Engine::LazyRouteSet::MountedHelpers). ActionView:: covers the
+    # Layouts, Rendering and ViewPaths modules ActionController::Base includes.
     FRAMEWORK_PREFIXES = %w[
       ActiveModel:: ActiveRecord:: ActiveSupport::
-      ActionController:: ActionDispatch:: AbstractController:: Rails::
+      ActionController:: ActionDispatch:: AbstractController:: ActionView:: Rails::
     ].freeze
     # Rails defines these inside the model class itself, so no namespace rule
     # catches them.
@@ -32,7 +33,8 @@ module RailsAiContext
 
     # The payload sense: a module in the ancestor chain that is part of the
     # class's story. Framework plumbing and the stdlib are not; a gem
-    # capability module (Devise::Models::*, Turbo::Broadcastable) is.
+    # capability module (Discard::Model) is, unless `excluded_concerns` hides
+    # it, as the default does for Devise::Models::* and Turbo::Broadcastable.
     def payload?(name)
       candidate?(name) && !excluded?(name)
     end
@@ -100,18 +102,6 @@ module RailsAiContext
       own + Array(records).select { |record| included.include?(Array(record[:owner]).join("::")) && !own.include?(record) }
     end
 
-    # The modules from other files the class and its in-file modules mix in; the
-    # in-file ones are read where they are written.
-    def mixins_with_modules(mixins, name, classes, modules)
-      lines = included_lines(mixins, name, classes, modules)
-      own = owned_by(mixins, name, others: classes - [ name.to_s ]).reject { |mixin| in_file?(mixin, modules) }
-      chained = Array(mixins).filter_map do |mixin|
-        owner = Array(mixin[:owner]).join("::")
-        mixin if lines.key?(owner) && !in_file?(mixin, modules, line: lines[owner])
-      end
-      own + chained
-    end
-
     # Whether the mixin reaches a module the file defines, above `line` when one is given.
     def in_file?(mixin, modules, line: mixin[:location])
       node = modules[local_name(mixin, modules, line: line)]
@@ -162,19 +152,20 @@ module RailsAiContext
     # `exists` answers with the module the app has (a String) or only that it has the spelling tried.
     def named_by(answer, candidate) = answer.is_a?(String) ? answer : (candidate if answer)
 
-    # The full name; else the shortest owner ending in all its segments; else in its last,
-    # unless that owner is one of `others`, so Legacy::Payment never reads Payment's.
+    # The full name; else the shortest owner ending in all its segments; else in its last.
+    # Never an owner that is one of `others`, so Legacy::Payment never reads Payment's,
+    # nor Payment Legacy::Payment's.
     def own_owner(records, name, others: [])
       owners = Array(records).map { |record| Array(record[:owner]).join("::") }
       return name.to_s if owners.include?(name.to_s)
 
+      owners -= others
       segments = name.to_s.split("::")
       tail = owners.select do |owner|
         parts = owner.split("::").last(segments.size)
         parts.size == segments.size && parts.zip(segments).all? { |own, want| own.casecmp?(want) }
       end.min_by(&:length)
-      tail || owners.reject { |owner| others.include?(owner) }
-                    .select { |owner| owner.split("::").last.to_s.casecmp?(segments.last.to_s) }.min_by(&:length)
+      tail || owners.select { |owner| owner.split("::").last.to_s.casecmp?(segments.last.to_s) }.min_by(&:length)
     end
 
     # Static reading: only the mixins reflection would report, by the

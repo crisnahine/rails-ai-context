@@ -6,19 +6,19 @@ module RailsAiContext
   module Introspectors
     module Listeners
       # Prism Dispatcher listener that detects model references in controller source.
-      # Extracts constant names used as method receivers (Post.find, Post.new),
-      # params.require(:post) keys, and instance variable write targets.
+      # Extracts constant names used as method receivers (Post.find, Post.new)
+      # and params.require(:post) keys. `@post = Post.new` needs no rule of its
+      # own: the dispatcher visits the `Post.new` call inside it as well.
       #
       # Not registered in SourceIntrospector::LISTENER_MAP - used standalone
       # by ControllerHydrator since model references are controller-specific.
       class ModelReferenceListener < BaseListener
-        attr_reader :constant_references, :require_keys, :ivar_models
+        attr_reader :constant_references, :require_keys
 
         def initialize
           super
           @constant_references = []
           @require_keys = []
-          @ivar_models = {}
         end
 
         # Detect: Post.find, Post.where, Post.new, Post.create, etc.
@@ -26,11 +26,6 @@ module RailsAiContext
         def on_call_node_enter(node)
           extract_constant_receiver(node)
           extract_params_require(node)
-        end
-
-        # Detect: @post = Post.new(...), @post = Post.find(...)
-        def on_instance_variable_write_node_enter(node)
-          extract_ivar_model(node)
         end
 
         def results
@@ -41,9 +36,6 @@ module RailsAiContext
 
           # params.require(:post) → "Post"
           @require_keys.each { |key| model_names << key.to_s.classify }
-
-          # @post = Post.new → "Post"
-          @ivar_models.each_value { |name| model_names << name }
 
           model_names.reject { |n| framework_constant?(n) }.sort
         end
@@ -73,20 +65,6 @@ module RailsAiContext
           when Prism::SymbolNode then @require_keys << arg.unescaped
           when Prism::StringNode then @require_keys << arg.unescaped
           end
-        end
-
-        def extract_ivar_model(node)
-          value = node.value
-          return unless value.is_a?(Prism::CallNode)
-
-          receiver = value.receiver
-          name = case receiver
-          when Prism::ConstantReadNode then receiver.name.to_s
-          when Prism::ConstantPathNode then constant_path_string(receiver)
-          end
-          return unless name
-
-          @ivar_models[node.name.to_s] = name
         end
 
         FRAMEWORK_CONSTANTS = %w[

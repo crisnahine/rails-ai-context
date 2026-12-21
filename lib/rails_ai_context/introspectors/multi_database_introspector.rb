@@ -42,10 +42,9 @@ module RailsAiContext
       end
 
       # Every app database; one the running environment does not configure names where it is configured.
+      # A list that cannot be read raises, so the section is an error and a warning rather than no databases.
       def discover_databases
         RailsAiContext::AppDatabases.for(root).map { |db| database_entry(db) }
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "discover_databases")
       end
 
       # Adapters in the example database files of an app that commits none, read by line since
@@ -62,12 +61,10 @@ module RailsAiContext
       end
 
       def detect_sharding
-        database_yml = File.join(root, "config/database.yml")
-        return nil unless File.exist?(database_yml)
+        return nil unless File.exist?(File.join(root, "config/database.yml"))
 
-        content = RailsAiContext::SafeFile.read(database_yml)
-        return nil unless content&.match?(/shard/i)
-
+        # A shard database or a model's connects_to shards says the app shards; the word in a comment
+        # or a shard_count setting does not.
         result = { detected: true }
         shard_names = shard_database_names
         result[:shard_names] = shard_names if shard_names.any?
@@ -86,7 +83,7 @@ module RailsAiContext
           break
         end
 
-        result
+        result if result.size > 1
       rescue => e
         RailsAiContext.debug_fail(e, nil, label: "detect_sharding")
       end

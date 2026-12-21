@@ -19,8 +19,12 @@ RSpec.describe "constant path to string" do
     RailsAiContext::Introspectors::Listeners::ClassDefinitionListener.allocate.send(:superclass_name, node)
   end
 
+  def declared_constant(node)
+    RailsAiContext::Introspectors::DeclaredConstant.send(:superclass_name, node)
+  end
+
   def every_form(node)
-    [ base_listener(node), class_definition(node) ]
+    [ base_listener(node), class_definition(node), declared_constant(node) ]
   end
 
   {

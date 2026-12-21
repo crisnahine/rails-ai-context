@@ -18,6 +18,15 @@ module RailsAiContext
       once(:without_comments, text, cache) { blank_ranges(text, comment_ranges(parse(text, cache), text)) }
     end
 
+    # The same with one space per blanked byte, so Prism's byte offsets into the source slice this text
+    # at the same code; character offsets after a multibyte comment no longer hold.
+    def without_comments_bytes(source)
+      text = source.to_s
+      return text unless text.include?("#") || text.include?("=begin") || text.include?("__END__")
+
+      once(:without_comments_bytes, text, true) { blank_ranges(text, comment_ranges(parse(text, true), text), per_byte: true) }
+    end
+
     # Also string, heredoc, backtick and regex bodies; their delimiters, any
     # `#{}` code inside them and symbols stay.
     def code_only(source, cache: true)
@@ -48,8 +57,9 @@ module RailsAiContext
     end
     private_class_method :comment_ranges
 
-    # Prism's offsets count bytes; each blanked character becomes one space, so character offsets hold too.
-    def blank_ranges(text, ranges)
+    # Prism's offsets count bytes; each blanked character becomes one space, so character offsets hold too,
+    # or with per_byte each blanked byte, so byte offsets hold.
+    def blank_ranges(text, ranges, per_byte: false)
       return text if ranges.empty?
 
       bytes = text.b
@@ -60,7 +70,9 @@ module RailsAiContext
 
         from = [ range.begin, last ].max
         out << bytes.byteslice(last...from)
-        out << bytes.byteslice(from...range.end).force_encoding(text.encoding).scrub(" ").tr("^\n", " ").b
+        blanked = bytes.byteslice(from...range.end)
+        blanked = blanked.force_encoding(text.encoding).scrub(" ") unless per_byte
+        out << blanked.tr("^\n", " ").b
         last = range.end
       end
       out << bytes.byteslice(last..).to_s

@@ -97,10 +97,6 @@ module RailsAiContext
       @reason = CLI::Refusal.utf8(e.message)
     end
 
-    def gone?
-      @lock.synchronize { !@reason.nil? }
-    end
-
     # Runs once the child has stopped, with what it said last; at once where it has.
     def on_exit(&block)
       reason = @lock.synchronize do

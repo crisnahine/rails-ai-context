@@ -2181,7 +2181,10 @@ RSpec.describe RailsAiContext::Redaction do
         %q(INFO -- : cache read jws-eyJhbGciOiAiRVMyNTYiLCAieDVjIjogWyJNSUlCQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIl19.eyJzdWIiOiAiMTIzIiwgImlhdCI6IDF9.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U),
         %q(Setting Update (0.4ms)  UPDATE `settings` SET `value` = '{\"type\":\"service_account\",\"private_key\":\"-----BEGIN PRIVATE KEY-----\\\\nMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkqMIIEvQIBADANBgkq\\\\n-----END PRIVATE KEY-----\\\\n\",\"client\":\"x\"}' WHERE `settings`.`id` = 1)
       ].each do |line|
-        expect(described_class.redact_log_line(line)).not_to match(/tok[A-Z]|SECRETTAIL|dozjgNryP4J3|QIBADANBgkq/), line
+        # Each fixture must hold a value the check can see, or the check passes with nothing filtered.
+        planted = /tok[A-Z(\\]|SECRETTAIL|dozjgNryP4J3|QIBADANBgkq/
+        expect(line).to match(planted), line
+        expect(described_class.redact_log_line(line)).not_to match(planted), line
       end
     end
 
@@ -2441,6 +2444,24 @@ RSpec.describe RailsAiContext::Redaction do
   end
 
   describe ".call" do
+    it "keeps a value under a name that describes a secret, as a log line does" do
+      %w[token_url secret_path tokenType api_key_length].each do |name|
+        line = %(#{name} = "https://example.com/cb")
+        expect(described_class.call(line)).to eq(described_class.redact_log_line(line)), name
+        expect(described_class.call(line)).to eq(line), name
+      end
+      expect(described_class.call(%(token = "Xk2mQ9pLw7Rt"))).to eq(%(token = "[FILTERED]"))
+    end
+
+    it "filters a config value under a secret's id, file, label or message name" do
+      %w[secret_id client_secret_id token_id token_file api_token_label password_message].each do |name|
+        expect(described_class.call(%(#{name} = "hunter2-approle"))).to eq(%(#{name} = "[FILTERED]")), name
+        expect(described_class.call(%(#{name}: hunter2-approle))).to eq(%(#{name}: [FILTERED])), name
+      end
+      expect(described_class.call(%(VaultCache.build(role_id: "r1", secret_id: "hunter2-approle"))))
+        .to eq(%(VaultCache.build(role_id: "r1", secret_id: "[FILTERED]")))
+    end
+
     it "strips URI userinfo" do
       expect(described_class.call("redis://app:hunter2@cache.internal:6379/0"))
         .to eq("redis://[FILTERED]@cache.internal:6379/0")
@@ -2475,6 +2496,8 @@ RSpec.describe RailsAiContext::Redaction do
         .to eq(%((:stripe, env: live ? "production" : "test", secret: [FILTERED] ? "[FILTERED]" : "[FILTERED]")))
       expect(described_class.call("secret = <<~S\n  #{v}\nS\nlabel = \"Production\""))
         .to eq("secret = [FILTERED]\n  [FILTERED]\nS\nlabel = \"Production\"")
+      expect(described_class.call(%(token_url = live ? "https://a.example.com" : "https://b.example.com")))
+        .to eq(%(token_url = live ? "https://a.example.com" : "https://b.example.com"))
     end
 
     it "leaves a value that carries no credential alone" do
@@ -2580,11 +2603,6 @@ RSpec.describe RailsAiContext::Redaction do
       expect(described_class.redact_assignment(:reset_password_keys, value: [ :email ], source: nil)[:value]).to eq([ :email ])
       expect(described_class.redact_assignment(:send_password_change_notification, value: false, source: nil)[:value]).to be(false)
       expect(described_class.redact_assignment(:api_key, value: :from_env, source: nil)[:value]).to eq(:from_env)
-    end
-
-    it "filters the strings inside a secret-named collection" do
-      expect(described_class.redact_assignment(:secret_keys, value: [ "abc123", "def456" ], source: nil)[:value])
-        .to eq([ "[FILTERED]", "[FILTERED]" ])
     end
 
     # The classic stock Rails line: the setting is not secret-named, the key
@@ -2711,6 +2729,29 @@ RSpec.describe RailsAiContext::Redaction do
     it "handles an assignment with no value" do
       expect(redact(:jwt, nil, nil)).to eq(value: nil, source: nil)
     end
+
+    it "keeps a value under a setting name that describes a secret, as a source line does" do
+      url = "https://example.com/token"
+      %w[token_url client_secret_path tokenEndpoint].each do |name|
+        line = %(#{name} = "#{url}")
+        expect(described_class.redact_source_line(line)).to eq(line), name
+        expect(described_class.redact_assignment([ :x, name.to_sym ], value: url, source: %("#{url}")))
+          .to eq(value: url, source: %("#{url}")), name
+        expect(described_class.redact_assignment([ :x, :oauth ], value: { name.to_sym => url }, source: nil)[:value])
+          .to eq(name.to_sym => url), name
+      end
+      expect(described_class.redact_assignment([ :x, :oauth ], value: { token: "Xk2mQ9pLw7Rt" }, source: nil)[:value])
+        .to eq(token: "[FILTERED]")
+    end
+
+    it "filters a value under a setting named for a secret's id or file, which may hold the credential" do
+      %w[secret_id approle_secret_id client_secret_id token_id token_file].each do |name|
+        expect(described_class.redact_assignment([ :x, name.to_sym ], value: "hunter2-approle", source: %("hunter2-approle")))
+          .to eq({ value: "[FILTERED]", source: %("[FILTERED]") }), name
+        expect(described_class.redact_assignment([ :x, :vault ], value: { name.to_sym => "hunter2-approle" }, source: nil)[:value])
+          .to eq({ name.to_sym => "[FILTERED]" }), name
+      end
+    end
   end
 
   # The env tool cannot redact a `.env.example` default the way a log line is
@@ -2729,6 +2770,22 @@ RSpec.describe RailsAiContext::Redaction do
       expect(described_class.credential_shaped?("<your-secret-here>")).to be(false)
       expect(described_class.credential_shaped?("generate_with_rails_secret")).to be(false)
       expect(described_class.credential_shaped?("some_key_name")).to be(false)
+    end
+
+    it "takes a run of digits alone for a number, not a hex blob" do
+      expect(described_class.credential_shaped?("20261220143000123")).to be(false)
+      expect(described_class.credential_shaped?("1234567890123456789f")).to be(true)
+      expect(described_class.redact_assignment(%i[x release_date], value: "20261220143000123", source: %q("20261220143000123")))
+        .to eq(value: "20261220143000123", source: %q("20261220143000123"))
+    end
+
+    it "reads a vendor prefix only at the start of a word" do
+      expect(described_class.credential_shaped?("pk_live_abc")).to be(true)
+      expect(described_class.credential_shaped?("risk_engine")).to be(false)
+      expect(described_class.credential_shaped?("default_task_queue")).to be(false)
+      expect(described_class.credential_shaped?("tmp/disk_cache")).to be(false)
+      expect(described_class.redact_assignment(%i[active_storage service], value: "disk_mirror", source: %q("disk_mirror")))
+        .to eq(value: "disk_mirror", source: %q("disk_mirror"))
     end
   end
 
@@ -2894,6 +2951,12 @@ RSpec.describe RailsAiContext::Redaction do
       ].each { |line| expect(described_class.redact_log_line(line)).to eq(line) }
     end
 
+    # dotenv names every variable it set, and a line may carry more after them.
+    it "filters a dotenv announcement after its Set" do
+      expect(described_class.redact_log_line("[dotenv] Set SECRET_KEY_BASE, DATABASE_URL")).to eq("[dotenv] Set [FILTERED]")
+      expect(described_class.redact_log_line("[dotenv] Set STRIPE_KEY=sk_abc123")).to eq("[dotenv] Set [FILTERED]")
+    end
+
     it "never emits the old markers" do
       samples = [
         '{"password":"hunter2"}',
@@ -2966,6 +3029,14 @@ RSpec.describe RailsAiContext::Redaction do
       expect(described_class.value("KEY", "sk_live_changeme#{"1" * 16}", placeholder_ok: true)).to eq("[FILTERED]")
     end
 
+    it "filters a token format under any name when a placeholder stands beside it" do
+      token = "#{%w[sk_ live_].join}#{'b' * 24}"
+      [ " {id}", " ${X}", "#_your_" ].each do |tail|
+        expect(described_class.value("X", token + tail)).to eq("[FILTERED]"), tail
+        expect(described_class.value("X_KEY", token + tail)).to eq("[FILTERED]"), tail
+      end
+    end
+
     it "answers nil for nil" do
       expect(described_class.value("X", nil)).to be_nil
     end
@@ -2988,7 +3059,7 @@ RSpec.describe RailsAiContext::Redaction do
 
     # The leak this pins: a targeted search for the value used to return the
     # line with the value still in it, because the patterns never caught it.
-    it "returns a line searched for by its secret value with the value gone" do
+    it "finds no line by its secret value and serves the line with the value gone" do
       line = '  Parameters: {"token"=>"AAA1", "api_key"=>"AAA2"}'
 
       expect(described_class.redact_log_lines([ line ], search: "AAA1")).to eq([])

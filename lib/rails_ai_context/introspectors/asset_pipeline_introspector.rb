@@ -29,9 +29,8 @@ module RailsAiContext
       }.freeze
 
       def self.css_framework(root)
+        # Without a lockfile the gems are unknown, and package.json still answers.
         lock = RailsAiContext::GemLock.for(root.to_s)
-        return nil if lock.missing?
-
         has = ->(package) { RailsAiContext::PackageJson.present?(root, package) }
         return "tailwindcss" if lock.present?("tailwindcss-rails") || has.("tailwindcss")
         return "bootstrap" if lock.present?("bootstrap") || has.("bootstrap")
@@ -56,10 +55,12 @@ module RailsAiContext
 
       private
 
+      # The rule the gems section and rails_get_config read: a sprockets another gem
+      # pulls in, with no sprockets-rails the app loads, is no pipeline.
       def detect_pipeline
-        lock = gem_lock
-        return "propshaft" if lock.present?("propshaft")
-        return "sprockets" if lock.present?("sprockets")
+        gems = GemIntrospector.new(app)
+        return "propshaft" if gems.uses?("propshaft")
+        return "sprockets" if gems.uses?("sprockets-rails") || gems.uses?("sprockets")
         "none"
       end
 
@@ -79,10 +80,6 @@ module RailsAiContext
         manifests << "package.json" if File.exist?(File.join(root, "package.json"))
         manifests << "importmap.rb" if File.exist?(File.join(root, "config/importmap.rb"))
         manifests
-      end
-
-      def gem_lock
-        RailsAiContext::GemLock.for(root)
       end
     end
   end

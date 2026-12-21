@@ -284,8 +284,8 @@ module RailsAiContext
         require_gem_without_app!
         RailsAiContext.tier = :static
         RailsAiContext.doctor_command = doctor if doctor
-        # Every tool response carries this in its footer, so an absolute path in a boot error goes root-relative.
-        RailsAiContext.static_reason = RailsAiContext::PortablePath.relativize_text(reason, root)
+        # Every tool response carries this in its footer, so a path in a boot error carries no home or gem prefix.
+        RailsAiContext.static_reason = RailsAiContext::PortablePath.portable_text(reason, root)
         RailsAiContext.static_kind = kind
         # No initializer runs here, so the settings one writes are read from its source.
         settings = UnbootedSettings.read(root)
@@ -341,13 +341,6 @@ module RailsAiContext
         end
         pre_boot_specs.each { |name, spec| Gem.loaded_specs[name] ||= spec }
         warn_unsupported_app_versions(pre_boot_specs, messages)
-
-        missing = pre_boot_specs.keys.reject { |name| Gem.loaded_specs.key?(name) }
-        return if missing.none? || ENV["BUNDLE_BIN_PATH"]
-
-        messages << "[rails-ai-context] WARNING: standalone CLI could not restore gemspec(s): #{missing.join(', ')}."
-        messages << "[rails-ai-context]   Tool calls may crash with `undefined method 'full_gem_path' for nil`."
-        messages << "[rails-ai-context]   Try `gem install rails-ai-context` to ensure all transitive deps are installed."
       end
       private_class_method :restore_standalone_environment!
 

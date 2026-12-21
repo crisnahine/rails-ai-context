@@ -21,6 +21,19 @@ module RailsAiContext
         app.root.to_s
       end
 
+      # Whether the app loads a Rails framework, by its gem name ("actionmailbox") and the
+      # constant it defines. Booted, the constant answers. Without a boot this process never
+      # loaded the app's frameworks, so the constant says nothing about the app; the lockfile
+      # and config/application.rb do, the same way GemIntrospector reads them.
+      def framework_loaded?(gem_name, constant)
+        return Object.const_defined?(constant) if booted?
+
+        lock = GemLock.for(root)
+        return true if lock.direct?(gem_name)
+
+        (lock.missing? || lock.present?(gem_name) || lock.present?("rails")) && AppKind.loads_framework?(root, gem_name)
+      end
+
       # The model files model_details lists, read; in either tier.
       def model_sources(skip_concerns: true, &block)
         SourceScan.each(root, kind: :models, skip_concerns: skip_concerns, base_model: model_base_check, &block)
@@ -28,6 +41,19 @@ module RailsAiContext
 
       def model_classes
         SourceScan.classes(root, kind: :models, base_model: model_base_check)
+      end
+
+      # Each model file once, with the classes it declares: the one it is named for, then each
+      # other class with a superclass, which eager loading loads too.
+      def model_file_classes
+        files = model_classes.to_a
+        seen = files.to_set(&:first)
+        files.map do |name, record|
+          others = DeclaredConstant.declarations(record.source, all: true).filter_map do |declaration|
+            declaration.name if declaration.superclass && seen.add?(declaration.name)
+          end
+          [ record, [ name, *others ] ]
+        end
       end
 
       # Booted, a superclass the scan does not know may still be a record base a gem or initializer defines.

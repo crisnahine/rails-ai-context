@@ -133,7 +133,7 @@ module RailsAiContext
       QUE_ENTRY_POINTS = %w[run].freeze
 
       # `perform`, or `execute` where a base class owns perform and calls it; a Que job passes `run`.
-      # ponytail: those names only; another base's entry point reads as no signature.
+      # shortcut: those names only; another base's entry point reads as no signature.
       def entry_point(methods, names: ENTRY_POINTS)
         instance = methods.select { |m| m[:scope] == :instance }
         names.lazy.filter_map { |name| instance.find { |m| m[:name] == name } }.first
@@ -213,9 +213,10 @@ module RailsAiContext
         { code: body.join("\n"), start_line: start_idx + 1, end_line: end_idx + 1 }
       end
 
-      # What an action body assigns and what it renders. One owner for the
-      # question, so a tool answers it from the source rather than from
-      # another tool's rendered prose.
+      # What an action body assigns and what its json/xml render consumes. One
+      # owner for the question, so a tool answers it from the source rather than
+      # from another tool's rendered prose. Which template an action renders is
+      # GetContext.rendered_with_formats, which reads the format block too.
       #
       # Only an assignment's target counts: `@post =` and each of `@a, @b = x`, never `@post.title =`.
       # A caller that already parsed the snippet passes its `tree`.
@@ -227,12 +228,6 @@ module RailsAiContext
             node.name.to_s.delete_prefix("@")
           end
         end.uniq
-      end
-
-      # A template the action renders instead of its own, `create` falling
-      # back to `:new` being the case that matters.
-      def rendered_templates(action_source)
-        action_source.to_s.scan(/render\s+:(\w+)/).flatten.uniq
       end
 
       # An ivar a `render json:`/`render xml:` response consumes. There is no

@@ -81,6 +81,28 @@ RSpec.describe RailsAiContext::PathResolver do
       RailsAiContext.configuration.excluded_paths = RailsAiContext::Configuration.new.excluded_paths
     end
 
+    # railties 7.1.2 added config.all_autoload_paths; up to 7.1.1, config.autoload_paths starts as the paths.add roots.
+    it "puts a paths.add root first up to Rails 7.1.1 and after config.autoload_paths from 7.1.2" do
+      roots = lambda do |rails|
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p([ File.join(dir, "config"), File.join(dir, "extras"), File.join(dir, "lib_static") ])
+          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (#{rails})\n\nDEPENDENCIES\n  rails\n")
+          File.write(File.join(dir, "config/application.rb"), <<~RUBY)
+            module Shop
+              class Application < Rails::Application
+                config.paths.add "extras", autoload: true
+                config.autoload_paths << "\#{root}/lib_static"
+              end
+            end
+          RUBY
+          described_class.declared_roots(dir).map { |path| File.basename(path) }
+        end
+      end
+
+      expect(roots.("7.1.1")).to eq(%w[extras lib_static])
+      expect(roots.("7.1.2")).to eq(%w[lib_static extras])
+    end
+
     it "takes a root declared before its folder exists once the folder is made, still inside the app" do
       mkdirs("app/models")
       declare('config.autoload_paths << "#{root}/lib_more"', 'config.autoload_paths << "#{root}/../outside"')
@@ -389,46 +411,77 @@ RSpec.describe RailsAiContext::PathResolver do
 
       expect(described_class.file_for_constant(@root, "Rack::Cors")).to be_nil
     end
+
+    it "resolves a namespaced name only to a file that declares it" do
+      FileUtils.mkdir_p(File.join(@root, "app/models/billing"))
+      File.write(File.join(@root, "app/models/billing/invoice.rb"), "class Invoice\nend\n")
+      File.write(File.join(@root, "app/models/billing/refund.rb"), "module Billing\n  class Refund\n  end\nend\n")
+
+      expect(described_class.file_for_constant(@root, "Billing::Invoice")).to be_nil
+      expect(described_class.file_for_constant(@root, "Billing::Refund")).to eq(File.join(@root, "app/models/billing/refund.rb"))
+    end
+
+    it "expands a literal Dir glob in an autoload path to the folders it matches" do
+      FileUtils.mkdir_p(File.join(@root, "config"))
+      FileUtils.mkdir_p(File.join(@root, "app/models/billing"))
+      File.write(File.join(@root, "app/models/billing/invoice.rb"), "class Invoice\nend\n")
+      File.write(File.join(@root, "app/models/billing/readme.md"), "x")
+      application = ->(line) { "module Shop\n  class Application < Rails::Application\n    #{line}\n  end\nend\n" }
+      invoice = File.join(@root, "app/models/billing/invoice.rb")
+
+      [ 'config.autoload_paths += Dir["#{config.root}/app/models/**/"]', "config.autoload_paths += Dir.glob(Rails.root.join('app', 'models', '{**}'))",
+        'config.autoload_paths += Dir["app/models/*/"]' ].each do |line|
+        File.write(File.join(@root, "config/application.rb"), application.call(line))
+        described_class.clear_code_roots
+        expect(described_class.file_for_constant(@root, "Invoice")).to eq(invoice), line
+        expect(described_class.autoload_roots(@root).map { |dir| dir.delete_prefix("#{@root}/") }).to include("app/models/billing"), line
+      end
+      File.write(File.join(@root, "config/application.rb"), application.call("config.autoload_paths += Dir[ENV['ROOTS']]"))
+      described_class.clear_code_roots
+      expect(described_class.file_for_constant(@root, "Invoice")).to be_nil
+    end
   end
 
-  it "returns only the conventional dir for a stock app" do
-    mkdirs("app/models")
-    expect(described_class.model_dirs(@root)).to eq([ File.join(@root, "app/models") ])
-  end
+  describe ".model_dirs" do
+    it "returns only the conventional dir for a stock app" do
+      mkdirs("app/models")
+      expect(described_class.model_dirs(@root)).to eq([ File.join(@root, "app/models") ])
+    end
 
-  it "includes packs and engines dirs, conventional first, packs before engines, each sorted" do
-    mkdirs("app/models",
-           "packs/billing/app/models", "packs/admin/app/models",
-           "engines/store/app/models")
-    expect(described_class.model_dirs(@root)).to eq([
-      File.join(@root, "app/models"),
-      File.join(@root, "packs/admin/app/models"),
-      File.join(@root, "packs/billing/app/models"),
-      File.join(@root, "engines/store/app/models")
-    ])
-  end
+    it "includes packs and engines dirs, conventional first, packs before engines, each sorted" do
+      mkdirs("app/models",
+             "packs/billing/app/models", "packs/admin/app/models",
+             "engines/store/app/models")
+      expect(described_class.model_dirs(@root)).to eq([
+        File.join(@root, "app/models"),
+        File.join(@root, "packs/admin/app/models"),
+        File.join(@root, "packs/billing/app/models"),
+        File.join(@root, "engines/store/app/models")
+      ])
+    end
 
-  it "includes configured extra_app_paths" do
-    mkdirs("app/models", "src/app/models")
-    RailsAiContext.configuration.extra_app_paths = [ "src" ]
-    expect(described_class.model_dirs(@root)).to include(File.join(@root, "src/app/models"))
-  end
+    it "includes configured extra_app_paths" do
+      mkdirs("app/models", "src/app/models")
+      RailsAiContext.configuration.extra_app_paths = [ "src" ]
+      expect(described_class.model_dirs(@root)).to include(File.join(@root, "src/app/models"))
+    end
 
-  it "omits directories that do not exist" do
-    mkdirs("packs/billing/app/models")
-    RailsAiContext.configuration.extra_app_paths = [ "nope" ]
-    expect(described_class.model_dirs(@root)).to eq([ File.join(@root, "packs/billing/app/models") ])
-  end
+    it "omits directories that do not exist" do
+      mkdirs("packs/billing/app/models")
+      RailsAiContext.configuration.extra_app_paths = [ "nope" ]
+      expect(described_class.model_dirs(@root)).to eq([ File.join(@root, "packs/billing/app/models") ])
+    end
 
-  it "resolves controllers and views the same way" do
-    mkdirs("app/controllers", "packs/billing/app/views")
-    expect(described_class.controller_dirs(@root)).to eq([ File.join(@root, "app/controllers") ])
-    expect(described_class.view_dirs(@root)).to eq([ File.join(@root, "packs/billing/app/views") ])
-  end
+    it "resolves controllers and views the same way" do
+      mkdirs("app/controllers", "packs/billing/app/views")
+      expect(described_class.controller_dirs(@root)).to eq([ File.join(@root, "app/controllers") ])
+      expect(described_class.view_dirs(@root)).to eq([ File.join(@root, "packs/billing/app/views") ])
+    end
 
-  it "accepts a Pathname root" do
-    mkdirs("app/models")
-    expect(described_class.model_dirs(Pathname.new(@root))).to eq([ File.join(@root, "app/models") ])
+    it "accepts a Pathname root" do
+      mkdirs("app/models")
+      expect(described_class.model_dirs(Pathname.new(@root))).to eq([ File.join(@root, "app/models") ])
+    end
   end
 
   describe "in-repo code roots" do
@@ -551,11 +604,17 @@ RSpec.describe RailsAiContext::PathResolver do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "gems", "broadcast_policy", "lib"))
         File.write(File.join(dir, "gems", "broadcast_policy", "broadcast_policy.gemspec"), "")
-        lock = "PATH\n  remote: gems\n  specs:\n    broadcast_policy (1.0)\n\nPATH\n  remote: ../outside\n  specs:\n"
+        # A real path gem outside the repo, so only the containment check can drop it.
+        outside = File.join(File.dirname(dir), "pa-gem-outside-#{File.basename(dir)}")
+        FileUtils.mkdir_p(File.join(outside, "lib"))
+        File.write(File.join(outside, "outside.gemspec"), "")
+        lock = "PATH\n  remote: gems\n  specs:\n    broadcast_policy (1.0)\n\nPATH\n  remote: ../#{File.basename(outside)}\n  specs:\n"
         File.binwrite(File.join(dir, "Gemfile.lock"), lock.gsub("\n", "\r\n"))
         described_class.clear_code_roots
 
         expect(described_class.path_gem_libs(dir)).to eq([ File.join(dir, "gems", "broadcast_policy", "lib") ])
+      ensure
+        FileUtils.rm_rf(outside) if outside
       end
     end
 
@@ -576,11 +635,11 @@ RSpec.describe RailsAiContext::PathResolver do
     it "finds the namespace's constants under it, and reads nothing outside the app" do
       FileUtils.mkdir_p([ File.join(@root, "app/components"), File.join(@root, "config/initializers") ])
       File.write(File.join(@root, "app/components/base.rb"), "class Components::Base < Phlex::HTML\nend\n")
+      outside = File.join(File.dirname(@root), "pa-ns-outside-#{File.basename(@root)}")
+      FileUtils.mkdir_p(outside)
       File.write(File.join(@root, "config/initializers/phlex.rb"),
                  "Rails.autoloaders.main.push_dir(Rails.root.join(\"app/components\"), namespace: Components)\n" \
-                 "Rails.autoloaders.main.push_dir(Rails.root.join(\"../outside\"), namespace: ::Outside)\n")
-      outside = File.join(File.dirname(@root), "outside")
-      FileUtils.mkdir_p(outside)
+                 "Rails.autoloaders.main.push_dir(Rails.root.join(\"../#{File.basename(outside)}\"), namespace: ::Outside)\n")
 
       expect(described_class.file_for_constant(@root, "Components::Base")).to eq(File.join(@root, "app/components/base.rb"))
       expect(described_class.namespaced_roots(@root)).to eq([ [ File.join(@root, "app/components"), "Components" ] ])
@@ -602,40 +661,14 @@ RSpec.describe RailsAiContext::PathResolver do
       expect(found).to eq(File.join(@root, "app/components/json_ld/card.rb"))
     end
 
-    it "skips an initializer whose bytes are not UTF-8" do
-      FileUtils.mkdir_p(File.join(@root, "config/initializers"))
+    it "skips an initializer whose bytes are not UTF-8 and still reads the others" do
+      FileUtils.mkdir_p([ File.join(@root, "app/components"), File.join(@root, "config/initializers") ])
+      File.write(File.join(@root, "app/components/base.rb"), "class Components::Base < Phlex::HTML\nend\n")
       File.binwrite(File.join(@root, "config/initializers/broken.rb"), "push_dir(\xFF\xFE \n".b)
+      File.write(File.join(@root, "config/initializers/phlex.rb"),
+                 "Rails.autoloaders.main.push_dir(Rails.root.join(\"app/components\"), namespace: Components)\n")
 
-      expect(described_class.file_for_constant(@root, "Components::Base")).to be_nil
-    end
-
-    it "resolves a namespaced name only to a file that declares it" do
-      FileUtils.mkdir_p(File.join(@root, "app/models/billing"))
-      File.write(File.join(@root, "app/models/billing/invoice.rb"), "class Invoice\nend\n")
-      File.write(File.join(@root, "app/models/billing/refund.rb"), "module Billing\n  class Refund\n  end\nend\n")
-
-      expect(described_class.file_for_constant(@root, "Billing::Invoice")).to be_nil
-      expect(described_class.file_for_constant(@root, "Billing::Refund")).to eq(File.join(@root, "app/models/billing/refund.rb"))
-    end
-
-    it "expands a literal Dir glob in an autoload path to the folders it matches" do
-      FileUtils.mkdir_p(File.join(@root, "config"))
-      FileUtils.mkdir_p(File.join(@root, "app/models/billing"))
-      File.write(File.join(@root, "app/models/billing/invoice.rb"), "class Invoice\nend\n")
-      File.write(File.join(@root, "app/models/billing/readme.md"), "x")
-      application = ->(line) { "module Shop\n  class Application < Rails::Application\n    #{line}\n  end\nend\n" }
-      invoice = File.join(@root, "app/models/billing/invoice.rb")
-
-      [ 'config.autoload_paths += Dir["#{config.root}/app/models/**/"]', "config.autoload_paths += Dir.glob(Rails.root.join('app', 'models', '{**}'))",
-        'config.autoload_paths += Dir["app/models/*/"]' ].each do |line|
-        File.write(File.join(@root, "config/application.rb"), application.call(line))
-        described_class.clear_code_roots
-        expect(described_class.file_for_constant(@root, "Invoice")).to eq(invoice), line
-        expect(described_class.autoload_roots(@root).map { |dir| dir.delete_prefix("#{@root}/") }).to include("app/models/billing"), line
-      end
-      File.write(File.join(@root, "config/application.rb"), application.call("config.autoload_paths += Dir[ENV['ROOTS']]"))
-      described_class.clear_code_roots
-      expect(described_class.file_for_constant(@root, "Invoice")).to be_nil
+      expect(described_class.file_for_constant(@root, "Components::Base")).to eq(File.join(@root, "app/components/base.rb"))
     end
   end
 end

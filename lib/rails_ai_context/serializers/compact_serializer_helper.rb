@@ -110,7 +110,7 @@ module RailsAiContext
         lines << "- Run the tests after changes"
 
         stimulus = Payload.section(context, :stimulus)
-        if Payload.stimulus_controllers(context).any? || stimulus&.dig(:total_controllers)&.positive?
+        if Payload.stimulus_controllers(context).any?
           lines << if stimulus&.dig(:auto_registers)
             "- Stimulus controllers auto-register - no manual import in controllers/index.js needed"
           else

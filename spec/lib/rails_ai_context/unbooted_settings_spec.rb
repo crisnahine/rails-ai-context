@@ -86,6 +86,39 @@ RSpec.describe RailsAiContext::UnbootedSettings do
       "an `and return` on the environment" => [ "ENV[\"A\"] or return\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
       "a `next` on the environment in the block" => [ "RailsAiContext.configure do |config|\n  next unless ENV[\"A\"]\n  config.KEY = VALUE\nend\n", :conditional ],
       "a return before a write that precedes it" => [ "RailsAiContext.configure { |c| c.KEY = VALUE }\nreturn unless ENV[\"A\"]\n", :read ],
+      "a return under a `case` branch" => [ "case ENV[\"A\"]\nwhen \"1\" then return\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a return under a `case` else" => [ "case ENV[\"A\"]\nwhen \"1\" then nil\nelse return\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a `case`/`in` with no else, which raises on no match" => [ "case ENV[\"A\"]\nin String then nil\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n",
+                                                              :conditional ],
+      "a `case`/`in` with an else" => [ "case ENV[\"A\"]\nin String then nil\nelse nil\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :read ],
+      "a return in a `begin`" => [ "begin\n  return if ENV[\"A\"]\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a return in a `rescue`" => [ "begin\n  require \"lean\"\nrescue LoadError\n  return\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n",
+                                   :conditional ],
+      "a return under an `elsif`" => [ "if ENV[\"A\"]\n  nil\nelsif ENV[\"B\"]\n  return\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a return under a nested `if`" => [ "if ENV[\"A\"]\n  return if ENV[\"B\"]\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a raise with parentheses on the environment" => [ "raise(\"no\") unless ENV[\"A\"]\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a raise its own `rescue` catches" => [ "begin\n  raise \"no\" unless ENV[\"A\"]\nrescue => e\n  warn e.message\nend\n" \
+                                              "RailsAiContext.configure { |c| c.KEY = VALUE }\n", :read ],
+      "a raise of a class its own `rescue` list catches" => [ "begin\n  fail(KeyError.new(\"no\")) unless ENV[\"A\"]\n" \
+                                                              "rescue ArgumentError, ::IndexError\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :read ],
+      "an exit a `rescue Exception` catches" => [ "begin\n  exit unless ENV[\"A\"]\nrescue Exception\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n",
+                                                  :read ],
+      "a raise a `rescue` modifier catches" => [ "(raise \"no\" unless ENV[\"A\"]) rescue nil\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :read ],
+      "a raise an outer `rescue` catches" => [ "begin\n  begin\n    raise ArgumentError unless ENV[\"A\"]\n  ensure\n    nil\n  end\nrescue\nend\n" \
+                                               "RailsAiContext.configure { |c| c.KEY = VALUE }\n", :read ],
+      "a raise its `rescue` does not catch" => [ "begin\n  raise \"no\" unless ENV[\"A\"]\nrescue ArgumentError\nend\n" \
+                                                 "RailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a raise of a class the reader cannot place" => [ "begin\n  raise Shop::Missing unless ENV[\"A\"]\nrescue => e\nend\n" \
+                                                        "RailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a bare raise" => [ "begin\n  raise unless ENV[\"A\"]\nrescue => e\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "an exit a `rescue` of StandardError leaves" => [ "begin\n  exit unless ENV[\"A\"]\nrescue => e\nend\n" \
+                                                        "RailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a raise the `rescue` raises again" => [ "begin\n  raise \"no\" unless ENV[\"A\"]\nrescue => e\n  raise e\nend\n" \
+                                               "RailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a raise in the `else` after a `rescue`" => [ "begin\n  nil\nrescue\n  nil\nelse\n  raise \"no\" unless ENV[\"A\"]\nend\n" \
+                                                    "RailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a return in a loop" => [ "while ENV[\"A\"]\n  return\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :conditional ],
+      "a break that leaves only its loop" => [ "while ENV[\"A\"]\n  break\nend\nRailsAiContext.configure { |c| c.KEY = VALUE }\n", :read ],
       "an object that is not the configuration" => [ "require \"ostruct\"\nsettings = OpenStruct.new\nsettings.KEY = VALUE\n", :none ],
       "a proc's own param" => [ "apply = proc { |c| c.KEY = VALUE }\n", :none ],
       "an `if` on the environment" => [ "RailsAiContext.configure do |config|\n  if Rails.env.test?\n    config.KEY = VALUE\n  end\nend\n", :conditional ],
@@ -143,6 +176,12 @@ RSpec.describe RailsAiContext::UnbootedSettings do
     expect(settings.tool_mode).to eq(:cli)
     expect(settings.ai_tools).to eq(%i[codex claude])
     expect(settings.config.anti_hallucination_rules).to be(false)
+  end
+
+  it "reports each write with the value #read takes from it" do
+    source = configure("  config.ai_tools = %i[claude]\n  config.tool_mode = \"c\\tli\"")
+
+    expect(described_class.writes(source).sort_by(&:first).map(&:last)).to eq([ %i[claude], "c\tli" ])
   end
 
   # A failed boot leaves the static tier this reader's configuration, so each key a literal sets must reach it.
@@ -406,6 +445,24 @@ RSpec.describe RailsAiContext::UnbootedSettings do
     expect(read.config.excluded_models).to eq(%w[other])
   end
 
+  # Ruby keeps the low byte of an octal escape past \\377 and refuses a surrogate or out-of-range codepoint.
+  it "reads an octal escape past one byte as Ruby does, and a codepoint Ruby refuses as no parse" do
+    source = configure("  config.tool_mode = :mcp\n  config.excluded_models = [\"a\\777b\", \"\\400\"]")
+    write("config/initializers/rails_ai_context.rb", source)
+
+    expect(described_class.writes(source).sort_by(&:first).map(&:last)).to eq([ "mcp", [ "a\xFFb", "\x00" ] ])
+    expect(read.config.excluded_models).to eq([ "a\xFFb", "\x00" ])
+
+    write(".rails-ai-context.yml", "tool_mode: cli\n")
+    [ '"\\uD800"', '"\\u{D800}"', '"\\u{110000}"' ].each do |literal|
+      source = configure("  config.tool_mode = :mcp\n  config.server_name = #{literal}")
+      write("config/initializers/rails_ai_context.rb", source)
+
+      expect(described_class.writes(source)).to be_nil, literal
+      expect(read.tool_mode).to eq(:cli), literal
+    end
+  end
+
   it "reads a %W and a %I list, escapes undone, and refuses one that interpolates" do
     write("config/initializers/rails_ai_context.rb", configure("  config.excluded_models = %W[AdminUser Audit\\tLog A\\ B]\n  config.ai_tools = %I[claude cursor]"))
     settings = read
@@ -513,6 +570,19 @@ RSpec.describe RailsAiContext::UnbootedSettings do
     expect(out.lines.map(&:chomp)).to eq([ "[[:claude], :cli, nil]", "nil" ])
   end
 
+  it "answers the selection standalone when the initializer edits a list in place" do
+    write("config/initializers/rails_ai_context.rb", configure("  config.ai_tools = %i[claude]\n  config.excluded_models << \"AdminUser\""))
+    lib = File.expand_path("../../../lib", __dir__)
+    script = <<~RUBY
+      require_relative #{File.join(lib, 'rails_ai_context/unbooted_settings').inspect}
+      p RailsAiContext::UnbootedSettings.read(ARGV[0]).ai_tools
+    RUBY
+    out, status = Open3.capture2e(RbConfig.ruby, "-e", script, @root)
+
+    expect(status).to be_success, out
+    expect(out.chomp).to eq("[:claude]")
+  end
+
   it "says what keeps a literal unread: the condition, the later block, or a value computed at boot" do
     write("config/initializers/a.rb", configure("  config.tool_mode = :cli if ENV[\"X\"]\n  later = proc { config.server_name = \"x\" }\n" \
                                                 "  config.cache_ttl = ENV.fetch(\"TTL\")"))
@@ -531,7 +601,7 @@ RSpec.describe RailsAiContext::UnbootedSettings do
     reasons = read.refusals.to_h { |refusal| [ refusal.key, refusal.reason ] }
 
     expect(reasons[:hydration_max_hints]).to eq("hydration_max_hints must be zero or more (got -1)")
-    expect(reasons[:live_reload_debounce].to_s).not_to include("computed")
+    expect(reasons[:live_reload_debounce]).to eq("live_reload_debounce must be a number of seconds (got -0.5)")
   end
 
   it "keeps a name that is no AI tool, as the boot does" do

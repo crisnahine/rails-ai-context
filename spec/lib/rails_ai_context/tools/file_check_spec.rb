@@ -24,7 +24,8 @@ RSpec.describe "a server's check of the app's files at each call" do
   after { FileUtils.remove_entry(root) }
 
   it "walks nothing in a process that started no server" do
-    expect(RailsAiContext::Fingerprinter).not_to receive(:watched_dirs)
+    expect(RailsAiContext::Fingerprinter).not_to receive(:watched)
+    expect(RailsAiContext::Fingerprinter).not_to receive(:walks)
 
     base.refresh_if_files_changed!
   end

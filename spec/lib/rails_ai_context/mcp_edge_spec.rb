@@ -244,11 +244,16 @@ RSpec.describe "JSON-RPC error frame ownership" do
     lib_root = File.expand_path("../../../lib", __dir__)
     app_root = File.expand_path("../../../app", __dir__)
     owner = File.join(lib_root, "rails_ai_context", "mcp_edge.rb")
+    # The workspace router and the child proxy run on the stdlib alone, before
+    # the mcp gem or any app loads (ChildServer), so McpEdge is out of their
+    # reach and they spell the code themselves.
+    stdlib_only = %w[child_server.rb workspace_server.rb].map { |name| File.join(lib_root, "rails_ai_context", name) }
 
     offenders = (Dir.glob(File.join(lib_root, "**", "*.rb")) + Dir.glob(File.join(app_root, "**", "*.rb")))
-      .reject { |f| f == owner }
+      .reject { |f| f == owner || stdlib_only.include?(f) }
       .select { |f|
-        File.readlines(f).reject { |l| l.strip.start_with?("#") }.any? { |l| l.include?("-32603") }
+        # In any spelling Ruby reads as the same number: -32603 or -32_603.
+        File.readlines(f).reject { |l| l.strip.start_with?("#") }.any? { |l| l.match?(/-32_?603\b/) }
       }
       .map { |f| f.sub("#{File.dirname(lib_root)}/", "") }
 

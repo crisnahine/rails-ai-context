@@ -71,8 +71,8 @@ module RailsAiContext
     # Counted from the model scan's files, since an engine's .rb files overcount. Nil,
     # not 0, when the models section failed or never ran.
     def in_repo_engines_with_models(ctx)
-      section = ctx.is_a?(Hash) ? ctx[:models] : nil
-      known = section.is_a?(Hash) && !section[:error] && !section[:unavailable]
+      section = section(ctx, :models)
+      known = !section.nil?
       files = known ? section.values.filter_map { |data| data[:file] if data.is_a?(Hash) } : []
       in_repo_engines(ctx).map do |engine|
         prefix = "#{engine[:path]}/"
@@ -311,15 +311,22 @@ module RailsAiContext
       Introspectors::SchemaIntrospector.qualified_table_note(name.to_s)
     end
 
-    # A replay that skipped helper calls cannot say a table does not exist: one those calls create would be missing from it.
+    # A replay that skipped statements (helper calls, revert of another migration, SQL built at run time) cannot say a table does not exist: one those calls create would be missing from it.
     def skipped_calls_note(schema, table)
-      skipped = Array(schema.is_a?(Hash) ? schema[:skipped_calls] : nil)
+      skipped = skipped_calls(schema)
       return if skipped.empty?
 
       shown = skipped.first(5).join(", ")
       shown += ", and #{skipped.size - 5} more" if skipped.size > 5
-      "#{CountPhrase.call(skipped.size, "migration helper call")} #{skipped.size == 1 ? "was" : "were"} not replayed (#{shown}), so a table " \
+      "#{CountPhrase.call(skipped.size, "migration statement")} #{skipped.size == 1 ? "was" : "were"} not replayed (#{shown}), so a table " \
         "#{skipped.size == 1 ? "it creates is" : "they create is"} missing from this schema and '#{table}' may exist."
+    end
+
+    # The statements every replay skipped, the primary's and each secondary database's: the not-found answer lists all their tables.
+    def skipped_calls(schema)
+      return [] unless schema.is_a?(Hash)
+
+      Array(schema[:skipped_calls]) + secondary_databases(schema).flat_map { |_, info| Array(info[:skipped_calls]) }
     end
 
     # Read from the dump: the context names the adapter and keeps "static_parse" under adapter_source.
@@ -328,13 +335,12 @@ module RailsAiContext
     end
 
     def models(ctx)
-      value = ctx.is_a?(Hash) ? ctx[:models] : nil
-      value.is_a?(Hash) && !value[:error] ? value : {}
+      section(ctx, :models) || {}
     end
 
     # Every "key models" list orders here, or two disagree when counts tie. A
     # model ranks by the associations it adds to its listed parent.
-    # ponytail: a child redeclaring a parent's association counts as adding none.
+    # shortcut: a child redeclaring a parent's association counts as adding none.
     def models_by_connection(models)
       models.keys.sort_by do |name|
         data = models[name]
@@ -367,10 +373,7 @@ module RailsAiContext
     # The derivation is the fallback for a model reflection found and no file
     # was recorded for, and it lives here so there is one of it.
     def model_file(ctx, name)
-      models = ctx.is_a?(Hash) ? ctx[:models] : nil
-      carried = models.dig(name.to_s, :file) if models.is_a?(Hash) && !models[:error]
-
-      carried || "app/models/#{name.to_s.underscore}.rb"
+      models(ctx).dig(name.to_s, :file) || "app/models/#{name.to_s.underscore}.rb"
     end
 
     # The model's file below its models root, without the extension: where a test mirrors it.
@@ -390,11 +393,8 @@ module RailsAiContext
     # `OAuthClientConfig` wherever the app registers the acronym, and a checker
     # walking the models directory has only the path to start from.
     def model_for_file(ctx, file)
-      models = ctx.is_a?(Hash) ? ctx[:models] : nil
-      return nil unless models.is_a?(Hash) && !models[:error]
-
       wanted = file.to_s
-      models.find { |_, data| data.is_a?(Hash) && data[:file].to_s == wanted }
+      models(ctx).find { |_, data| data.is_a?(Hash) && data[:file].to_s == wanted }
     end
 
     # The controller Rails routes under a path, as [name, data].
@@ -402,8 +402,9 @@ module RailsAiContext
     # A view directory names the route key, not the constant: camelizing
     # `app/views/activitypub/` back gives `Activitypub`, and the controllers
     # hash is keyed by what the app declares.
-    # Indexed, not scanned: the only caller runs per view file, and deriving
-    # every controller's key again for each one is O(views x controllers).
+    # Indexed, not scanned: find_controller, several tools and the guide examples call it, some per
+    # view file, and deriving every controller's key again for each call is
+    # O(views x controllers).
     def controller_for_route_key(ctx, key)
       controllers = section(ctx, :controllers)&.dig(:controllers)
       return nil unless controllers.is_a?(Hash)

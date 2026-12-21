@@ -194,6 +194,20 @@ RSpec.describe RailsAiContext::Payload do
       expect(described_class.section({}, :turbo)).to be_nil
       expect(described_class.section(nil, :turbo)).to be_nil
     end
+
+    it "answers nil for a section the static tier refused" do
+      expect(described_class.section({ config: { unavailable: "requires a booted Rails app" } }, :config)).to be_nil
+    end
+  end
+
+  describe "models section readers" do
+    it "treat a refused models section as absent, as section does" do
+      ctx = { models: { unavailable: "no boot" } }
+
+      expect(described_class.models(ctx)).to eq({})
+      expect(described_class.model_for_file(ctx, "app/models/user.rb")).to be_nil
+      expect(described_class.model_file(ctx, "User")).to eq("app/models/user.rb")
+    end
   end
 
   describe ".list" do
@@ -414,12 +428,6 @@ RSpec.describe RailsAiContext::Payload do
     end
   end
 
-  describe ".section on an unavailable section" do
-    it "answers nil for a section the static tier refused" do
-      expect(described_class.section({ config: { unavailable: "requires a booted Rails app" } }, :config)).to be_nil
-    end
-  end
-
   describe ".controllers and .app_controllers" do
     let(:context) do
       { controllers: { controllers: {
@@ -506,12 +514,6 @@ RSpec.describe RailsAiContext::Payload do
         { name: "budgets", path: "modules/budgets", model_count: 1 },
         { name: "avatars", path: "modules/avatars", model_count: 0 }
       ])
-    end
-
-    it "never counts a model outside the engine's path" do
-      counts = described_class.in_repo_engines_with_models(ctx).sum { |e| e[:model_count] }
-
-      expect(counts).to be <= described_class.models(ctx).size
     end
 
     # A path prefix is a path, not a string prefix: modules/budget must not

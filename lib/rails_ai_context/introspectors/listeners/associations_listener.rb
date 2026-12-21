@@ -58,6 +58,7 @@ module RailsAiContext
             type:          "belongs_to",
             name:          name,
             computed_name: (true unless literal),
+            computed_foreign_key: (true if computed_key?(node)),
             options:       scope_options(receiver_name(node)).merge(extract_keyword_sources(node).slice(*TENANT_OPTIONS)),
             location:      node.location.start_line,
             confidence:    confidence_for(node),

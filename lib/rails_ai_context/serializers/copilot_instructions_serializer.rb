@@ -15,11 +15,11 @@ module RailsAiContext
           scope: RuleScope.always("Rails version, database, models, routes, gems, architecture patterns")
         },
         "rails-models.instructions.md" => {
-          renderer: :render_models_instructions, reason: "no models", name: "Rails Models Reference",
+          renderer: :models_listing, reason: "no models", name: "Rails Models Reference",
           scope: RuleScope.paths("app/models/**/*.rb", description: "ActiveRecord models - associations, validations, scopes, enums")
         },
         "rails-controllers.instructions.md" => {
-          renderer: :render_controllers_instructions, reason: "no controllers", name: "Rails Controllers Reference",
+          renderer: :controllers_listing, reason: "no controllers", name: "Rails Controllers Reference",
           scope: RuleScope.paths("app/controllers/**/*.rb", description: "Controllers - actions, filters, strong parameters")
         },
         # Code review reads only copilot-instructions.md.
@@ -37,37 +37,6 @@ module RailsAiContext
 
       private
 
-
-      def render_models_instructions
-        models = Payload.models(context)
-        return nil unless models.any?
-
-        lines = [
-          "# ActiveRecord Models (#{models.size})",
-          ""
-        ]
-        lines.concat(SectionFacts.static_notice_lines(context))
-        lines << MODELS_READING
-        lines << ""
-
-        lines.concat(model_rows(:listing))
-        lines.join("\n")
-      end
-
-      def render_controllers_instructions
-        controllers = Payload.app_controllers(context)
-        return nil if controllers.empty?
-
-        lines = [
-          "# Controllers (#{controllers.size})",
-          ""
-        ]
-        lines.concat(SectionFacts.static_notice_lines(context))
-        lines.concat(render_compact_controllers_list(controllers))
-        lines.concat(tool_pointers([ "rails_get_controllers", 'controller:"Name"', "controller=Name", "for full detail." ]))
-
-        lines.join("\n")
-      end
 
       def tools_name
         "Rails #{mode_label} Tools"

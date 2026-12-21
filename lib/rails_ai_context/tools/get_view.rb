@@ -36,12 +36,11 @@ module RailsAiContext
       def self.call(controller: nil, path: nil, detail: "standard", server_context: nil)
         data = cached_context[:view_templates]
 
-        # Fall back to reading from disk if the introspector isn't in the
-        # preset, failed, or - in static tier - never ran at all. The disk
-        # read is real static analysis either way, so it beats rendering an
-        # empty listing from a section that was simply never inspected.
+        # The section is missing, failed or never ran (static tier). The introspector
+        # reads only files, so run it here; the plain disk list is the last resort.
         if data.nil? || data[:error] || data[:unavailable]
-          return read_from_disk(controller: controller, path: path, detail: detail)
+          data = view_templates_from_disk
+          return read_from_disk(controller: controller, path: path, detail: detail) unless data
         end
 
         templates = data[:templates] || {}
@@ -140,7 +139,7 @@ module RailsAiContext
         when "standard"
           # One read per template: the listing, the partial locals and the
           # hydrator below all want the same file.
-          sources = Hash.new { |h, name| h[name] = read_view_content(name) }
+          sources = Hash.new { |h, name| h[name] = read_view_content(name).first }
           metadata = Hash.new { |h, name| h[name] = extract_view_metadata(name, sources[name]) }
           # A partial is rendered from any folder, by a template or by another partial.
           renderers = (data[:templates] || {}).merge(data[:partials] || {})
@@ -206,11 +205,11 @@ module RailsAiContext
             # CSS `@page` rule and a handle inside a quoted string as ivars.
             all_ivars = templates.flat_map { |path, _meta| metadata[path][:ivars] }.uniq
             hydration = Hydrators::ViewHydrator.call(all_ivars, context: cached_context)
-            hydration_text = Hydrators::HydrationFormatter.format(hydration)
+            hydration_text = hints_block(hydration)
             lines << hydration_text << "" unless hydration_text.empty?
           end
 
-          text_response(lines.join("\n"))
+          hinted_response(lines.join("\n"), hydration)
 
         when "full"
           if controller
@@ -220,12 +219,18 @@ module RailsAiContext
             # Each file is the app's source, so its secrets are filtered as
             # they are when one template is read by path.
             all_content = (templates.sort + partials.sort).map do |name, _meta|
-              raw = read_view_content(name)
+              raw, refusal = read_view_content(name)
+              next [ name, nil, refusal ] if refusal
+
               stripped = strip_svg(raw)
               shortened ||= stripped != raw
-              [ name, RailsAiContext::Redaction.redact_source(stripped, path: name) ]
+              [ name, RailsAiContext::Redaction.redact_source(stripped, path: name), nil ]
             end
-            combined = all_content.map { |name, c| "## #{name}\n```#{RailsAiContext::ViewFile.fence(name)}\n#{c}\n```\n" }.join("\n")
+            # A file that could not be read says so outside the fence, so the
+            # reason is never shown as the file's text.
+            combined = all_content.map { |name, c, refusal|
+              refusal ? "## #{name}\n_Not shown: #{refusal}._\n" : "## #{name}\n```#{RailsAiContext::ViewFile.fence(name)}\n#{c}\n```\n"
+            }.join("\n")
             compressed = compress_tailwind(combined)
             if shortened || compressed != combined
               lines << "_Inline SVG icons and repeated class strings are shortened here; read a file by `path:` for its exact text._" << ""
@@ -282,8 +287,6 @@ module RailsAiContext
         map.select { |k, _| k.start_with?("#{group}/") }
       end
 
-      # Layouts sit outside the template and partial maps, so a heading naming
-      # only those two numbers never added up to the files under app/views.
       # The views section counts the whole app; a controller filter lists fewer views, so those are counted.
       private_class_method def self.form_helpers_and_components(controller, names, sources)
         unless controller
@@ -293,10 +296,12 @@ module RailsAiContext
 
         reader = Introspectors::ViewIntrospector
         counts = Hash.new(0)
-        names.each { |name| reader.form_builders_in(name, sources[name]).each { |helper, count| counts[helper] += count } }
-        [ reader.ranked(counts), names.flat_map { |name| reader.components_in(name, sources[name]) }.uniq.sort ]
+        names.each { |name| reader.form_builders_in(name, sources[name].to_s).each { |helper, count| counts[helper] += count } }
+        [ reader.ranked(counts), names.flat_map { |name| reader.components_in(name, sources[name].to_s) }.uniq.sort ]
       end
 
+      # Layouts sit outside the template and partial maps, so a heading naming
+      # only those two numbers never added up to the files under app/views.
       private_class_method def self.views_header_lines(templates, partials, layouts, controller: nil)
         parts = [ count_phrase(templates.size, "template"), count_phrase(partials.size, "partial") ]
         parts << count_phrase(layouts.size, "layout") if layouts.any?
@@ -326,7 +331,7 @@ module RailsAiContext
 
         lines = [ "# Layouts (#{count_phrase(files.size, "file")})", "" ]
         files.each do |relative|
-          located = RailsAiContext::ViewFile.locate(rails_app.root.to_s, relative)
+          located = RailsAiContext::ViewFile.locate(rails_app.root.to_s, relative, view_locales)
           next unless located.ok?
 
           real = located.realpath
@@ -343,7 +348,7 @@ module RailsAiContext
       end
 
       private_class_method def self.read_view_file(path)
-        content, result = RailsAiContext::ViewFile.read(rails_app.root.to_s, path)
+        content, result = RailsAiContext::ViewFile.read(rails_app.root.to_s, path, view_locales)
         case result.refusal
         when :traversal, :outside then return error_response("Path not allowed: #{echo_input(path)}")
         when :sensitive then return error_response("Path not allowed: #{echo_input(path)} (sensitive file)")
@@ -378,7 +383,8 @@ module RailsAiContext
       end
 
       # Compress repeated long Tailwind class strings so the meaningful markup stays readable.
-      # Replaces duplicate class="..." with a CSS variable reference after first occurrence.
+      # Each later copy of a repeated class="..." becomes class="..." with a
+      # /* .cls-N */ label, which the first copy carries too.
       private_class_method def self.compress_tailwind(content)
         class_counts = Hash.new(0)
         # Count class strings longer than 60 chars
@@ -404,22 +410,24 @@ module RailsAiContext
         result
       end
 
+      # [text, nil], or [nil, reason] when the file was not read; the reason never stands in for the text.
       private_class_method def self.read_view_content(relative_path)
-        return "(file not found)" if relative_path.nil? || relative_path.to_s.empty?
+        return [ nil, "file not found" ] if relative_path.nil? || relative_path.to_s.empty?
 
-        content, result = RailsAiContext::ViewFile.read(rails_app.root.to_s, relative_path)
-        case result.refusal
-        when :sensitive then "(access denied)"
-        when :traversal, :outside then "(path not allowed)"
-        when :too_large then "(file too large)"
-        when :missing then "(file not found)"
-        else content || "(error reading file)"
+        content, result = RailsAiContext::ViewFile.read(rails_app.root.to_s, relative_path, view_locales)
+        refusal = case result.refusal
+        when :sensitive then "access denied"
+        when :traversal, :outside then "path not allowed"
+        when :too_large then "file too large"
+        when :missing then "file not found"
+        else "error reading file" unless content
         end
+        refusal ? [ nil, refusal ] : [ content, nil ]
       end
 
       # Extract instance variables and Turbo wiring from a view template
       private_class_method def self.extract_view_metadata(relative_path, content)
-        return { ivars: [], turbo: [], components: [], helpers: [] } if content.nil? || content.include?("(file not found)")
+        return { ivars: [], turbo: [], components: [], helpers: [] } if content.nil?
 
         ivars = Introspectors::ViewTemplateIntrospector.ivars_in(content, path: relative_path)
 
@@ -435,9 +443,11 @@ module RailsAiContext
         calls.(/turbo_frame_tag\s+["']([^"']+)["']/).each { |id| turbo << "frame:#{id}" }
         calls.(/turbo_frame_tag\s+:(\w+)/).each { |id| turbo << "frame:#{id}" }
         calls.(/turbo_stream_from\s+["']([^"']+)["']/).each { |name| turbo << "stream:#{name}" }
+        # A quoted name was read above. Any other first argument is its own
+        # stream, even when its text sits inside a frame id or another name.
         calls.(/turbo_stream_from\s+([^,\s]+)/).each do |arg|
           val = arg.strip
-          turbo << "stream:#{val}" unless val.start_with?('"') || val.start_with?("'") || turbo.any? { |t| t.include?(val) }
+          turbo << "stream:#{val}" unless val.start_with?('"') || val.start_with?("'")
         end
 
         result = { ivars: ivars, turbo: turbo.uniq }
@@ -471,6 +481,16 @@ module RailsAiContext
         locals.to_a.sort
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "extract_partial_locals")
+      end
+
+      # The view_templates section read now, or nil when there are no views
+      # to read or the introspector fails again.
+      private_class_method def self.view_templates_from_disk
+        return nil if RailsAiContext::PathResolver.view_dirs(rails_app.root.to_s).empty?
+
+        Introspectors::ViewTemplateIntrospector.new(rails_app).call
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, nil, label: "view_templates_from_disk")
       end
 
       private_class_method def self.read_from_disk(controller:, path:, detail:)
@@ -507,6 +527,7 @@ module RailsAiContext
 
         templates, partials = files.partition { |f| !File.basename(f).start_with?("_") }
         lines = views_header_lines(templates, partials, controller ? [] : layout_files, controller: controller)
+        lines << "_The templates could not be read, so this is the file list at any detail level; read a file by `path:` for its content._" << ""
         files.each { |f| lines << [ "- #{f}", view_alternate_of(f) ].compact.join(" - ") }
         text_response(lines.join("\n"))
       end

@@ -29,6 +29,15 @@ RSpec.describe RailsAiContext::Serializers::StackSections do
     end
   end
 
+  # A key with no label of its own printed raw here while
+  # rails_get_conventions humanized it.
+  it "words an unlabelled pattern as rails_get_conventions does" do
+    context[:conventions][:patterns] = %w[current_attributes]
+
+    expect(renderer.architecture_lines(:summary)).to include("- Current attributes")
+    expect(renderer.architecture_lines(:summary).join("\n")).not_to include("current_attributes")
+  end
+
   it "heads a root file and an overview rule with the same version line" do
     root = renderer.header_lines(:root, title: "AI Context")
     overview = renderer.header_lines(:overview, title: "Overview")

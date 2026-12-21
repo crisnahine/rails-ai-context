@@ -137,6 +137,46 @@ RSpec.describe RailsAiContext::Introspectors::MigrationReplay::Helpers do
       expect(entries).to contain_exactly(a_hash_including(action: :add_column, table: "posts", column: "note", options: { comment: "é", default: "x" }))
     end
 
+    # Ruby binds `default: false` to `options = {}` when the method takes no keywords.
+    it "replays a helper whose options hash the caller fills with key: value pairs" do
+      FileUtils.mkdir_p(File.join(@root, "lib"))
+      File.write(File.join(@root, "lib", "migration_helpers.rb"), <<~RUBY)
+        module MigrationHelpers
+          def add_flag(table, options = {})
+            add_column table, :flag, :boolean, options
+          end
+        end
+      RUBY
+      source = "class X < ActiveRecord::Migration[7.1]\n  include MigrationHelpers\n  def change\n    add_flag :users, default: false\n  end\nend\n"
+
+      entries = described_class.module_helper_entries(tree(source), @root)
+
+      expect(entries).to contain_exactly(a_hash_including(action: :add_column, table: "users", column: "flag", options: { default: false }))
+    end
+
+    it "replays each helper call with one parse that the shared parse cache does not keep" do
+      FileUtils.mkdir_p(File.join(@root, "lib"))
+      File.write(File.join(@root, "lib", "migration_helpers.rb"), <<~RUBY)
+        module MigrationHelpers
+          def add_flag(table, name, options = {})
+            add_column table, name, :boolean, options
+          end
+        end
+      RUBY
+      calls = (1..20).map { |n| "    add_flag :users, :f#{n}, default: false\n" }.join
+      source = "class X < ActiveRecord::Migration[7.1]\n  include MigrationHelpers\n  def change\n#{calls}  end\nend\n"
+      migration = tree(source)
+      RailsAiContext::AstCache.parse_string(File.read(File.join(@root, "lib", "migration_helpers.rb")))
+      allow(Prism).to receive(:parse).and_call_original
+
+      before = RailsAiContext::AstCache.size
+      entries = described_class.module_helper_entries(migration, @root)
+
+      expect(entries.size).to eq(20)
+      expect(RailsAiContext::AstCache.size).to eq(before)
+      expect(Prism).to have_received(:parse).exactly(20).times
+    end
+
     it "reads a helper module whose path splits an acronym the app registers" do
       FileUtils.mkdir_p([ File.join(@root, "lib"), File.join(@root, "config", "initializers") ])
       File.write(File.join(@root, "config", "initializers", "inflections.rb"), "ActiveSupport::Inflector.inflections(:en) { |inflect| inflect.acronym 'JsonLd' }\n")

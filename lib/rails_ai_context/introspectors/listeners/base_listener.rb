@@ -30,10 +30,7 @@ module RailsAiContext
         def one_line_source(node, upto: nil)
           start = node.location.start_offset
           finish = upto || node.location.end_offset
-          cuts = Array(@comments).filter_map do |comment|
-            location = comment.location
-            [ location.start_offset, location.end_offset, "" ] if location.start_offset >= start && location.end_offset <= finish
-          end
+          cuts = comments_within(start, finish).map { |comment| [ comment.location.start_offset, comment.location.end_offset, "" ] }
           cuts.concat(multiline_literals(node).select { |_, to, _| to <= finish })
 
           # The node's text runs on past its end when it opens a heredoc, and
@@ -46,6 +43,15 @@ module RailsAiContext
             text[(from - start)...(to - start)] = replacement.b
           end
           filtered(fold_newlines(text.force_encoding(source.encoding)))
+        end
+
+        # The walk's comments lie in source order, so a search finds the first one in the span
+        # instead of a scan of the file's every comment for each record.
+        def comments_within(start, finish)
+          comments = Array(@comments)
+          first = comments.bsearch_index { |comment| comment.location.start_offset >= start } || comments.size
+          comments[first..].take_while { |comment| comment.location.start_offset < finish }
+                           .select { |comment| comment.location.end_offset <= finish }
         end
 
         # Source text a record carries into the payload, its secrets filtered.
@@ -140,12 +146,7 @@ module RailsAiContext
         # Extract the first positional symbol argument from a call node.
         # e.g. `has_many :posts` → :posts
         def extract_first_symbol(node)
-          arg = node.arguments&.arguments&.first
-          case arg
-          when Prism::SymbolNode then arg.unescaped.to_sym
-          when Prism::StringNode then arg.unescaped.to_sym
-          else RailsAiContext::Confidence::INFERRED
-          end
+          extract_key(node.arguments&.arguments&.first)
         end
 
         # `belongs_to owner_name` passes a local that reads like `:owner_name` once it is text,
@@ -459,6 +460,11 @@ module RailsAiContext
         # `File` or `::File`, and a bare `__dir__`, as a path anchored at the walked file is written.
         def file_constant?(node)
           (node.is_a?(Prism::ConstantReadNode) || node.is_a?(Prism::ConstantPathNode)) && constant_path_string(node) == "File"
+        end
+
+        # `Dir` or `::Dir`, the receiver of a glob.
+        def dir_constant?(node)
+          (node.is_a?(Prism::ConstantReadNode) || node.is_a?(Prism::ConstantPathNode)) && constant_path_string(node) == "Dir"
         end
 
         def dir_call?(node)

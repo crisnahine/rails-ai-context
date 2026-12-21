@@ -36,6 +36,28 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
         end
       end
 
+      # A structure.sql app with no dump on disk was told the missing file is schema.rb.
+      it "names the dump the app's schema_format writes when none is on disk" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "config"))
+          File.write(File.join(dir, "config", "application.rb"), "class Application < Rails::Application\n  config.active_record.schema_format = :sql\nend\n")
+          FileUtils.mkdir_p(File.join(dir, "db", "migrate"))
+          File.write(File.join(dir, "db", "migrate", "20260901000000_create_posts.rb"), <<~RUBY)
+            class CreatePosts < ActiveRecord::Migration[8.1]
+              def change
+                create_table :posts do |t|
+                  t.string :title
+                end
+              end
+            end
+          RUBY
+          blog = described_class.new(RailsAiContext::StaticApp.new(dir))
+          allow(blog).to receive(:active_record_connected?).and_return(false)
+
+          expect(blog.call[:note]).to end_with("(no DB connection, no db/structure.sql)")
+        end
+      end
+
       # The dump's version marked every file applied, so a database created and
       # never migrated read "Pending migrations: none" beside runtime_info's 3.
       it "takes the connection's pending list over the dump's version" do
@@ -154,6 +176,20 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
       expect(introspector.send(:extract_columns, "boolean_defaults").first[:default]).to eq("false")
     ensure
       connection&.drop_table(:boolean_defaults, if_exists: true)
+    end
+
+    # A migration dropped the default and schema.rb was not dumped again: the connection's nil stands.
+    it "reports no default where the connection has none, though a stale schema.rb has one" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "db"))
+        File.write(File.join(dir, "db", "schema.rb"),
+                   %(ActiveRecord::Schema[8.0].define(version: 1) do\n  create_table "stale_roles" do |t|\n    t.string "role", default: "member"\n  end\nend\n))
+        ActiveRecord::Base.connection.create_table(:stale_roles, force: true) { |t| t.string :role }
+        role = described_class.new(double("app", root: Pathname.new(dir))).send(:extract_columns, "stale_roles").find { |c| c[:name] == "role" }
+        expect(role).not_to have_key(:default)
+      end
+    ensure
+      ActiveRecord::Base.connection.drop_table(:stale_roles, if_exists: true)
     end
 
     context "when ActiveRecord is not connected and no schema file" do
@@ -328,6 +364,44 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
         expect(result[:tables]).not_to have_key("schema_migrations")
       end
 
+      it "claims no db/schema.rb declaration for a structure.sql app" do
+        result = introspector.call
+
+        expect(result).to have_key(:declared_tables)
+        expect(result[:declared_tables]).to be_nil
+      end
+
+      it "extracts columns with normalized types" do
+        result = introspector.call
+        user_cols = result[:tables]["users"][:columns]
+        expect(user_cols).to include(a_hash_including(name: "email", type: "string"))
+        expect(user_cols).to include(a_hash_including(name: "role", type: "integer"))
+        expect(user_cols).to include(a_hash_including(name: "created_at", type: "datetime"))
+      end
+
+      it "extracts indexes" do
+        result = introspector.call
+        user_indexes = result[:tables]["users"][:indexes]
+        expect(user_indexes).to include(a_hash_including(name: "index_users_on_email"))
+      end
+
+      it "extracts foreign keys" do
+        result = introspector.call
+        post_fks = result[:tables]["posts"][:foreign_keys]
+        expect(post_fks).to include(a_hash_including(
+          from_table: "posts",
+          to_table: "users",
+          column: "user_id"
+        ))
+      end
+
+      it "reports the postgresql dialect" do
+        result = introspector.call
+        expect(result[:dialect]).to eq("postgresql")
+      end
+    end
+
+    context "with a schema.rb or migrations in a temp app" do
       it "keeps a foreign key over two columns as its columns on the static tier" do
         Dir.mktmpdir do |dir|
           FileUtils.mkdir_p(File.join(dir, "db"))
@@ -472,14 +546,9 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
           expect(result[:declared_in]).to be_nil
         end
       end
+    end
 
-      it "claims no db/schema.rb declaration for a structure.sql app" do
-        result = introspector.call
-
-        expect(result).to have_key(:declared_tables)
-        expect(result[:declared_tables]).to be_nil
-      end
-
+    context "when reading columns and constraints from the connection" do
       it "names a bigint column the way db/schema.rb does" do
         connection = ActiveRecord::Base.connection
         connection.create_table(:pa_q_blobs, force: true) do |t|
@@ -681,35 +750,6 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
         allow(introspector).to receive(:connection).and_return(pg)
 
         expect { introspector.send(:table_exclusion_constraints, "things") }.to raise_error(ActiveRecord::StatementInvalid, /permission denied/)
-      end
-
-      it "extracts columns with normalized types" do
-        result = introspector.call
-        user_cols = result[:tables]["users"][:columns]
-        expect(user_cols).to include(a_hash_including(name: "email", type: "string"))
-        expect(user_cols).to include(a_hash_including(name: "role", type: "integer"))
-        expect(user_cols).to include(a_hash_including(name: "created_at", type: "datetime"))
-      end
-
-      it "extracts indexes" do
-        result = introspector.call
-        user_indexes = result[:tables]["users"][:indexes]
-        expect(user_indexes).to include(a_hash_including(name: "index_users_on_email"))
-      end
-
-      it "extracts foreign keys" do
-        result = introspector.call
-        post_fks = result[:tables]["posts"][:foreign_keys]
-        expect(post_fks).to include(a_hash_including(
-          from_table: "posts",
-          to_table: "users",
-          column: "user_id"
-        ))
-      end
-
-      it "reports the postgresql dialect" do
-        result = introspector.call
-        expect(result[:dialect]).to eq("postgresql")
       end
     end
 
@@ -1171,10 +1211,24 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
           end
         RUBY
 
-        expect(introspector.call[:note]).to include("1 migration helper call not replayed")
+        expect(introspector.call[:note]).to include("1 migration statement not replayed")
         expect(introspector.call[:skipped_calls]).to eq([ "db/migrate/20250101000006_use_helper.rb:4" ])
       ensure
         FileUtils.rm_rf(File.join(fixture_path, "lib", "acme"))
+      end
+
+      # `revert OtherMigration` is skipped, and the note called it a helper call the file never defines.
+      it "calls a skipped revert of another migration a statement, not a helper call" do
+        File.write(File.join(fixture_path, "db", "migrate", "20250101000007_revert_other.rb"), <<~RUBY)
+          class RevertOther < ActiveRecord::Migration[8.0]
+            def change
+              revert AddSlugToPosts
+            end
+          end
+        RUBY
+
+        expect(introspector.call[:note]).to include("1 migration statement not replayed")
+        expect(introspector.call[:note]).not_to include("helper call")
       end
 
       it "reconstructs tables from create_table migrations" do
@@ -1581,20 +1635,13 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
   end
 
   describe "migrations_paths in database.yml" do
-    def write_app(dir, files)
-      files.each do |path, body|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-        File.write(File.join(dir, path), body)
-      end
-    end
-
     let(:create_posts) do
       "class CreatePosts < ActiveRecord::Migration[8.1]\n  def change\n    create_table :posts do |t|\n      t.string :title\n    end\n  end\nend\n"
     end
 
     it "replays the primary's migrations from the path it names" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: sqlite3\n  database: db/dev.sqlite3\n  migrations_paths: db/main_migrate\n",
+        write_files(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: sqlite3\n  database: db/dev.sqlite3\n  migrations_paths: db/main_migrate\n",
                        "db/main_migrate/20240101000000_create_posts.rb" => create_posts)
 
         result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
@@ -1606,7 +1653,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "replays a secondary database that has migrations and no dump yet" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => <<~YAML,
+        write_files(dir, "config/database.yml" => <<~YAML,
                     #{RailsAiContext.environment_name}:
                       primary:
                         adapter: sqlite3
@@ -1629,6 +1676,30 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
       end
     end
 
+    it "says what a secondary database's replay left out, as the primary's note does" do
+      Dir.mktmpdir do |dir|
+        unnamed = "class CreateArchive < ActiveRecord::Migration[8.1]\n  def change\n    create_table ENV.fetch(\"ARCHIVE_TABLE\") do |t|\n      t.string :title\n    end\n  end\nend\n"
+        write_files(dir, "config/database.yml" => <<~YAML,
+                    #{RailsAiContext.environment_name}:
+                      primary:
+                        adapter: sqlite3
+                        database: db/dev.sqlite3
+                      queue:
+                        adapter: sqlite3
+                        database: db/queue.sqlite3
+                        migrations_paths: db/queue_migrate
+                  YAML
+                       "db/migrate/20240101000000_create_posts.rb" => create_posts,
+                       "db/queue_migrate/20240101000000_create_jobs.rb" => create_posts.sub("CreatePosts", "CreateJobs").sub(":posts", ":jobs"),
+                       "db/queue_migrate/20240102000000_create_archive.rb" => unnamed)
+
+        result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+
+        expect(result[:note]).not_to include("left unnamed")
+        expect(result[:secondary_databases]["queue"][:note]).to include("1 create_table call left unnamed")
+      end
+    end
+
     it "says it assumed MySQL's key order where MariaDB would remove another key, and only then" do
       migration = lambda do |user_key, editor_key|
         "class CreatePosts < ActiveRecord::Migration[8.0]\n  def change\n    create_table :users\n    create_table :posts do |t|\n      " \
@@ -1638,7 +1709,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
       note = lambda do |user_key, editor_key, adapter: "mysql2", server: nil|
         allow(RailsAiContext::DatabaseFamily).to receive(:established_mysql_server).and_return(server)
         Dir.mktmpdir do |dir|
-          write_app(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: #{adapter}\n  database: app\n",
+          write_files(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: #{adapter}\n  database: app\n",
                          "db/migrate/20240101000000_create_posts.rb" => migration.(user_key, editor_key))
           described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:note]
         end
@@ -1657,7 +1728,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
                   "t.bigint :user_id\n      t.bigint :editor_id\n    end\n    add_foreign_key :jobs, :users, name: \"fk_a\"\n    " \
                   "add_foreign_key :jobs, :users, column: :editor_id, name: \"fkb\"\n    remove_foreign_key :jobs, :users\n  end\nend\n"
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  primary:\n    adapter: mysql2\n    database: app\n" \
+        write_files(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  primary:\n    adapter: mysql2\n    database: app\n" \
                                                 "  queue:\n    adapter: mysql2\n    database: queue\n    migrations_paths: db/queue_migrate\n",
                        "db/migrate/20240101000000_create_users.rb" => "class CreateUsers < ActiveRecord::Migration[8.0]\n  def change\n    create_table :users\n  end\nend\n",
                        "db/queue_migrate/20240101000000_create_jobs.rb" => migration)
@@ -1674,7 +1745,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
                   "t.bigint :user_id\n      t.bigint :editor_id\n    end\n    add_foreign_key :posts, :users, name: \"fk_a\"\n    " \
                   "add_foreign_key :posts, :users, column: :editor_id, name: \"fkb\"\n    validate_foreign_key :posts, :users\n  end\nend\n"
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: mysql2\n  database: app\n",
+        write_files(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: mysql2\n  database: app\n",
                        "db/migrate/20240101000000_create_posts.rb" => migration)
 
         expect(described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:note]).not_to include("assuming MySQL")
@@ -1683,7 +1754,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "lists the enum types and check constraints a PostgreSQL app's migrations make when it has no dump" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: postgresql\n  database: app\n",
+        write_files(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: postgresql\n  database: app\n",
                        "db/migrate/20240101000000_create_moods.rb" => "class CreateMoods < ActiveRecord::Migration[8.0]\n  def change\n    " \
                                                                        "create_enum :mood, %w[happy meh]\n    create_table :people do |t|\n      " \
                                                                        "t.enum :mood, enum_type: :mood\n      " \
@@ -1699,7 +1770,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "lists the enum types, checks and generated columns a secondary database's migrations make when it has no dump" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => <<~YAML,
+        write_files(dir, "config/database.yml" => <<~YAML,
                     #{RailsAiContext.environment_name}:
                       primary:
                         adapter: postgresql
@@ -1741,7 +1812,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
       it "names a dump too large to read, with the reason" do
         Dir.mktmpdir do |dir|
-          write_app(dir, "config/database.yml" => database_yml, "db/schema.rb" => "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n",
+          write_files(dir, "config/database.yml" => database_yml, "db/schema.rb" => "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n",
                          "db/migrate/20240101000000_create_posts.rb" => create_posts, "db/queue_schema.rb" => queue_dump)
           allow(RailsAiContext.configuration).to receive(:max_schema_file_size).and_return(60)
 
@@ -1756,7 +1827,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
       it "says what the dump holds when the migrations answer instead" do
         Dir.mktmpdir do |dir|
-          write_app(dir, "config/database.yml" => database_yml, "db/migrate/20240101000000_create_posts.rb" => create_posts,
+          write_files(dir, "config/database.yml" => database_yml, "db/migrate/20240101000000_create_posts.rb" => create_posts,
                          "db/queue_schema.rb" => "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n",
                          "db/queue_migrate/20240101000000_create_jobs.rb" => create_posts.sub("CreatePosts", "CreateJobs").sub(":posts", ":jobs"))
 
@@ -1770,7 +1841,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "keeps an app with no primary dump and no migrations unavailable when its other database has no file either" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => <<~YAML)
+        write_files(dir, "config/database.yml" => <<~YAML)
           #{RailsAiContext.environment_name}:
             primary:
               adapter: sqlite3
@@ -1788,7 +1859,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "lists no replica, and a database_tasks: false entry with no dump only as not read" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => <<~YAML,
+        write_files(dir, "config/database.yml" => <<~YAML,
                     #{RailsAiContext.environment_name}:
                       primary:
                         adapter: sqlite3
@@ -1818,7 +1889,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "reads a secondary database's dump under the name its schema_dump gives" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => <<~YAML,
+        write_files(dir, "config/database.yml" => <<~YAML,
                     #{RailsAiContext.environment_name}:
                       primary:
                         adapter: sqlite3
@@ -1845,7 +1916,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "lists a secondary once when its schema_dump file ends in _schema.rb under another name" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => <<~YAML,
+        write_files(dir, "config/database.yml" => <<~YAML,
                     #{RailsAiContext.environment_name}:
                       primary:
                         adapter: sqlite3
@@ -1867,7 +1938,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
     # The schema rule file's paths: name them, so opening either brings the rule in.
     it "names the dump and the migrations directories each secondary database is read from" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "config/database.yml" => <<~YAML,
+        write_files(dir, "config/database.yml" => <<~YAML,
                     #{RailsAiContext.environment_name}:
                       primary:
                         adapter: sqlite3
@@ -1896,7 +1967,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "names no migrations directory a dump's database does not have" do
       Dir.mktmpdir do |dir|
-        write_app(dir, "db/schema.rb" => "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"users\" do |t|\n  end\nend\n",
+        write_files(dir, "db/schema.rb" => "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"users\" do |t|\n  end\nend\n",
                        "db/queue_schema.rb" => "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"solid_queue_jobs\" do |t|\n  end\nend\n")
 
         queue = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:secondary_databases]["queue"]
@@ -1908,9 +1979,9 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
 
     it "reads no migrations_paths outside the app" do
       Dir.mktmpdir do |outside|
-        write_app(outside, "20240101000000_create_posts.rb" => create_posts)
+        write_files(outside, "20240101000000_create_posts.rb" => create_posts)
         Dir.mktmpdir do |dir|
-          write_app(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: sqlite3\n  migrations_paths: #{outside}\n")
+          write_files(dir, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: sqlite3\n  migrations_paths: #{outside}\n")
 
           result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
 
@@ -1929,10 +2000,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
         "db/migrate/20260101000001_create_artists.rb" => "Sequel.migration do\n  change do\n    create_table(:artists) do\n      primary_key :id\n      String :name, null: false\n    end\n  end\nend\n"
       }
       files["db/schema.rb"] = "Sequel.migration do\n  change do\n    create_table(:artists) do\n      primary_key :id\n    end\n  end\nend\n" if schema
-      files.each do |path, body|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-        File.write(File.join(dir, path), body)
-      end
+      write_files(dir, files)
     end
 
     it "says the schema is Sequel's instead of reading it as Active Record's" do
@@ -2620,10 +2688,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
       replay = %(class M < ActiveRecord::Migration[7.0]\n  def change\n    create_table "my-table"\n    create_table "my table"\n    create_table 'q"t'\n  end\nend\n)
       keys = lambda do |files|
         Dir.mktmpdir do |dir|
-          files.merge("config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: postgresql\n  database: app\n").each do |path, body|
-            FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-            File.write(File.join(dir, path), body)
-          end
+          write_files(dir, files.merge("config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: postgresql\n  database: app\n"))
           described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:tables].keys.sort
         end
       end
@@ -2638,10 +2703,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
       sql = "CREATE TABLE public.users (id bigint NOT NULL);\n"
       read = lambda do |files|
         Dir.mktmpdir do |dir|
-          { "db/structure.sql" => sql, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: postgresql\n  database: app\n" }.merge(files).each do |path, body|
-            FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-            File.write(File.join(dir, path), body)
-          end
+          write_files(dir, { "db/structure.sql" => sql, "config/database.yml" => "#{RailsAiContext.environment_name}:\n  adapter: postgresql\n  database: app\n" }.merge(files))
           described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
         end
       end
@@ -3318,10 +3380,7 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector do
   describe "the dump file the app configures" do
     def static_with(files)
       Dir.mktmpdir do |dir|
-        files.each do |path, content|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), content)
-        end
+        write_files(dir, files)
         yield described_class.new(RailsAiContext::StaticApp.new(dir)).static_call, dir
       end
     end

@@ -30,7 +30,7 @@ module RailsAiContext
       # The listener spec, for a caller already walking the file for something
       # else: its hits go to `calls_from`, and the tree is walked once.
       def listener
-        -> { Listeners::MethodCallListener.new(names: VERBS, pattern: BANG) }
+        -> { Listeners::DeliveryCallListener.new(names: VERBS, pattern: BANG) }
       end
 
       # @return [Array<Array(String, String)>] class and verb, uniq, sorted
@@ -38,17 +38,16 @@ module RailsAiContext
         return [] if source.nil?
 
         pairs_from(SourceIntrospector.walk_source(source, { calls: listener })[:calls], own: own)
-      rescue StandardError, ScriptError => e
-        RailsAiContext.debug_fail(e, [], label: "SourceCalls")
       end
 
       def pairs_from(hits, own: nil)
+        # A delivery's hit names its mailer and action as `message`.
         Array(hits).filter_map { |hit|
-          receiver = hit[:receiver].to_s.delete_prefix("::")
+          receiver, verb = hit[:message] || [ hit[:receiver].to_s.delete_prefix("::"), hit[:name] ]
           next unless CONSTANT_RECEIVER.match?(receiver)
           next if receiver == own.to_s || IGNORED.include?(receiver)
 
-          [ receiver, hit[:name] ]
+          [ receiver, verb ]
         }.uniq.sort
       end
 

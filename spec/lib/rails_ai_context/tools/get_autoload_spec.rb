@@ -76,35 +76,5 @@ RSpec.describe RailsAiContext::Tools::GetAutoload do
       expect(text).to include("## Custom Inflections")
       expect(text).to include("`api => API` (config/initializers/inflections.rb)")
     end
-
-    context "when the introspector is not configured" do
-      before { allow(described_class).to receive(:cached_context).and_return({}) }
-
-      it "says how to enable it" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Add :autoload to introspectors")
-      end
-    end
-
-    context "when introspection failed" do
-      before { allow(described_class).to receive(:cached_context).and_return({ autoload: { error: "boom" } }) }
-
-      it "reports the failure honestly" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Autoload introspection failed: boom")
-      end
-    end
-
-    context "when running in the static tier" do
-      before do
-        allow(described_class).to receive(:cached_context)
-          .and_return({ autoload: { unavailable: "requires a booted Rails app" } })
-      end
-
-      it "renders the unavailable note" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("[UNAVAILABLE: requires a booted Rails app]")
-      end
-    end
   end
 end

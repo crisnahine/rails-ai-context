@@ -997,7 +997,7 @@
     "id": "turbo_reference_events",
     "title": "Turbo Reference: Events",
     "source": "turbo",
-    "summary": "Turbo lifecycle events: before-visit, before-render, load, frame-load, stream-render",
+    "summary": "Turbo lifecycle events: before-visit, before-render, load, frame-load, before-stream-render",
     "keywords": [
       "turbo event",
       "before-visit",
@@ -1331,7 +1331,7 @@
       "setup"
     ],
     "category": "hotwire_native",
-    "path": "_source/handbook/06_native.md"
+    "path": "_source/ios/01_getting_started.md"
   },
   {
     "id": "hotwire_native_android",
@@ -1348,7 +1348,7 @@
       "setup"
     ],
     "category": "hotwire_native",
-    "path": "_source/handbook/06_native.md"
+    "path": "_source/android/01_getting_started.md"
   },
   {
     "id": "hotwire_native_path_configuration",
@@ -1365,7 +1365,7 @@
       "native"
     ],
     "category": "hotwire_native",
-    "path": "_source/handbook/06_native.md"
+    "path": "_source/reference/path_configuration.md"
   },
   {
     "id": "hotwire_native_bridge_components",
@@ -1382,7 +1382,7 @@
       "hybrid"
     ],
     "category": "hotwire_native",
-    "path": "_source/handbook/06_native.md"
+    "path": "_source/reference/bridge_components.md"
   },
   {
     "id": "hotwire_native_navigation",
@@ -1400,6 +1400,6 @@
       "routing"
     ],
     "category": "hotwire_native",
-    "path": "_source/handbook/06_native.md"
+    "path": "_source/reference/navigation.md"
   }
 ]

@@ -25,18 +25,46 @@ RSpec.describe RailsAiContext::Introspectors::SourceCalls do
   # and each tool carried its own copy of the verb and ignore lists.
   it "reads the calls off the nodes, not the text" do
     expect(described_class.calls(source, own: "ImportJob"))
-      .to eq([ "Account.find", "Audit::Entry.create!", "Billing::Charge.call" ])
+      .to eq([ "Account.find", "Audit::Entry.create!", "Billing::Charge.call", "UserMailer.welcome" ])
   end
 
   it "answers the classes alone for a listing that names collaborators" do
     expect(described_class.classes(source, own: "ImportJob"))
-      .to eq([ "Account", "Audit::Entry", "Billing::Charge" ])
+      .to eq([ "Account", "Audit::Entry", "Billing::Charge", "UserMailer" ])
   end
 
+  # The receiver of a delivery is the message an action built, so the mailer
+  # and its action are read off the chain, `with` params and all.
+  it "names the mailer action behind a delivered mail" do
+    source = <<~RUBY
+      UserMailer.with(user: user, at: Time.now).reset_password.deliver_now
+      Billing::ReceiptMailer.paid(charge).deliver_later(wait: 1.minute)
+      message.deliver_later
+    RUBY
+
+    expect(described_class.calls(source)).to eq([ "Billing::ReceiptMailer.paid", "UserMailer.reset_password" ])
+  end
+
+  it "reads a delivery chain split over lines, and a string in its params, off the nodes" do
+    source = <<~RUBY
+      UserMailer.with(user: user)
+        .welcome
+        .deliver_later
+      AdminMailer
+        .notify(user)
+        .deliver_now
+      ::Billing::ReceiptMailer.with(note: ").x").paid.deliver_later
+      UserMailer.with(user: user).deliver_now
+    RUBY
+
+    expect(described_class.calls(source))
+      .to eq([ "AdminMailer.notify", "Billing::ReceiptMailer.paid", "UserMailer.welcome" ])
+  end
+
+  # Each line but the first is a verb call the listener hits, so only the ignore list and `own:` keep it out.
   it "leaves out the framework and the file's own class" do
-    expect(described_class.calls(source, own: "ImportJob")).not_to include(
-      a_string_starting_with("Rails."), a_string_starting_with("ImportJob.")
-    )
+    source = "Account.find(1)\nFile.new(path)\nTime.new\nApplicationRecord.where(id: 1)\n::ActiveRecord.create!\nImportJob.perform_later(1)\n"
+    expect(described_class.calls(source, own: "ImportJob")).to eq([ "Account.find" ])
   end
 
   # A bang method says it changes something, which is the work handed off:

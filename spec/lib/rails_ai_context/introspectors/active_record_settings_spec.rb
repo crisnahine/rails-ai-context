@@ -6,10 +6,7 @@ require "tmpdir"
 RSpec.describe RailsAiContext::Introspectors::ActiveRecordSettings do
   def settings(files)
     Dir.mktmpdir do |dir|
-      files.each do |path, body|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-        File.write(File.join(dir, path), body)
-      end
+      write_files(dir, files)
       return [ described_class.for(dir), described_class.unread(dir) ]
     end
   end
@@ -17,10 +14,7 @@ RSpec.describe RailsAiContext::Introspectors::ActiveRecordSettings do
   describe ".fk_ignore_pattern?" do
     def set?(files)
       Dir.mktmpdir do |dir|
-        files.each do |path, body|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), body)
-        end
+        write_files(dir, files)
         return described_class.fk_ignore_pattern?(dir)
       end
     end
@@ -58,6 +52,21 @@ RSpec.describe RailsAiContext::Introspectors::ActiveRecordSettings do
                       "config/initializers/a.rb" => "ActiveRecord::Base.table_name_prefix = \"base_\"\n")
 
     expect(result.first[:table_name_prefix]).to eq("base_")
+  end
+
+  it "takes what the environment file and the initializers set after config/application.rb" do
+    result = settings("config/application.rb" => "class Application < Rails::Application\n  config.active_record.table_name_prefix = \"op_\"\nend\n",
+                      "config/environments/#{RailsAiContext.environment_name}.rb" => "Rails.application.configure do\n  config.active_record.table_name_suffix = \"_v1\"\nend\n",
+                      "config/initializers/ar.rb" => "ActiveRecord::Base.pluralize_table_names = false\n",
+                      "config/initializers/z.rb" => "Rails.application.config.active_record.table_name_suffix = \"_v2\"\n")
+
+    expect(result.first).to eq(table_name_prefix: "op_", table_name_suffix: "_v2", pluralize_table_names: false)
+  end
+
+  it "takes what an on_load(:active_record) block sets on the base class" do
+    result = settings("config/initializers/ar.rb" => "ActiveSupport.on_load(:active_record) do\n  self.table_name_prefix = \"app_\"\n  self.pluralize_table_names = false\nend\n")
+
+    expect(result.first).to eq(table_name_prefix: "app_", pluralize_table_names: false)
   end
 
   it "keeps a value only the running app computes out of the settings, and names it as unread", :aggregate_failures do

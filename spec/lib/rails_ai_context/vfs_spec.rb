@@ -148,7 +148,7 @@ RSpec.describe RailsAiContext::VFS do
 
       it "resolves a namespaced controller by its route key" do
         result = described_class.resolve("rails-ai-context://controllers/admin/posts")
-        expect(JSON.parse(result.first[:text])).to include("actions")
+        expect(JSON.parse(result.first[:text])["actions"]).to eq([ "index" ])
       end
 
       # The routes resource answers this spelling, and answering "not found"
@@ -162,7 +162,7 @@ RSpec.describe RailsAiContext::VFS do
 
       it "resolves a controller whose declared name does not camelize from its path" do
         result = described_class.resolve("rails-ai-context://controllers/activitypub/inboxes")
-        expect(result.first[:text]).not_to include("not found")
+        expect(JSON.parse(result.first[:text])["actions"]).to eq([ "create" ])
       end
 
       it "caps an oversized controller payload without breaking the JSON contract" do
@@ -203,6 +203,16 @@ RSpec.describe RailsAiContext::VFS do
         expect(JSON.parse(result.first[:text])).to eq(
           "controller" => "ReportsController", "action" => "index", "error" => error, "file" => "app/controllers/reports_controller.rb"
         )
+      end
+
+      it "notes a stale or static read on the action of a controller that cannot load, as on the controller" do
+        context[:controllers][:controllers]["ReportsController"] = { error: "syntax error", file: "app/controllers/reports_controller.rb" }
+        allow(RailsAiContext::Tools::BaseTool).to receive(:stale_code_note).and_return("changed since boot")
+        allow(RailsAiContext::Tools::BaseTool).to receive(:static_tier_note).and_return("static")
+
+        data = JSON.parse(described_class.resolve("rails-ai-context://controllers/reports/index").first[:text])
+
+        expect(data).to include("error" => "syntax error", "_stale_code" => "changed since boot", "_static_tier" => "static")
       end
 
       it "includes applicable filters" do
@@ -465,6 +475,25 @@ RSpec.describe RailsAiContext::VFS do
             RailsAiContext.tier = previous_tier
             RailsAiContext.configuration.app_root = previous_root
           end
+        end
+      end
+
+      it "reads a view without building the context, with the locales the app's files declare" do
+        Dir.mktmpdir do |root|
+          FileUtils.mkdir_p(File.join(root, "app/views/posts"))
+          FileUtils.mkdir_p(File.join(root, "config/locales"))
+          File.write(File.join(root, "config/locales/fil.yml"), "fil:\n  hello: Kumusta\n")
+          File.write(File.join(root, "app/views/posts/show.fil.html.erb"), "<h1>Ipakita</h1>\n")
+          File.write(File.join(root, "app/views/posts/show.html.erb"), "<h1>Show</h1>\n")
+          allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(root))
+          RailsAiContext::Tools::BaseTool.reset_cache!
+
+          texts = %w[posts/show.html.erb posts/show].map do |path|
+            RailsAiContext::RunCache.around_app { described_class.resolve("rails-ai-context://views/#{path}").first[:text] }
+          end
+
+          expect(texts).to eq([ "<h1>Show</h1>\n" ] * 2)
+          expect(RailsAiContext).not_to have_received(:introspect)
         end
       end
 

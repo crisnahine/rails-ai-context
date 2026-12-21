@@ -5,8 +5,6 @@ module RailsAiContext
     # Enumerates Rails.application.initializers - the graph Rails assembles
     # during boot. Captures each initializer's name, the file:line where its
     # block is defined, and any declared `before:` / `after:` ordering edges.
-    #
-    # Covers RAILS_NERVOUS_SYSTEM.md §2 (Initializer graph).
     class InitializerIntrospector < Base
       extend StaticTier
       static_tier :runtime_only
@@ -48,17 +46,19 @@ module RailsAiContext
         end
       end
 
-      # Initializers defined in config/application.rb or config/initializers
-      # are the ones the user wrote. Return file + count of initializer blocks
-      # declared inside each file so AI can jump straight to user-owned code.
+      # Files under config/initializers are the ones the user wrote. Return each
+      # file, the config it sets, and a count of `initializer` blocks when it
+      # declares any, so AI can jump straight to user-owned code. Blocks in
+      # config/application.rb show up in the graph above, with their source.
       def extract_application_initializers
         PathResolver.initializer_paths(root).filter_map do |path|
-          next unless RailsAiContext::SafeFile.read(path)
+          source = RailsAiContext::SafeFile.read(path)
+          next unless source
 
           ast = SourceIntrospector.walk(path, {
             initializers: -> { Listeners::GenericMacroListener.new(:initializer) },
             config:       Listeners::ConfigAssignmentListener
-          })
+          }, source: source)
 
           entry = { file: path.sub("#{root}/", "") }
           entry[:initializers] = ast[:initializers].size if ast[:initializers].any?
@@ -75,10 +75,8 @@ module RailsAiContext
         context = init.instance_variable_get(:@context)
         if context.is_a?(Class)
           context.name || "anonymous"
-        elsif context.respond_to?(:class)
-          context.class.name || "anonymous"
         else
-          "unknown"
+          context.class.name || "anonymous"
         end
       rescue => e
         RailsAiContext.debug_fail(e, "unknown", label: "owner_name")

@@ -16,6 +16,11 @@ module RailsAiContext
     # the gem entry may load. Never prints and never exits; the binary relays
     # the lines.
     module AppRoot
+      # Set on the run a handoff starts, so the bundled copy never hands off again.
+      HANDOFF_ENV = "RAILS_AI_CONTEXT_HANDOFF"
+
+      Handoff = Struct.new(:env, :version, keyword_init: true)
+
       # root is the app the command reads, nil when there is no single one.
       # walked is nil when root is the directory the caller stood in or
       # named, else :up or :down. below lists the apps under `base`, a
@@ -23,11 +28,6 @@ module RailsAiContext
       # app above it either, or the one --app-path named. Without
       # --app-path, one app below is root; several leave root nil. cwd is
       # where the caller stood.
-      # Set on the run a handoff starts, so the bundled copy never hands off again.
-      HANDOFF_ENV = "RAILS_AI_CONTEXT_HANDOFF"
-
-      Handoff = Struct.new(:env, :version, keyword_init: true)
-
       Result = Struct.new(:root, :walked, :below, :base, :explicit, :cwd, keyword_init: true) do
         # A folder that is no app and holds apps below it: what `init` sets
         # up as a whole, where every other command needs exactly one.
@@ -76,10 +76,17 @@ module RailsAiContext
 
       # The app below root that its bin/rails names as APP_PATH, nil for none.
       def self.binstub_app(root)
-        app = app_path_dir(root)
-        app if app && app != root && SafePath.contained?(app.b, root.b) && EntryBoot.app_present?(app, allow_source_only: true)
+        app = named_below(root)
+        app if app && EntryBoot.app_present?(app, allow_source_only: true)
       end
       private_class_method :binstub_app
+
+      # The folder bin/rails's APP_PATH names when it lies below root, nil for one outside it or for none.
+      def self.named_below(root)
+        app = app_path_dir(root)
+        app if app && app != root && SafePath.contained?(app.b, root.b)
+      end
+      private_class_method :named_below
 
       # An engine's test/dummy or spec/dummy app, as dummy_app finds one where bin/rails names none (Rails 4.2 and 5.0 wrote no APP_PATH).
       def self.dummy_below(root)
@@ -217,7 +224,6 @@ module RailsAiContext
       rescue ArgumentError
         []
       end
-      private_class_method :home_dirs
 
       def self.real(path)
         SafePath.canonical(path)
@@ -229,13 +235,13 @@ module RailsAiContext
       end
       private_class_method :app_root?
 
-      # The app an engine's root boots for it: the dummy app its bin/rails
-      # names as APP_PATH, else test/dummy or spec/dummy. nil for a root with
+      # The app an engine's root boots for it: the dummy app below it that its
+      # bin/rails names as APP_PATH, else test/dummy or spec/dummy. nil for a root with
       # a config/environment.rb of its own, and for one with no dummy app.
       def self.dummy_app(root)
         return nil if File.exist?(File.join(root, "config", "environment.rb"))
 
-        candidates = [ app_path_dir(root), File.join(root, "test", "dummy"), File.join(root, "spec", "dummy") ].compact
+        candidates = [ named_below(root), File.join(root, "test", "dummy"), File.join(root, "spec", "dummy") ].compact
         candidates.find { |dir| File.exist?(File.join(dir, "config", "environment.rb")) }
       end
 

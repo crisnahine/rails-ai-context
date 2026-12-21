@@ -6,7 +6,7 @@ RSpec.describe RailsAiContext::Introspectors::RetryPolicy do
   # The macros a job introspector walk hands over, from one class's source.
   def entries_for(source)
     hits = RailsAiContext::Introspectors::SourceIntrospector.walk_source(source, {
-      macros: -> { RailsAiContext::Introspectors::Listeners::GenericMacroListener.new(*described_class::MACROS, block_source: described_class::BLOCK_MACROS) }
+      macros: -> { RailsAiContext::Introspectors::Listeners::GenericMacroListener.new(*described_class::MACROS, block_source: described_class::BLOCK_SOURCE) }
     })[:macros]
     described_class.entries(hits)
   end
@@ -39,6 +39,47 @@ RSpec.describe RailsAiContext::Introspectors::RetryPolicy do
       "retry_on Net::OpenTimeout, Timeout::Error, attempts: 3, wait: :polynomially_longer",
       "discard_on ActiveJob::DeserializationError",
       "sidekiq retry: 5"
+    ])
+  end
+
+  # The block is what ActiveJob runs once the attempts run out or on discard, in place of
+  # re-raising, so an entry without it read as if the error were raised again.
+  it "shows the block a retry_on or discard_on runs" do
+    source = <<~RUBY
+      class AlertJob
+        retry_on Timeout::Error, attempts: 3 do |job, error|
+          Alerts.notify(error)
+        end
+        discard_on ActiveJob::DeserializationError do |job, error|
+          Alerts.dropped(error)
+        end
+      end
+    RUBY
+
+    expect(entries_for(source)).to eq([
+      "retry_on Timeout::Error, attempts: 3 do |job, error| Alerts.notify(error); end",
+      "discard_on ActiveJob::DeserializationError do |job, error| Alerts.dropped(error); end"
+    ])
+  end
+
+  it "names a block in the listing form, leaving its body to the job's page" do
+    source = <<~RUBY
+      class AlertJob
+        retry_on Timeout::Error, wait: ->(count) { count * 2 } do |job, error|
+          Alerts.notify(error)
+        end
+        discard_on ActiveJob::DeserializationError
+        sidekiq_retry_in { |count| 10 * count }
+      end
+    RUBY
+    hits = RailsAiContext::Introspectors::SourceIntrospector.walk_source(source, {
+      macros: -> { RailsAiContext::Introspectors::Listeners::GenericMacroListener.new(*described_class::MACROS, block_source: described_class::BLOCK_SOURCE) }
+    })[:macros]
+
+    expect(described_class.labels(hits)).to eq([
+      "retry_on Timeout::Error, wait: ->(count) { count * 2 } (block)",
+      "discard_on ActiveJob::DeserializationError",
+      "sidekiq_retry_in (block)"
     ])
   end
 

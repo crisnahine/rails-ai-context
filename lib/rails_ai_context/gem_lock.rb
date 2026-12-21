@@ -31,9 +31,15 @@ module RailsAiContext
       "jruby" => "JRuby", "truffleruby" => "TruffleRuby", "truffleruby+graalvm" => "TruffleRuby+GraalVM",
       "mruby" => "mruby", "rbx" => "Rubinius"
     }.freeze
-    # mise's project files, highest precedence first (mise docs, configuration).
-    MISE_FILES = [ "mise.local.toml", "mise.toml", ".mise.toml", "mise/config.toml", ".mise/config.toml", ".config/mise.toml",
-                   ".config/mise/config.toml" ].freeze
+    # mise's project files, highest precedence first: mise's config/filenames.rs in reverse, every .local file over
+    # every shared one. conf.d/*.local.toml is left out: while mise's env_conf_d is off, its default, conf.d/*.toml
+    # reads those fragments with the rest.
+    MISE_FILES = %w[.mise.local.toml mise.local.toml mise/config.local.toml mise/conf.d/*/mise.local.toml
+                    .mise/config.local.toml .mise/conf.d/*/mise.local.toml .config/mise.local.toml .config/mise/mise.local.toml
+                    .config/mise/config.local.toml .config/mise/conf.d/*/mise.local.toml
+                    .mise.toml mise.toml mise/config.toml mise/conf.d/*/mise.toml mise/conf.d/*.toml .mise/config.toml
+                    .mise/conf.d/*/mise.toml .mise/conf.d/*.toml .config/mise.toml .config/mise/mise.toml .config/mise/config.toml
+                    .config/mise/conf.d/*/mise.toml .config/mise/conf.d/*.toml].freeze
     VERSION_FILES = [ ".ruby-version", ".tool-versions", *MISE_FILES ].freeze
     MISE_TOOLS = /^[ \t]*\[tools\][ \t]*$(.*?)(?=^[ \t]*\[|\z)/m
     # ruby = "3.3.6", ruby = ["3.3.6", ...] or ruby = { version = "3.3.6" }
@@ -44,18 +50,17 @@ module RailsAiContext
 
     class Spec
       # `ruby_engine` is a non-CRuby engine with its own version ("JRuby 9.4.8.0"); `outside_gemfile` is never read.
-      attr_reader :ruby_versions, :ruby_engine, :reason, :path_remotes, :outside_gemfile
+      attr_reader :ruby_versions, :ruby_engine, :reason, :outside_gemfile
       # With no lockfile, the gems the Gemfile names; nil when it names only some of them.
       attr_reader :gemfile_gems
 
-      def initialize(versions, ruby_versions: {}, ruby_engine: nil, reason: nil, absent: false, direct: nil, path_remotes: [],
+      def initialize(versions, ruby_versions: {}, ruby_engine: nil, reason: nil, absent: false, direct: nil,
                      outside_gemfile: nil, no_repo: false, gemfile_gems: nil, sources: {})
         @versions = versions
         @sources = sources
         @gemfile_gems = gemfile_gems
         @outside_gemfile = outside_gemfile
         @no_repo = no_repo
-        @path_remotes = path_remotes
         @ruby_versions = ruby_versions
         @ruby_engine = ruby_engine
         @reason = reason
@@ -155,7 +160,7 @@ module RailsAiContext
       root = root.to_s
       bundle = bundle(root)
       stamp = [ bundle.lockfile, bundle.gemfile, File.join(root, "config/boot.rb"),
-                *VERSION_FILES.map { |name| File.join(root, name) } ].map { |file| file && file_stamp(file) } << loaded?
+                *version_files(root).map { |name| File.join(root, name) } ].map { |file| file && file_stamp(file) } << loaded?
       stamp << Introspectors::GemfileGems.stamps(bundle) if loaded?
 
       MUTEX.synchronize do
@@ -304,7 +309,7 @@ module RailsAiContext
     def parse(bundle, root)
       path = bundle.lockfile
       content = SafeFile.read(path, max_size: MAX_SIZE)
-      return Spec.new({}, reason: "#{File.basename(path)} could not be read") unless content
+      return unread_lock(bundle, root, "#{File.basename(path)} could not be read") unless content
 
       versions = {}
       direct = Set.new
@@ -347,15 +352,20 @@ module RailsAiContext
       # An empty Gemfile still locks to a file with a specs: section, so no
       # gems is an answer there. A file without one is not a lockfile at all,
       # and answering it as an app with no gems denies every gem it holds.
-      return Spec.new({}, reason: "#{File.basename(path)} has no specs section") unless specs_section
+      return unread_lock(bundle, root, "#{File.basename(path)} has no specs section") unless specs_section
 
       # A gemspec or `path:` gem the Gemfile names brings its runtime dependencies in as the Gemfile's own, as Bundler resolves them.
       path_dependencies.each { |name, deps| direct.merge(deps) if direct.include?(name) }
       facts = gemfile(bundle)
-      Spec.new(versions, **declared_ruby(ruby_version, root, bundle, facts), direct: direct, path_remotes: path_remotes,
-               sources: sources)
+      Spec.new(versions, **declared_ruby(ruby_version, root, bundle, facts), direct: direct, sources: sources)
     end
     private_class_method :parse
+
+    # A lockfile that answers no gems still leaves the Gemfile and version files to say which Ruby the app declares.
+    def unread_lock(bundle, root, reason)
+      Spec.new({}, **declared_ruby(nil, root, bundle, gemfile(bundle)), reason: reason)
+    end
+    private_class_method :unread_lock
 
     # `gems` is nil when a call adds gems the Gemfile does not name (gemspec, a gem
     # or eval_gemfile whose argument is not a literal, a file left unread).
@@ -567,9 +577,20 @@ module RailsAiContext
     end
     private_class_method :read_inside
 
+    # The version files in dir, relative to it, each mise glob expanded.
+    def version_files(dir)
+      [ ".ruby-version", ".tool-versions", *mise_files(dir) ]
+    end
+
+    # The mise files in dir, relative to it, highest precedence first. A glob takes the last name first, as mise
+    # lets it win, and skips hidden names, as mise does.
+    def mise_files(dir)
+      MISE_FILES.flat_map { |pattern| pattern.include?("*") ? Dir.glob(pattern, base: dir.to_s).reverse : pattern }
+    end
+
     # The ruby tool of the mise file that wins, keyed by that file's name.
     def mise_ruby(root)
-      MISE_FILES.each do |name|
+      mise_files(root).each do |name|
         content = read_inside(root, name)
         tools = content&.[](MISE_TOOLS, 1)
         declared = version_string(tools&.[](MISE_RUBY, 1) || content&.[](MISE_RUBY_TABLE, 1)&.[](MISE_TABLE_VERSION, 1))

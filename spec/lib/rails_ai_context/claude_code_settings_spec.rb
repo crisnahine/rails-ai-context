@@ -468,11 +468,14 @@ RSpec.describe RailsAiContext::ClaudeCodeSettings do
 
     it "skips a settings file that is not JSON, not an object, or not readable" do
       FileUtils.mkdir_p(File.join(@root, ".claude", "settings.local.json"))
-      write(File.join(@root, ".claude", "settings.json"), [ 1 ])
       write(File.join(@config, "settings.json"), plugin(true))
 
-      expect(settings.plugin?).to be(true)
-      expect(settings.broken_managed_files).to eq([])
+      # The first, cut short, would turn the plugin off if it were read.
+      [ %({"enabledPlugins": {"rails-ai-context@rails-ai-context": false}), "[1]" ].each do |text|
+        File.write(File.join(@root, ".claude", "settings.json"), text)
+        expect(fresh.plugin?).to be(true)
+        expect(fresh.broken_managed_files).to eq([])
+      end
     end
 
     # Claude Code refuses to start at all while one of them is broken.
@@ -567,6 +570,16 @@ RSpec.describe RailsAiContext::ClaudeCodeSettings do
       expect(fresh.installs_for(id)).to eq([])
       expect(fresh.enabled_sessions(id)).to eq([])
       expect(fresh.installed_in?(id, @root)).to be(false)
+    end
+
+    it "names the install of an older registry that holds one install per id, not a list" do
+      id = "rails-ai-context@rails-ai-context"
+      write(registry, "plugins" => { id => { "scope" => "user", "installPath" => @dir } })
+      FileUtils.mkdir_p(File.join(@dir, "scripts"))
+      File.write(File.join(@dir, "scripts", "gem_requirement.rb"), %(GEM_REQUIREMENT = ">= 5.38.0"\n))
+      expect(settings.installed_in?(id, @root)).to be(true)
+      expect(settings.installs_for(id)).to eq([ described_class::Install.new(scope: "user", path: nil) ])
+      expect(settings.plugin_gem_requirement).to eq([ ">= 5.38.0" ])
     end
 
     it "names the settings file whose value holds, and every id the plugin runs under" do

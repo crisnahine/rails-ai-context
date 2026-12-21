@@ -10,6 +10,11 @@ RSpec.describe RailsAiContext::Introspectors::PgNaming do
       expect(described_class.extension_name("plpgsql", "pg_catalog", %w[public], "8.1.4")).to eq("pg_catalog.plpgsql")
     end
 
+    it "takes a Rails 8.0 prerelease's rules" do
+      expect(described_class.extension_name("hstore", "public", %w[app public], "8.0.0.rc1")).to eq("public.hstore")
+      expect(described_class.extension_name("hstore", "public", %w[app public], "7.2.0.rc1")).to eq("hstore")
+    end
+
     it "names every extension bare before Rails 8.0" do
       expect(described_class.extension_name("hstore", "public", %w[app public], "7.2.4")).to eq("hstore")
       expect(described_class.extension_name("plpgsql", "pg_catalog", %w[public], "7.0.10")).to eq("plpgsql")
@@ -123,6 +128,9 @@ RSpec.describe RailsAiContext::Introspectors::PgNaming do
     it "writes create_schema from Rails 7.1" do
       expect(described_class.dump_lists_schemas?("7.1.6")).to be(true)
       expect(described_class.dump_lists_schemas?("7.0.10")).to be(false)
+      expect(described_class.dump_lists_schemas?("7.1.0.rc1")).to be(true)
+      expect(described_class.dump_lists_schemas?("7.1.0.beta1")).to be(false)
+      expect(described_class.dump_qualifies_names?("8.1.0.beta1")).to be(true)
     end
   end
 

@@ -3,8 +3,9 @@
 module RailsAiContext
   # The `detail` parameter shared by most tools. Values arrive over the wire as
   # strings, so this stays string-compatible rather than wrapping them; what it
-  # adds is one definition of the allowed values, so callers ask this module
-  # instead of comparing literals.
+  # adds is one definition of the allowed values, which every tool's schema and
+  # BaseTool's normalizer read. Tools still branch on the normalized strings
+  # (`when "full"`), so a misspelled branch is not caught here.
   module DetailLevel
     SUMMARY  = "summary"
     STANDARD = "standard"
@@ -16,9 +17,10 @@ module RailsAiContext
     # The `detail` property tools publish in their input schema. Tools pass
     # their own wording and get the type and the enum from here, so the
     # advertised values and the normalizer cannot drift apart. Spelling the
-    # values in a tool instead fails the enum-ownership spec.
-    def self.schema(description)
-      { type: "string", enum: ALL, description: description }
+    # values in a tool instead fails the enum-ownership spec. A config section's
+    # renderer passes none: rails_get_config publishes its wording.
+    def self.schema(description = nil)
+      { type: "string", enum: ALL, description: description }.compact
     end
 
     def self.valid?(detail)

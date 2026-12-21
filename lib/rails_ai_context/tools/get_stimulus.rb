@@ -74,10 +74,11 @@ module RailsAiContext
             return text_response("No controllers at offset #{page[:offset]}. Total: #{total}. Use `offset:0` to start over.")
           end
 
-          pagination_hint = page[:offset] + page[:limit] < total ? "\n_Showing #{controllers.size} of #{total}. Use `offset:#{page[:offset] + page[:limit]}` for more. cache_key: #{cache_key}_" : ""
+          pagination_hint = page[:hint].empty? ? "" : "\n#{page[:hint]}"
           # A controller registered from a package has no source here to read,
           # so it is named with its package rather than filed as lifecycle-only.
-          own = controllers.reject { |c| c[:package] }
+          own = controllers.reject { |c| c[:package] || c[:error] }
+          unread = controllers.select { |c| c[:error] && !c[:package] }
           packaged = controllers.select { |c| c[:package] }
           pagination_hint = "\n_Registered from a package (source not read): #{packaged.map { |c| "#{c[:name]} (`#{c[:package]}`)" }.join(', ')}_#{pagination_hint}" if packaged.any?
           inferred = controllers.select { |c| c[:identifier_inferred] }.map { |c| c[:name] }
@@ -103,6 +104,7 @@ module RailsAiContext
               names = empty.map { |c| c[:name] }.join(", ")
               lines << "- _#{names}_ (lifecycle only)"
             end
+            unread.each { |ctrl| lines << Serializers::SectionFacts.unread_row("- **#{ctrl[:name]}**", ctrl) }
             lines << "" << "_Use `controller:\"name\"` for full detail._#{pagination_hint}"
             text_response(lines.join("\n"))
 
@@ -130,6 +132,7 @@ module RailsAiContext
               names = empty.map { |c| c[:name] }.join(", ")
               lines << "_Lifecycle only (no targets/values/actions): #{names}_"
             end
+            unread.each { |ctrl| lines << Serializers::SectionFacts.unread_row("## #{ctrl[:name]}", ctrl) }
 
             # Cross-controller composition
             if data[:cross_controller_composition]&.any?
@@ -142,7 +145,7 @@ module RailsAiContext
 
           when "full"
             lines = [ "# Stimulus Controllers (#{total})", "" ]
-            lines << "_HTML naming: `data-controller=\"my-name\"` (dashes in HTML, underscores in filenames)_" << ""
+            lines << "_HTML naming: `data-controller` takes the name in each heading, the one the app registers or else the file's path with dashes for underscores and `--` for folders._" << ""
             controllers.each do |ctrl|
               lines << format_controller_full(ctrl) << ""
             end
@@ -154,6 +157,7 @@ module RailsAiContext
               lines << ""
             end
 
+            lines << pagination_hint unless pagination_hint.empty?
             text_response(lines.join("\n"))
 
           end
@@ -195,6 +199,8 @@ module RailsAiContext
 
       private_class_method def self.format_controller_full(ctrl)
         lines = [ "## #{ctrl[:name]}" ]
+        unread = Serializers::SectionFacts.unread_marker(ctrl)
+        lines << "- **Source:** #{unread}, so its targets, values and actions are unknown" if unread
         lines << "- **Targets:** #{ctrl[:targets].join(', ')}" if ctrl[:targets]&.any?
         lines << "- **Actions:** #{ctrl[:actions].join(', ')}" if ctrl[:actions]&.any?
         lines << "- **Values:** #{ctrl[:values].map { |k, v| "#{k}:#{v}" }.join(', ')}" if ctrl[:values]&.any?
@@ -248,8 +254,9 @@ module RailsAiContext
       end
 
       private_class_method def self.generate_html_attrs(ctrl)
-        # Stimulus uses dashes in HTML, underscores only in filenames
-        html_name = ctrl[:name].tr("_", "-")
+        # The name is already the identifier Stimulus matches: a file's path is
+        # dashed by the introspector, and a registered name is used as written.
+        html_name = ctrl[:name]
         attrs = []
         attrs << "data-controller=\"#{html_name}\""
 
@@ -309,7 +316,7 @@ module RailsAiContext
       private_class_method def self.find_views_using(controller_name)
         root = rails_app.root.to_s
         real_root = File.realpath(root)
-        token = controller_name.to_s.tr("_", "-")
+        token = controller_name.to_s
         view_dirs = RailsAiContext::PathResolver.view_dirs(root)
 
         hits = Introspectors::StimulusIntrospector.template_files(root).filter_map do |path|

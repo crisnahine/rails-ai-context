@@ -140,14 +140,13 @@ RSpec.describe RailsAiContext::Fingerprinter::Snapshot do
     end
 
     it "lets a young file settle, reading it no longer" do
-      path = write("app/models/post.rb", "class Post\n  has_many :tags\nend\n")
+      write("app/models/post.rb", "class Post\n  has_many :tags\nend\n")
       snapshot.changed?
       age("app/models/post.rb")
       snapshot.changed?
 
       expect(Digest::SHA256).not_to receive(:file)
       expect(snapshot.changed?).to be(false)
-      expect(File.read(path)).to include("has_many :tags")
     end
 
     it "lists a directory again only once its stat moves" do

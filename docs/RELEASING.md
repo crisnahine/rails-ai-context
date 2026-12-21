@@ -29,21 +29,29 @@ pushed.
    MCP registry. The workflow rewrites `server.json` in its own checkout and
    commits the bump back to `main` on its own, so a stale value there costs an
    extra bot commit rather than a failed release. Bump both in the release
-   commit anyway.
+   commit anyway. `mcpb/manifest.json` keeps `0.0.0`: the publish job writes
+   the tag's version into its own copy, checks it with the mcpb CLI, packs
+   `mcpb/` and uploads the bundle the registry entry points at.
 4. **Prose that names the last version goes stale where no check can see it.**
    `docs/COMPATIBILITY.md` names the release its proof sources come from. Grep
    the tree for the previous version before committing. The repository's About
    text on GitHub names the tool count, and no check reads it:
    `gh repo edit --description` changes it.
-5. **The copy-paste prompts name a version floor.** `docs/PROMPTS.md` (and the
-   README's copy of the recommended prompt) tells the AI tool to install
-   `>= 5.35.0`, the first release with the install flags. If the release that
-   first ships them gets another number, change every `5.35.0` there to it.
-   Tag that release in the same session as the merge: until it is on
-   RubyGems, a prompt pasted from the README on `main` cannot install it.
-   A change to the install, its flags or a prompt is proven by the prompt
-   bench in the qa-rails-ai-context skill (`prompt-bench.py`), not by
-   `docs_prompts_spec`, which only checks that each flag exists.
+5. **The copy-paste prompts name one version floor.** `docs/PROMPTS.md` (and
+   the README's copy of the recommended prompt) tells the AI tool to install
+   `>= 5.35.1`, the first release with every flag and tool the prompts use:
+   the install flags came in 5.35.0, the config sections in 5.35.1. It is one
+   number for the whole page, because the daily-work prompts have no
+   install step and run on what an install prompt put there. When a prompt
+   starts using a flag or command a later release adds, raise every `5.35.1`
+   there to that release, and tag it in the same session as the merge: until
+   it is on RubyGems, a prompt pasted from the README on `main` cannot install
+   it. `docs_prompts_spec` fails while the page and this item name different
+   floors.
+   Beyond that, `docs_prompts_spec` checks only the prompts' text: links,
+   flags, tool names and that no prompt asks the user anything. For a changed
+   install, flag or prompt, also paste each changed prompt into a fresh AI
+   session on a copy of `spec/fixtures/static_app` and read what it did.
 
 6. **The plugin ships from `main`, not from the tag.** Claude Code versions
    `plugins/rails-ai-context` by commit, so a change there reaches users on

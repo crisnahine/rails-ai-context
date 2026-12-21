@@ -72,16 +72,22 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
     { schema: RailsAiContext::Introspectors::SchemaIntrospector.new(RailsAiContext::StaticApp.new(@root)).static_call, models: {} }
   end
 
-  # Runs the migration the advisor writes up, then down, on the connection.
-  def advise_and_run(ways: %i[up down], **params)
-    allow(described_class).to receive(:cached_context).and_return(context)
+  # The migration the advisor writes up for the params, loaded, and its code.
+  def advised_migration(**params)
     text = described_class.call(**params).content.first[:text]
     code = text[/```ruby\n(.*?)```/m, 1] or raise "no migration in #{text}"
-    name = code[/class (\w+)/, 1]
-    holder = Module.new
-    holder.module_eval(code)
-    migration = holder.const_get(name)
-    ways.each { |way| migration.new.tap { |m| m.verbose = false }.exec_migration(conn, way) }
+    [ Module.new.tap { |m| m.module_eval(code) }.const_get(code[/class (\w+)/, 1]), code ]
+  end
+
+  def run_migration(migration, way)
+    migration.new.tap { |m| m.verbose = false }.exec_migration(conn, way)
+  end
+
+  # Runs the migration the advisor writes up, then down, on the connection.
+  def advise_and_run(**params)
+    allow(described_class).to receive(:cached_context).and_return(context)
+    migration, code = advised_migration(**params)
+    %i[up down].each { |way| run_migration(migration, way) }
     code
   end
 
@@ -96,12 +102,10 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
     columns.each do |name|
       it "leaves after remove_column #{name} runs up what dropping #{name} leaves" do
         allow(described_class).to receive(:cached_context).and_return(context)
-        code = described_class.call(action: "remove_column", table: "rac_people", column: name).content.first[:text][/```ruby\n(.*?)```/m, 1]
-        migration = Module.new.tap { |m| m.module_eval(code) }.const_get(code[/class (\w+)/, 1])
-        run = ->(way) { migration.new.tap { |m| m.verbose = false }.exec_migration(conn, way) }
-        run.(:up)
+        migration, = advised_migration(action: "remove_column", table: "rac_people", column: name)
+        run_migration(migration, :up)
         advised = table_shape(name)
-        run.(:down)
+        run_migration(migration, :down)
         refused = 0
         begin
           conn.remove_column :rac_people, name
@@ -146,11 +150,10 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
         keys << pair
       end
       allow(described_class).to receive(:cached_context).and_return(composite)
-      code = described_class.call(action: "remove_column", table: "rac_people", column: "owner_code").content.first[:text][/```ruby\n(.*?)```/m, 1]
-      migration = Module.new.tap { |m| m.module_eval(code) }.const_get(code[/class (\w+)/, 1])
-      migration.new.tap { |m| m.verbose = false }.exec_migration(conn, :up)
+      migration, = advised_migration(action: "remove_column", table: "rac_people", column: "owner_code")
+      run_migration(migration, :up)
       expect(server_keys.map(&:first)).to eq(before.map(&:first) - [ "fk_people_pair" ])
-      migration.new.tap { |m| m.verbose = false }.exec_migration(conn, :down)
+      run_migration(migration, :down)
       expect(server_keys).to eq(before)
     end
   end
@@ -169,12 +172,11 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
         ctx[:schema][:tables]["rac_people"][:foreign_keys] << pair
       end
       allow(described_class).to receive(:cached_context).and_return(composite)
-      code = described_class.call(action: "remove_column", table: "rac_people", column: "owner_code").content.first[:text][/```ruby\n(.*?)```/m, 1]
+      migration, code = advised_migration(action: "remove_column", table: "rac_people", column: "owner_code")
       expect(code).to include("fk_rails_0123456789")
-      migration = Module.new.tap { |m| m.module_eval(code) }.const_get(code[/class (\w+)/, 1])
-      migration.new.tap { |m| m.verbose = false }.exec_migration(conn, :up)
+      run_migration(migration, :up)
       expect(server_keys.map(&:first)).to eq(before.map(&:first) - [ "fk_rails_0123456789" ])
-      migration.new.tap { |m| m.verbose = false }.exec_migration(conn, :down)
+      run_migration(migration, :down)
       expect(server_keys).to eq(before)
     end
   end
@@ -247,11 +249,9 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       allow(introspector).to receive(:connection).and_return(conn)
       booted = { schema: { adapter: "postgresql", tables: { "rac_people" => { columns: introspector.send(:extract_columns, "rac_people") } } }, models: {} }
       allow(described_class).to receive(:cached_context).and_return(booted)
-      code = described_class.call(action: "remove_column", table: "rac_people", column: "prefs").content.first[:text][/```ruby\n(.*?)```/m, 1]
+      migration, code = advised_migration(action: "remove_column", table: "rac_people", column: "prefs")
       expect(code).to include("default: #{{ "a" => nil, "b" => [ 1, nil ] }.inspect}")
-      holder = Module.new.tap { |m| m.module_eval(code) }
-      migration = holder.const_get(code[/class (\w+)/, 1])
-      %i[up down].each { |way| migration.new.tap { |m| m.verbose = false }.exec_migration(conn, way) }
+      %i[up down].each { |way| run_migration(migration, way) }
       expect(column_line("prefs")).to eq(before)
     end
 

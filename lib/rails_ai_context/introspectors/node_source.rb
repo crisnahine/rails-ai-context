@@ -15,15 +15,21 @@ module RailsAiContext
       module_function
 
       # @param node [Prism::Node]
+      # @param source [String, nil] text with the same byte offsets as the parsed source, sliced in its
+      #   place: RubySource.without_comments_bytes, never the character-preserving without_comments
       # @return [String] the node's slice, followed by the body of every
       #   heredoc it opens whose body lies past its end
-      def text(node)
+      def text(node, source = nil)
         trailing = heredocs(node).select { |doc| body_end(doc).end_offset > node.location.end_offset }
-        return node.slice if trailing.empty?
+        return slice(node.location, source) if trailing.empty?
 
         first = trailing.min_by { |doc| body_start(doc).start_offset }
         last = trailing.max_by { |doc| body_end(doc).end_offset }
-        "#{node.slice}\n#{body_start(first).join(body_end(last)).slice}"
+        "#{slice(node.location, source)}\n#{slice(body_start(first).join(body_end(last)), source)}"
+      end
+
+      def slice(location, source)
+        source ? source.byteslice(location.start_offset, location.length) : location.slice
       end
 
       # A plain literal's value, which redaction judges under the name it is assigned to; any other

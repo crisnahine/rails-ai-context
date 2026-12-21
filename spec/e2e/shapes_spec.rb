@@ -5,16 +5,13 @@ require "open3"
 
 # Nonstandard app shapes: packwerk packs/, in-repo engines/, Rails 8
 # multi-database schema dumps, Mongoid apps, and auto_mount from a user
-# initializer. One shared app, mutated per example group and cleaned up,
+# initializer. One copy of the shared app, mutated per example group and cleaned up,
 # plus a bare fake directory for the Mongoid case (static tier needs no
 # bootable app at all).
 RSpec.describe "E2E: app shapes", type: :e2e do
   before(:all) do
-    @builder = E2E::TestAppBuilder.new(
-      parent_dir: E2E.root,
-      name: "shapes_app",
-      install_path: :in_gemfile
-    ).build!
+    source = E2E.shared_app(install_path: :in_gemfile)
+    @builder = source.copy_to(parent_dir: File.join(E2E.root, "shapes"), name: "blog")
     @cli = E2E::CliRunner.new(@builder)
   end
 
@@ -92,34 +89,28 @@ RSpec.describe "E2E: app shapes", type: :e2e do
 
     after(:all) { FileUtils.rm_rf(@mongoid_dir) }
 
-    # CliRunner#run always chdirs into the *primary* test app before running
-    # a command, so it can't target a second, unrelated directory. Build the
-    # same command line CliRunner would build and run it directly via Open3
-    # from outside both app directories - the only way to prove --app-path
-    # (not an ambient cwd match) resolves this bare Mongoid dir. cli_prefix
-    # is private (see spec/e2e/static_tier_spec.rb's "--app-path from
-    # outside the app directory" example for the same pattern). Flag order
-    # matters: --app-path/--no-boot must precede the tool name because
-    # `stop_on_unknown_option! :tool` only starts passing tokens straight
-    # through as tool args once it hits the first positional (the name).
+    # Runs from outside both app directories - the only way to prove
+    # --app-path (not an ambient cwd match) resolves this bare Mongoid dir.
+    # Flag order matters: --app-path/--no-boot must precede the tool name
+    # because `stop_on_unknown_option! :tool` only starts passing tokens
+    # straight through as tool args once it hits the first positional (the
+    # name).
     def run_against_mongoid(*tool_args)
-      cmd = @cli.send(:cli_prefix) + [ "tool", "--app-path", @mongoid_dir, "--no-boot", *tool_args ]
-      stdout, stderr, status = Open3.capture3(@builder.env, *cmd, chdir: Dir.tmpdir)
-      [ stdout, stderr, status ]
+      @cli.cli("tool", "--app-path", @mongoid_dir, "--no-boot", *tool_args, chdir: Dir.tmpdir)
     end
 
     it "schema reports the honest Mongoid signal" do
-      stdout, stderr, status = run_against_mongoid("schema")
-      expect(status.exitstatus).to eq(0), stderr
-      expect(stdout).to include("UNAVAILABLE")
-      expect(stdout).to include("Mongoid")
+      result = run_against_mongoid("schema")
+      expect(result.exit_status).to eq(0), result.to_s
+      expect(result.stdout).to include("UNAVAILABLE")
+      expect(result.stdout).to include("Mongoid")
     end
 
     it "model details show fields and embeds" do
-      stdout, stderr, status = run_against_mongoid("model_details", "--model", "Customer")
-      expect(status.exitstatus).to eq(0), stderr
-      expect(stdout).to include("name")
-      expect(stdout).to match(/embeds_many|orders/)
+      result = run_against_mongoid("model_details", "--model", "Customer")
+      expect(result.exit_status).to eq(0), result.to_s
+      expect(result.stdout).to include("name")
+      expect(result.stdout).to match(/embeds_many|orders/)
     end
   end
 

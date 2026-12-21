@@ -7,16 +7,6 @@ require "tmpdir"
 RSpec.describe RailsAiContext::Tools::GetTurboMap do
   before { described_class.reset_cache! }
 
-  describe ".call with no turbo usage" do
-    it "reports no turbo streams or frames detected" do
-      result = described_class.call
-      text = result.content.first[:text]
-      expect(text).to include("Turbo Map")
-      # The test app may or may not have turbo usage; either show results or say none
-      expect(text).to be_a(String)
-    end
-  end
-
   describe ".call with detail:summary" do
     it "returns summary counts" do
       result = described_class.call(detail: "summary")
@@ -55,8 +45,6 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
     end
   end
 
-  # bazaar's stream:"nope" answered with the whole map and no word that
-  # nothing matched: the frames and responses are not streams to filter.
   describe ".call with stream filter" do
     it "says no stream matches a filter that matches none" do
       result = described_class.call(stream: "nonexistent_stream_xyz", detail: "standard")
@@ -68,10 +56,12 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
   end
 
   describe ".call with controller filter" do
+    # The test app's posts views hold its two frames.
     it "filters results by controller name" do
-      result = described_class.call(controller: "nonexistent_controller_xyz")
-      text = result.content.first[:text]
-      expect(text).to include("Turbo Map")
+      expect(described_class.call(controller: "posts").content.first[:text])
+        .to include("(`app/views/posts/show.html.erb:1`)")
+      expect(described_class.call(controller: "nonexistent_controller_xyz").content.first[:text])
+        .not_to include("app/views/posts/")
     end
 
     # `blog_posts` is its own controller with its own views, and a substring
@@ -104,16 +94,18 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
     it "reports no matching turbo usage with bad controller filter" do
       result = described_class.call(controller: "nonexistent_controller_xyz", detail: "standard")
       text = result.content.first[:text]
-      expect(text).to match(/No Turbo usage matching|Turbo Map/)
+      expect(text).to include("No Turbo usage matching controller:\"nonexistent_controller_xyz\"")
+      expect(text).not_to include("Turbo Stream Templates")
     end
   end
 
   describe "turbo stream response detection" do
     it "detects turbo stream templates from test app" do
       # The test app has spec/internal/app/views/posts/create.turbo_stream.erb
-      result = described_class.call(detail: "summary")
-      text = result.content.first[:text]
-      expect(text).to include("Turbo")
+      expect(described_class.call(detail: "summary").content.first[:text])
+        .to include("- **Turbo Stream templates:** 1 (`.turbo_stream.erb` view templates)")
+      expect(described_class.call(detail: "standard").content.first[:text])
+        .to include("- `posts/create.turbo_stream.erb`")
     end
   end
 
@@ -167,6 +159,55 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
       text = described_class.call(detail: "full").content.first[:text]
 
       expect(text).to include("- `PostsController#create`")
+    end
+  end
+
+  describe "a controller filter over Turbo Stream responses and templates" do
+    before do
+      allow(described_class).to receive(:cached_context).and_return(
+        turbo: turbo_section_of_an_empty_app.merge(
+          turbo_stream_responses: [ { controller: "PostsController", action: "create" } ],
+          turbo_streams: [ "posts/create.turbo_stream.erb" ]
+        )
+      )
+    end
+
+    it "leaves out another controller's actions and templates and says nothing matched" do
+      result = described_class.call(controller: "comments", detail: "standard")
+      text = result.content.first[:text]
+
+      expect(text).not_to include("PostsController#create")
+      expect(text).not_to include("posts/create.turbo_stream.erb")
+      expect(text).to include("No Turbo usage matching controller:\"comments\"")
+    end
+
+    it "keeps them for the controller, named as the map names it or by its views" do
+      %w[posts PostsController].each do |name|
+        text = described_class.call(controller: name, detail: "standard").content.first[:text]
+
+        expect(text).to include("- `PostsController#create`")
+        expect(text).to include("- `posts/create.turbo_stream.erb`")
+      end
+    end
+
+    it "says nothing matched when the only broadcast is another model's" do
+      allow(described_class).to receive(:cached_context).and_return(
+        turbo: turbo_section_of_an_empty_app.merge(
+          model_broadcasts: [ { model: "Comment", macro: "broadcasts_to", stream: "post", streams: [ [ { expr: "post" } ] ],
+                                file: "app/models/comment.rb", line: 3 } ]
+        )
+      )
+      text = described_class.call(controller: "nonexistent_xyz", detail: "standard").content.first[:text]
+
+      expect(text).not_to include("Model Broadcasts")
+      expect(text).to include("No Turbo usage matching controller:\"nonexistent_xyz\"")
+    end
+
+    it "counts only the controller's responses in the summary" do
+      text = described_class.call(controller: "comments", detail: "summary").content.first[:text]
+
+      expect(text).not_to include("Turbo Stream responses:")
+      expect(text).not_to include("Turbo Stream templates:")
     end
   end
 
@@ -299,8 +340,38 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
 
         **Warnings:** 2 potential mismatch(es) detected
 
-        _Use `detail:"standard"` for stream wiring, or `stream:"name"` to filter._
+        _Use `detail:"full"` for stream wiring, or `stream:"name"` to filter._
       TEXT
+    end
+
+    context "when a collector failed inside the turbo section" do
+      before do
+        context = IntrospectedFixture.context.merge(_warnings: [ { introspector: "turbo", collector: "extract_turbo_frames", error: "boom" } ])
+        allow(described_class).to receive(:cached_context).and_return(context)
+      end
+
+      let(:note) { "_Partial answer: extract_turbo_frames failed in the turbo section (boom). What it reads is missing here, not empty._" }
+
+      it "names the collector and the error" do
+        expect(rendered(detail: "standard")).to include(note)
+      end
+
+      it "names them on an answer the filter ends early" do
+        expect(rendered(stream: "no_such_stream")).to include(note)
+      end
+    end
+
+    it "says nothing of a collector that failed in another section" do
+      context = IntrospectedFixture.context.merge(_warnings: [ { introspector: "models", collector: "extract_scopes", error: "boom" } ])
+      allow(described_class).to receive(:cached_context).and_return(context)
+
+      expect(rendered(detail: "standard")).not_to include("Partial answer")
+    end
+
+    it "sends the summary reader to a detail that renders the stream wiring" do
+      level = rendered(detail: "summary")[/`detail:"(\w+)"` for stream wiring/, 1]
+
+      expect(rendered(detail: level)).to include("## Stream Wiring")
     end
 
     it "renders the standard wiring" do
@@ -321,7 +392,7 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
         - `posts/create.turbo_stream.erb`
 
         ## Model Broadcasts (1)
-        - **Comment** `broadcasts_to` (`app/models/comment.rb:7`)
+        - **Comment** `broadcasts_to` → stream: `post, comments` (`app/models/comment.rb:7`)
 
         ## Stream Subscriptions (1)
         - `turbo_stream_from` `@post` (`app/views/posts/index.html.erb:1`)
@@ -360,6 +431,7 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
         ## Model Broadcasts (1)
         ### Comment - `broadcasts_to`
         - **File:** `app/models/comment.rb:7`
+        - **Stream:** `post, comments`
         - **Snippet:** `broadcasts_to ->(comment) { [comment.post, :comments] }`
 
         ## Stream Subscriptions (1)
@@ -396,8 +468,13 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
       TEXT
     end
 
-    it "keeps the whole map under a controller filter that matches every view" do
-      expect(rendered(detail: "standard", controller: "posts")).to eq(rendered(detail: "standard"))
+    # Comment broadcasts to `post, comments`, which no posts view subscribes to.
+    it "keeps every view's entries under a controller filter that matches every view, and no broadcast they do not hear" do
+      unheard = rendered(detail: "standard")
+                .sub("## Model Broadcasts (1)\n- **Comment** `broadcasts_to` → stream: `post, comments` (`app/models/comment.rb:7`)\n\n", "")
+                .sub("- Broadcast to `post, comments` has no matching `turbo_stream_from` (Comment.broadcasts_to (app/models/comment.rb:7))\n", "")
+
+      expect(rendered(detail: "standard", controller: "posts")).to eq(unheard)
     end
 
     it "filters broadcasts and subscriptions on the stream name or snippet" do
@@ -421,6 +498,7 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
         ## Model Broadcasts (1)
         ### Comment - `broadcasts_to`
         - **File:** `app/models/comment.rb:7`
+        - **Stream:** `post, comments`
         - **Snippet:** `broadcasts_to ->(comment) { [comment.post, :comments] }`
 
         ## Turbo Frames (3)
@@ -447,8 +525,6 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
     end
   end
 
-  # bazaar wires all four of its streams, and the map called every one
-  # unwired: array streams read as "(dynamic)" and were never compared.
   describe "stream wiring by the records and names a stream is built from" do
     let(:models) do
       {
@@ -543,14 +619,21 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
       expect(text).not_to include("Subscription to `Current.user, notifications`")
     end
 
-    # The blog's comments filter kept the model broadcasts but none of the
-    # post views that hear them, and called three wired streams unheard.
     it "judges a filtered stream against every subscriber the app has" do
-      text = described_class.call(detail: "full", controller: "reports").content.first[:text]
+      turbo[:stream_subscriptions] << { stream: "@product", parts: [ { expr: "@product" } ], file: "app/views/dashboards/show.html.erb", line: 4 }
+      text = described_class.call(detail: "full", controller: "dashboards").content.first[:text]
 
-      expect(wiring(text, "@product")).to include("**Subscribers:** `app/views/products/show.html.erb:2`")
+      expect(wiring(text, "@product")).to include("**Subscribers:** `app/views/products/show.html.erb:2`, `app/views/dashboards/show.html.erb:4`")
       expect(text).not_to include("Broadcast to `self` has no matching")
       expect(text).to include("Broadcast to `products` has no matching `turbo_stream_from`")
+    end
+
+    it "keeps only the model broadcasts that feed the controller's views or sit in its path" do
+      text = described_class.call(detail: "standard", controller: "reports").content.first[:text]
+
+      expect(text).not_to include("Product")
+      expect(described_class.call(detail: "summary", controller: "reports").content.first[:text]).to include("**Model broadcasts:** 0")
+      expect(described_class.call(detail: "standard", controller: "products").content.first[:text]).to include("**Product** `broadcasts_refreshes`")
     end
 
     it "says it can't tell where a stream names nothing it resolves, and warns only where it is sure" do
@@ -560,11 +643,71 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
       expect(text).not_to include("Subscription to `@report, rows`")
       expect(text).to include("Broadcast to `products` has no matching `turbo_stream_from`")
     end
+
+    it "says it can't tell where a model broadcast's lambda names no stream it reads" do
+      models["Message"] = { associations: [ { type: "belongs_to", name: "room" } ] }
+      turbo[:model_broadcasts] = [
+        { model: "Message", macro: "broadcasts_to", stream: nil, streams: nil, file: "app/models/message.rb", line: 3 }
+      ]
+      turbo[:explicit_broadcasts] = []
+      turbo[:stream_subscriptions] = [
+        { stream: "room_{id}", parts: nil, file: "app/views/rooms/show.html.erb", line: 1 }
+      ]
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(wiring(text, "room_{id}")).to include("_Can't tell whether `Message.broadcasts_to (app/models/message.rb:3)` broadcasts here")
+      expect(text).not_to include("Subscription to `room_{id}` has no matching broadcast")
+    end
+  end
+
+  describe "a subscription or broadcast whose stream cannot be read" do
+    before do
+      allow(described_class).to receive(:cached_context).and_return(models: {}, turbo: turbo)
+    end
+
+    let(:turbo) do
+      {
+        model_broadcasts: [],
+        explicit_broadcasts: [
+          { method: "broadcast_append_to", stream: "orders", parts: [ { literal: "orders" } ], owner: "Order",
+            file: "app/models/order.rb", line: 4 }
+        ],
+        stream_subscriptions: [
+          { stream: "*streams", parts: nil, file: "app/views/feeds/show.html.erb", line: 2 }
+        ]
+      }
+    end
+
+    it "does not call a splat subscription unmatched or the broadcast it may hear unheard" do
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).not_to include("has no matching")
+      expect(text).to include("`app/views/feeds/show.html.erb:2`")
+      expect(text).to include("stream this reading cannot name")
+    end
+
+    it "does not warn about a splat subscription when the app has no broadcast at all" do
+      turbo[:explicit_broadcasts] = []
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).not_to include("has no matching broadcast")
+      expect(text).not_to include("No broadcasters found for this stream")
+    end
+
+    it "does not call a broadcast with unreadable parts unheard" do
+      turbo[:explicit_broadcasts] = [
+        { method: "broadcast_append_to", stream: "(dynamic)", parts: nil, owner: "Order", file: "app/models/order.rb", line: 6 }
+      ]
+      turbo[:stream_subscriptions] = [
+        { stream: "orders", parts: [ { literal: "orders" } ], file: "app/views/orders/index.html.erb", line: 1 }
+      ]
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).not_to include("has no matching")
+    end
   end
 
   describe "more turbo_stream responses than the section prints" do
-    before { described_class.reset_cache! }
-
     before do
       responses = (1..20).map { |n| { controller: "PostsController", action: "act#{n}" } }
       allow(described_class).to receive(:cached_context).and_return(turbo: { turbo_stream_responses: responses })
@@ -582,6 +725,28 @@ RSpec.describe RailsAiContext::Tools::GetTurboMap do
 
       expect(text).to include("act20")
       expect(text).not_to include("Showing 15 of 20")
+    end
+  end
+
+  describe "more turbo_stream templates than the section prints" do
+    before do
+      templates = (1..30).map { |n| "posts/act#{n}.turbo_stream.erb" }
+      allow(described_class).to receive(:cached_context).and_return(turbo: { turbo_streams: templates })
+    end
+
+    it "says how many templates it showed and how to see the rest" do
+      text = described_class.call.content.first[:text]
+
+      expect(text).to include("## Turbo Stream Templates (30)")
+      expect(text).to include("Showing 20 of 30")
+      expect(text).not_to include("act21.turbo_stream.erb")
+    end
+
+    it "prints every template in full detail" do
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).to include("act30.turbo_stream.erb")
+      expect(text).not_to include("Showing 20 of 30")
     end
   end
 end

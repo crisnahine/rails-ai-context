@@ -320,8 +320,9 @@ module RailsAiContext
                 next
               end
               lines << "    describe \".#{scope_name}\" do"
+              # An empty example passes; skip reports it pending until someone writes it.
               lines << "      it \"returns expected records\" do"
-              lines << "        # TODO: create test data and verify scope behavior"
+              lines << "        skip \"TODO: create test data and verify scope behavior\""
               lines << "      end"
               lines << "    end"
             end
@@ -355,7 +356,7 @@ module RailsAiContext
             callbacks.each do |type, methods|
               Array(methods).each do |m|
                 lines << "    it \"#{type} #{callback_example_subject(m)}\" do"
-                lines << "      # TODO: verify callback behavior"
+                lines << "      skip \"TODO: verify callback behavior\""
                 lines << "    end"
               end
             end
@@ -379,15 +380,27 @@ module RailsAiContext
           setup_var = record_name(name)
           setup_var += "_record" if TEST_CASE_IVARS.include?(setup_var)
           fixture_set, fixture_key = model_fixture(name, table, tests_data)
+          # With no table in the schema no column is known, and a record made up from none is a bare new.
+          schema = cached_context[:schema]
+          columns_known = RailsAiContext::Payload.schema_table(schema, table)
           # Determine data setup: factory > fixture > inline
           lines << "  setup do"
           if factory
             lines << "    @#{setup_var} = #{factory_bot(:create)}(:#{factory})"
           elsif fixture_key
             lines << "    @#{setup_var} = #{fixture_accessor(fixture_set)}(:#{fixture_key})"
+          elsif columns_known && (setup_record = placeholder_record(name, [], dropped = []))
+            lines.push(*unknown_enum_todos(dropped, name, "    "), "    # TODO: adjust these attributes if validations reject the placeholder values")
+            lines << "    @#{setup_var} = #{name}.new#{"(#{setup_record})" unless setup_record == "{  }"}"
           else
             lines << "    # TODO: no #{table || name} fixture found; build a valid record here"
             lines << "    @#{setup_var} = #{name}.new"
+          end
+          # A bare new record fails every validation at once, so an assert_not valid? on it passes for any rule.
+          valid_setup = factory || fixture_key || setup_record
+          unless valid_setup
+            schema_gap = SectionFetch.usable?(schema) ? "the schema lists no #{table || name.tableize} table" : "no schema was read"
+            setup_block = unbuildable_reason(name) || "#{schema_gap}, so no valid #{name} can be made up"
           end
           lines << "  end"
 
@@ -410,6 +423,10 @@ module RailsAiContext
                   lines << "    skip #{"TODO: #{rule_assertion_hint(v, attr)}".inspect}"
                   lines << "  end"
                   lines << ""
+                  next
+                end
+                unless valid_setup
+                  lines.push("    skip #{"TODO: #{setup_block}".inspect}", "  end", "")
                   next
                 end
                 case v[:kind]
@@ -443,7 +460,7 @@ module RailsAiContext
                 when "length"
                   value = length_breaking_value(v[:options] || {})
                   unless value
-                    lines.push("    skip \"set #{attr} to a length the validation rejects\"", "  end", "")
+                    lines.push("    skip \"TODO: set #{attr} to a length the validation rejects\"", "  end", "")
                     next
                   end
                   lines << "    @#{setup_var}.#{attr} = #{value}"
@@ -465,7 +482,7 @@ module RailsAiContext
                   if excluded.is_a?(Array) && excluded.any?
                     lines << "    @#{setup_var}.#{attr} = #{excluded.first.inspect}"
                   else
-                    lines.push("    skip \"set #{attr} to a value the exclusion list holds\"", "  end", "")
+                    lines.push("    skip \"TODO: set #{attr} to a value the exclusion list holds\"", "  end", "")
                     next
                   end
                 else
@@ -597,10 +614,6 @@ module RailsAiContext
           end
         end
 
-        # Everything the request templates need to emit runnable requests:
-        # the backing model, its fixture, the strong-params key, and the
-        # permitted attributes (from strong params, falling back to schema
-        # content columns).
         # The model a route key names without its namespace: from the
         # controller's namespace outward, else the one model of that own name
         # (a line_items route serving Shop::LineItem).
@@ -612,6 +625,10 @@ module RailsAiContext
           same.first if same.one?
         end
 
+        # Everything the request templates need to emit runnable requests:
+        # the backing model, its fixture, the strong-params key, and the
+        # permitted attributes (from strong params, falling back to schema
+        # content columns).
         def resource_info(ctrl_class, snake, tests_data)
           models = cached_context[:models] || {}
           singular = snake.split("/").last.singularize
@@ -626,8 +643,8 @@ module RailsAiContext
           columns = schema_content_columns(table)
           attrs = Array(sp && sp[:permits]).map(&:to_s)
           # A controller read whole that declares no *_params method takes no
-          # model params: bazaar's OrdersController#create reads the session
-          # cart, and a POST of every orders column sent nothing it reads.
+          # model params: an OrdersController#create that reads the session cart
+          # gets nothing from a POST of every orders column.
           no_strong_params = info.key?(:strong_params) && strong_params.empty?
           attrs = columns if attrs.empty? && !no_strong_params
 
@@ -778,8 +795,8 @@ module RailsAiContext
         LOGIN_FILTER = /\A(?:authenticate\w*|require_(?:authentication|user)|\w*(?:login|logged_in|signed_in|sign_in)\w*)[!?]?\z/
 
         # The login filters that run on the actions the test requests, each
-        # with those actions: bazaar's OrdersController inherits require_login,
-        # and every request its generated test sent came back a 302.
+        # with those actions: a controller that inherits require_login answers
+        # every request of a test that does not sign in with a 302.
         def login_filters(ctrl_class, routes)
           root = rails_app.root.to_s
           found = {}
@@ -990,7 +1007,7 @@ module RailsAiContext
             return minitest_skip_test(label, no_params_reason(res, "#{route[:verb]} #{route[:path]}"))
           end
 
-          params = request_params_literal(res, :fixture)
+          params = request_params_literal(res, :record)
           minitest_request_test(label, verb_for(route), resolved, res,
             response_assertions(route, res, :minitest),
             params_literal: params,
@@ -1258,9 +1275,6 @@ module RailsAiContext
           text_response(lines.join("\n"))
         end
 
-        # Auth setup for a request spec. sign_in cannot authenticate a
-        # Doorkeeper endpoint, and it needs a user the app can actually build,
-        # so each missing piece degrades to a TODO instead of a fabricated call.
         # A test that drives the action itself (ActionController::TestCase, a
         # controller spec) signs in through Devise's ControllerHelpers; one that
         # sends a request, through IntegrationHelpers. The other one's sign_in
@@ -1269,6 +1283,9 @@ module RailsAiContext
           "Devise::Test::#{by_action ? "ControllerHelpers" : "IntegrationHelpers"}"
         end
 
+        # Auth setup for a request spec. sign_in cannot authenticate a
+        # Doorkeeper endpoint, and it needs a user the app can actually build,
+        # so each missing piece degrades to a TODO instead of a fabricated call.
         def rspec_auth_lines(ctrl_class, tests_data, controller_spec = false)
           if doorkeeper_controller?(ctrl_class)
             [ "  # TODO: these examples run unauthenticated; #{ctrl_class} authorizes with Doorkeeper, so pass a bearer token", "" ]
@@ -1288,7 +1305,8 @@ module RailsAiContext
 
         # Doorkeeper is usually authorized from a lambda filter, which the
         # controller payload drops, so the class bodies are read instead.
-        # The call commonly lives in an API base class, hence the walk up.
+        # The call commonly lives in an API base class, hence the walk up;
+        # a subclass that skips the filter for every action stops it.
         def doorkeeper_controller?(ctrl_class)
           controllers = ((cached_context[:controllers] || {})[:controllers] || {})
           name = ctrl_class
@@ -1296,15 +1314,42 @@ module RailsAiContext
             info = controllers[name]
             return false unless info.is_a?(Hash)
             source = info[:file] && RailsAiContext::SafeFile.read(File.join(rails_app.root, info[:file]))
-            return true if source&.include?("doorkeeper_authorize!")
+            state = source && doorkeeper_state(source)
+            return state == :on if state
 
             name = info[:parent_class]
           end
           false
         end
 
-        # Emits the subject let and returns the expression tests use to
-        # reference a persisted record (nil when one cannot be built).
+        DOORKEEPER_FILTERS = %i[before_action prepend_before_action append_before_action].freeze
+
+        # :on where the code calls doorkeeper_authorize! or names it in a filter, :off where it skips that
+        # filter for every action, the later in the source winning; nil where it does neither.
+        def doorkeeper_state(source)
+          tree = RailsAiContext::AstCache.parse_string(source)&.value or return nil
+          state = nil
+          RailsAiContext::Introspectors::AstWalk.each(tree) do |node|
+            next unless node.is_a?(Prism::CallNode) && node.receiver.nil?
+
+            args = node.arguments&.arguments || []
+            named = args.any? { |arg| arg.is_a?(Prism::SymbolNode) && arg.unescaped == "doorkeeper_authorize!" }
+            if node.name == :doorkeeper_authorize! || (named && DOORKEEPER_FILTERS.include?(node.name))
+              state = :on
+            elsif named && node.name == :skip_before_action && !limited_skip?(args)
+              state = :off
+            end
+          end
+          state
+        end
+
+        # A skip with only:, except:, if: or unless: leaves the filter on for some actions; raise: limits nothing.
+        def limited_skip?(args)
+          args.grep(Prism::KeywordHashNode).flat_map(&:elements).any? do |pair|
+            !(pair.is_a?(Prism::AssocNode) && pair.key.is_a?(Prism::SymbolNode) && pair.key.unescaped == "raise")
+          end
+        end
+
         # Methods an example calls, or rspec-rails, actionpack and Capybara call on it: a let or local of the same
         # name replaces the method, and a model called Change, Page or Response is such a name.
         SPEC_METHOD_NAMES = %w[
@@ -1341,6 +1386,8 @@ module RailsAiContext
           TEST_CASE_IVARS.include?(name.to_s) ? "@#{name}_record" : "@#{name}"
         end
 
+        # Emits the subject let and returns the expression tests use to
+        # reference a persisted record (nil when one cannot be built).
         def rspec_subject_lines(lines, res, factory)
           subject = rspec_let_name(res[:name])
           if factory
@@ -1546,7 +1593,7 @@ module RailsAiContext
 
           list = options[:in] || options[:within]
           return nil unless %w[inclusion exclusion].include?(kind) && !readable_list?(list)
-          return nil if kind == "inclusion" && (options[:allow_nil] || options[:allow_blank] || attrs.any? { |attr| (model[:enums] || {}).key?(attr) || (model[:enums] || {}).key?(attr.to_sym) })
+          return nil if kind == "inclusion" && (options[:allow_nil] || options[:allow_blank] || attrs.any? { |attr| (model[:enums] || {}).key?(attr) })
 
           "#{model_name} validates #{kind} of #{attrs.join(', ')} against a list the gem cannot read; supply a value that passes it"
         end
@@ -1954,6 +2001,9 @@ module RailsAiContext
             # Unique values must differ from every fixture row; a prefix on the
             # fixture's own value keeps a format validation passing.
             fresh
+          elsif value_source == :record
+            # An update sends the record's own values; it already holds each unique one alone.
+            "#{minitest_subject(res)}.#{attr}"
           elsif res[:unique_attrs].include?(attr) && %w[string text].include?(schema_column_type(res[:table], attr))
             # An email column made up from nothing is an address, so an email format passes.
             "\"#{attr}-\#{SecureRandom.hex(4)}#{"@example.com" if attr.end_with?("email")}\""
@@ -2042,10 +2092,12 @@ module RailsAiContext
           inclusion = options.("inclusion").find { |o| !readable_list?(o[:in] || o[:within]) && !(model[:enums] || {}).key?(attr) }
           return [ :omit ] if inclusion
 
+          # The value the other rules are tried with must be one the inclusion lists: "MyString" passes a length rule and no list.
+          list = options.("inclusion").map { |o| o[:in] || o[:within] }.find { |l| readable_list?(l) }&.then { |l| l.is_a?(Array) ? l : range_of(l) }
           if %w[string text].include?(type)
-            string_validity(model_name, attr, type, options.("length"), options.("format"), options.("numericality"), table)
+            string_validity(model_name, attr, type, options.("length"), options.("format"), options.("numericality"), table, list)
           elsif kinds.include?("numericality")
-            numeric_validity(model_name, attr, type, options.("numericality"))
+            numeric_validity(model_name, attr, type, options.("numericality"), list)
           end
         end
 
@@ -2065,7 +2117,7 @@ module RailsAiContext
           [ bounds.filter_map(&:first).select { |n| n.is_a?(Integer) }.max, bounds.filter_map(&:last).select { |n| n.is_a?(Integer) }.min ]
         end
 
-        def string_validity(model_name, attr, type, lengths, formats, numerics, table)
+        def string_validity(model_name, attr, type, lengths, formats, numerics, table, list = nil)
           min, max = length_bounds(lengths)
           fits = ->(text) { (min.nil? || text.length >= min) && (max.nil? || text.length <= max) }
           unique = unique_columns(model_name, table).include?(attr)
@@ -2075,7 +2127,8 @@ module RailsAiContext
           matchers = formats.map { |o| format_matcher(attr, o) }
           numeric = numerics.any? ? numeric_bounds(numerics) : nil
           samples =
-            if unique then [ "#{attr}-0a1b2c3d#{'@example.com' if attr.end_with?('email')}" ]
+            if list then (list.is_a?(Range) ? [ list.begin ] : list).select { |v| LITERAL_LISTED.any? { |t| v.is_a?(t) } }.map(&:to_s)
+            elsif unique then [ "#{attr}-0a1b2c3d#{'@example.com' if attr.end_with?('email')}" ]
             elsif numeric then numeric_strings(numerics, numeric, min)
             elsif formats.empty? then [ (base + "x" * [ (min || 0) - base.length, 0 ].max)[0, max || 1_000] ]
             else [ base, *FORMAT_SAMPLES ]
@@ -2090,7 +2143,12 @@ module RailsAiContext
           pattern = formats.map { |o| o[:with] || o[:without] }.compact.join(", ")
           return [ :stuck, "#{model_name} validates format of #{attr}#{" (#{pattern})" unless pattern.empty?}; supply a value it accepts" ] if formats.any?
 
-          [ :stuck, "#{model_name} validates numericality and length of #{attr} together, and no value the gem can make up meets both; supply a value it accepts" ]
+          # The rules that turned every sample down: a unique column's sample is made up for its uniqueness,
+          # which a unique index alone asks for too.
+          ruled = unique && unique_rule?(model_name, attr)
+          names = { "inclusion" => !list.nil?, "uniqueness" => ruled, "numericality" => numerics.any?, "length" => lengths.any? }.select { |_, on| on }.keys
+          [ :stuck, "#{model_name} validates #{names.join(' and ')} of #{attr}#{unique && !ruled ? ', which has a unique index,' : ','} and no value the gem " \
+                    "can make up meets #{{ 1 => 'it', 2 => 'both' }.fetch(names.size, 'them all')}; supply a value it accepts" ]
         end
 
         # A callable that tells whether a text passes one format rule, nil where the pattern cannot be read.
@@ -2146,7 +2204,7 @@ module RailsAiContext
           end
         end
 
-        def numeric_validity(model_name, attr, type, rules)
+        def numeric_validity(model_name, attr, type, rules, list = nil)
           numeric = numeric_bounds(rules)
           integer = %w[integer bigint].include?(type) || rules.any? { |o| o[:only_integer] }
           return [ :stuck, "#{model_name} validates numericality of #{attr} against a bound the gem cannot read; supply a value it accepts" ] unless numeric
@@ -2154,18 +2212,28 @@ module RailsAiContext
 
           default = { "float" => 1.5, "decimal" => 9.99 }.fetch(type, 1)
           candidates = [ default, *numeric[:pairs].flat_map { |key, v| %i[greater_than less_than].include?(key) ? [ key == :greater_than ? v + 1 : v - 1 ] : [ v ] } ]
+          candidates = [ *(list.is_a?(Range) ? list.begin : Array(list).grep(Numeric)), *candidates ] if list
           candidates = candidates.map { |n| integer ? n.to_i : n }.uniq
-          found = candidates.find { |n| numeric[:ok].(n) }
-          return nil if found == default
-          return [ :stuck, "#{model_name} validates numericality of #{attr} within bounds the gem cannot satisfy; supply a value it accepts" ] unless found
+          listed = ->(n) { list.nil? || (list.is_a?(Range) ? list.cover?(n) : list.include?(n)) }
+          found = candidates.find { |n| numeric[:ok].(n) && listed.(n) }
+          # With a list, the placeholder left to listed_value would be its first value, which need not meet the bounds.
+          return nil if found == default && !list
+          return [ :stuck, "#{model_name} validates numericality#{' and inclusion' if list} of #{attr} within bounds the gem cannot satisfy; supply a value it accepts" ] unless found
 
           [ :value, type == "decimal" ? found.to_s.inspect : found.to_s ]
         end
 
         def unique_columns(model_name, table)
+          (unique_rule_attrs(model_name) + unique_index_columns(table)).uniq
+        end
+
+        def unique_rule?(model_name, attr)
+          unique_rule_attrs(model_name).include?(attr)
+        end
+
+        def unique_rule_attrs(model_name)
           model = (cached_context[:models] || {})[model_name]
-          uniques = Array(model.is_a?(Hash) ? model[:validations] : nil).select { |v| v[:kind] == "uniqueness" }.flat_map { |v| Array(v[:attributes]).map(&:to_s) }
-          (uniques + unique_index_columns(table)).uniq
+          Array(model.is_a?(Hash) ? model[:validations] : nil).select { |v| v[:kind] == "uniqueness" }.flat_map { |v| Array(v[:attributes]).map(&:to_s) }
         end
 
         # The attribute a confirmation rule checks this field against, when the field is `<attribute>_confirmation`.
@@ -2182,7 +2250,7 @@ module RailsAiContext
           model = res[:model] && (cached_context[:models] || {})[res[:model]]
           return nil unless model.is_a?(Hash)
 
-          enum = (model[:enums] || {}).then { |enums| enums[attr] || enums[attr.to_sym] }
+          enum = (model[:enums] || {})[attr]
           list = enum.is_a?(Hash) ? enum.keys.map(&:to_s) : (enum if enum.is_a?(Array))
           list ||= Array(model[:validations]).find { |v| v[:kind] == "inclusion" && Array(v[:attributes]).map(&:to_s).include?(attr) }&.dig(:options, :in)
           first =
@@ -2210,7 +2278,7 @@ module RailsAiContext
           model = res[:model] && (cached_context[:models] || {})[res[:model]]
           return false unless model.is_a?(Hash)
 
-          enum = (model[:enums] || {}).then { |enums| enums[attr] || enums[attr.to_sym] }
+          enum = (model[:enums] || {})[attr]
           !enum.nil? && !enum.is_a?(Hash) && !enum.is_a?(Array) && listed_value(res, attr).nil?
         end
 
@@ -2235,14 +2303,19 @@ module RailsAiContext
 
         FRESH_BY_ONE_TYPES = %w[integer bigint float decimal date datetime time timestamp].freeze
 
-        # A value that differs from the record's own: a prefix for text, one more for a number, a date or a time.
+        # A value no row holds yet: a prefix for text; for a number, a date or a time one more than the largest
+        # the table holds, since one more than the record's own is often the next fixture's (one: 1, two: 2);
+        # a parent of its own for the key of a required parent, which one more would point at no row.
         # nil for a type with no such value.
         def fresh_unique_value(res, record, attr)
+          return placeholder_parent(res, attr) if required_parents(res[:model]).key?(attr)
+
           type = schema_column_type(res[:table], attr)
           if %w[string text].include?(type)
             "\"\#{SecureRandom.hex(4)}\#{#{record}.#{attr}}\""
           elsif FRESH_BY_ONE_TYPES.include?(type)
-            "#{record}.#{attr} + 1"
+            # A unique index sees the rows a default scope or an STI subclass's type condition hides.
+            res[:model] ? "#{res[:model]}.base_class.unscoped.maximum(:#{attr}) + 1" : "#{record}.#{attr} + 1"
           end
         end
 
@@ -2274,10 +2347,6 @@ module RailsAiContext
           indexes.select { |i| i[:unique] }.flat_map { |i| Array(i[:columns]).map(&:to_s) }
         end
 
-        def devise_app?(tests_data)
-          tests_data[:test_helper_setup]&.any? { |h| h.include?("Devise") } || false
-        end
-
         # ── File-based test generation ───────────────────────────────────
 
         def generate_file_test(file, framework, tests_data, type)
@@ -2287,10 +2356,13 @@ module RailsAiContext
             # this file is the one equal to the path name ignoring case, and a
             # basename carries no namespace to match a namespaced class
             # against.
-            generate_model_test(declared_name(file, $1.split("/").map(&:camelize).join("::")), framework, tests_data)
+            name = declared_name(file, $1.split("/").map(&:camelize).join("::"))
+            # A system test is asked for by type, whichever of model, controller or file names the subject.
+            type == "system" ? generate_system_test(name, nil, framework, tests_data) : generate_model_test(name, framework, tests_data)
           when %r{app/controllers/(.+)_controller\.rb}
             path_name = "#{$1.split('/').map(&:camelize).join('::')}Controller"
-            generate_controller_test(declared_name(file, path_name), framework, tests_data)
+            name = declared_name(file, path_name)
+            type == "system" ? generate_system_test(nil, name, framework, tests_data) : generate_controller_test(name, framework, tests_data)
           when %r{app/services/(.+)\.rb}
             path_name = $1.split("/").map(&:camelize).join("::")
             generate_service_test(declared_name(file, path_name), file, framework)
@@ -2342,7 +2414,14 @@ module RailsAiContext
             lines = header + [ "require \"test_helper\"", "" ]
             lines << "class #{class_name}Test < ActiveSupport::TestCase"
             lines << "  test \"performs the expected action\" do"
-            lines << "    # TODO: set up input and verify output"
+            if entry[:skip]
+              lines << "    skip #{"TODO: #{entry[:skip]}".inspect}"
+              lines << "    # result = #{class_name}.#{entry[:call]}" if entry[:call]
+            else
+              lines << "    # TODO: set up input and verify output"
+              lines << "    result = #{class_name}.#{entry[:call]}"
+              lines << "    #{entry[:assertion]}"
+            end
             lines << "  end"
             lines << "end"
             lines << "```"
@@ -2354,6 +2433,8 @@ module RailsAiContext
         # ActiveJob::TestCase, or a `type: :job` spec. Under the service
         # template it went to test/services as an ActiveSupport::TestCase. A
         # Sidekiq job has no perform_now, so its test calls perform itself.
+        # The test skips naming the call: an empty body would pass without
+        # running the job.
         def generate_job_test(class_name, framework)
           rspec = framework.to_s.include?("rspec")
           path, existing = conventional_test_path(rspec, "jobs", class_name)
@@ -2362,16 +2443,17 @@ module RailsAiContext
           signature = job[:perform_signature].to_s
           args = signature.empty? ? "" : "(#{signature})"
           call = worker ? "new.#{worker[:entry_point] || "perform"}#{args}" : "perform_now#{args}"
+          wanted = signature.empty? ? "" : " with real arguments"
 
           lines = [ *existing_test_lines(existing), "# #{existing || path}", "", "```ruby", "# frozen_string_literal: true", "" ]
           if rspec
             lines.push("require \"rails_helper\"", "", "RSpec.describe #{class_name}#{", type: :job" unless worker} do")
             lines << "  it \"performs the expected work\" do"
-            lines << "    # TODO: call described_class.#{call} with real arguments, then expect what it changed"
+            lines << "    skip #{"TODO: call described_class.#{call}#{wanted}, then expect what it changed".inspect}"
           else
             lines.push("require \"test_helper\"", "", "class #{class_name}Test < #{worker ? "ActiveSupport::TestCase" : "ActiveJob::TestCase"}")
             lines << "  test \"performs the expected work\" do"
-            lines << "    # TODO: call #{class_name}.#{call} with real arguments, then assert what it changed"
+            lines << "    skip #{"TODO: call #{class_name}.#{call}#{wanted}, then assert what it changed".inspect}"
           end
           lines.push("  end", "end", "```")
           text_response(lines.join("\n"))
@@ -2507,7 +2589,7 @@ module RailsAiContext
           # Nested filters are keys of the filter that declares them, not
           # keyword arguments: active_interaction drops them without a word.
           args = filters.map { |filter| "#{filter.name}: nil" }.join(", ")
-          { describe: ".run", call: args.empty? ? "run" : "run(#{args})", expectation: "be_valid" }
+          { describe: ".run", call: args.empty? ? "run" : "run(#{args})", expectation: "be_valid", assertion: "assert result.valid?" }
         end
 
         # `.call` where the class defines one, `new(...).call` for an instance
@@ -2522,7 +2604,7 @@ module RailsAiContext
           if class_call
             args = required_args(class_call)
             call = args.empty? ? "call" : "call(#{args.join(', ')})"
-            return { describe: ".call", call: call, expectation: "be_truthy", skip: ("build what #{class_name}.call takes, then call it" if args.any?) }
+            return { describe: ".call", call: call, expectation: "be_truthy", assertion: "assert result", skip: ("build what #{class_name}.call takes, then call it" if args.any?) }
           end
           return { describe: "#call", skip: "#{class_name} defines no call; test the method it exposes" } unless instance_call
 
@@ -2532,7 +2614,7 @@ module RailsAiContext
           skip = if new_args.any? then "build what #{class_name}.new takes, then call it"
           elsif call_args.any? then "build what #{class_name}#call takes, then call it"
           end
-          { describe: "#call", call: call, expectation: "be_truthy", skip: skip }
+          { describe: "#call", call: call, expectation: "be_truthy", assertion: "assert result", skip: skip }
         end
 
         # Each def in the class's own bodies with whether it defines a class method;
@@ -2746,7 +2828,7 @@ module RailsAiContext
 
         def enum_attribute?(data, attr)
           enums = data[:enums] || {}
-          enums.key?(attr.to_s) || enums.key?(attr.to_sym)
+          enums.key?(attr.to_s)
         end
 
         # Whether a value passes the format, as far as the source shows: a

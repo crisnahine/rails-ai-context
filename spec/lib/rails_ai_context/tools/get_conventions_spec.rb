@@ -455,12 +455,14 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
           # end
 
           def index
+            redirect_to root_path, notice: "Done."
           end
         end
       RUBY
 
       text = described_class.call.content.first[:text]
 
+      expect(text).to include(%(- Success: notice: "Done."))
       expect(text).not_to include("### Read-Only Page Pattern")
     end
 
@@ -479,12 +481,14 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
           TEXT
 
           def index
+            redirect_to root_path, notice: "Done."
           end
         end
       RUBY
 
       text = described_class.call.content.first[:text]
 
+      expect(text).to include(%(- Success: notice: "Done."))
       expect(text).not_to include("### Read-Only Page Pattern")
       expect(text).not_to include("set_report")
     end
@@ -558,9 +562,6 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
       end
     end
 
-    # bazaar authorizes with Pundit and got a `can_[permission]?` guard it
-    # has no method for; its Api::V1::ProductsController read as a second
-    # ProductsController.
     context "with Pundit's authorize and a namespaced controller" do
       before do
         File.write(File.join(controllers_dir, "products_controller.rb"), <<~RUBY)
@@ -603,17 +604,19 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
 
       # A guard or flash string repeated across controllers is one convention.
       it "lists a repeated check and flash string once" do
-        File.write(File.join(controllers_dir, "replies_controller.rb"), <<~RUBY)
-          class RepliesController < ApplicationController
-            def create
-              unless can_comment?
-                redirect_to root_path, alert: "Not allowed"
-                return
+        %w[Replies Reviews].each do |name|
+          File.write(File.join(controllers_dir, "#{name.downcase}_controller.rb"), <<~RUBY)
+            class #{name}Controller < ApplicationController
+              def create
+                unless can_comment?
+                  redirect_to root_path, alert: "Not allowed"
+                  return
+                end
+                redirect_to @reply, notice: "Created!"
               end
-              redirect_to @reply, notice: "Created!"
             end
-          end
-        RUBY
+          RUBY
+        end
 
         text = described_class.call.content.first[:text]
 
@@ -621,6 +624,30 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
         expect(text.scan(%q(- Deny: redirect_to ..., alert: "Not allowed")).size).to eq(1)
         expect(text.scan(%q(- Success: notice: "Created!")).size).to eq(1)
       end
+    end
+
+    # The bullets name each controller with its flow; a line repeating the names cost an agent a second list.
+    it "caps the create flows as the other lists and names each controller once" do
+      %w[alpha bravo charlie delta echo foxtrot golf].each do |name|
+        File.write(File.join(controllers_dir, "#{name}_controller.rb"), <<~RUBY)
+          class #{name.capitalize}Controller < ApplicationController
+            def create
+              @record = Record.new(record_params)
+              if @record.save
+                redirect_to @record
+              else
+                render :new
+              end
+            end
+          end
+        RUBY
+      end
+
+      section = described_class.call.content.first[:text][/### Create Action Pattern.*?(?=\n###|\n## |\z)/m]
+
+      expect(section).to include("- _...and ")
+      expect(section.scan("AlphaController").size).to eq(1)
+      expect(section).not_to include("Detected in")
     end
 
     context "with an API-only controller that only renders json" do
@@ -696,7 +723,7 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
 
             def update
               @post.save
-              redirect_to @post
+              redirect_to @post, notice: "Updated."
             end
           end
         end
@@ -704,6 +731,7 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
 
       text = described_class.call.content.first[:text]
 
+      expect(text).to include(%(- Success: notice: "Updated."))
       expect(text).not_to include("Admin::PostsController:")
     end
 
@@ -717,12 +745,14 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
           # end
 
           def show
+            redirect_to root_path, notice: "Done."
           end
         end
       RUBY
 
       text = described_class.call.content.first[:text]
 
+      expect(text).to include(%(- Success: notice: "Done."))
       expect(text).not_to include("### Create Action Pattern")
     end
 
@@ -852,10 +882,7 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
         FileUtils.mkdir_p(File.join(dir, "config", "locales"))
         File.write(File.join(dir, "config", "locales", "validates_timeliness.en.yml"), "en:\n  a: A\n")
         File.write(File.join(dir, "config", "locales", "fr.yml"), "fr:\n  a: A\n")
-        files.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, rel)))
-          File.write(File.join(dir, rel), body)
-        end
+        write_files(dir, files)
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(dir)))
         context = { conventions: conventions_data }
         context[:i18n] = i18n if i18n
@@ -885,10 +912,55 @@ RSpec.describe RailsAiContext::Tools::GetConventions do
       expect(conventions_text(nil, files: { "config/application.rb" => application })).not_to include("Default locale")
     end
 
+    it "reads a default locale with a region as the i18n section does" do
+      application = <<~RUBY
+        module Blog
+          class Application < Rails::Application
+            config.i18n.default_locale = "pt-BR"
+          end
+        end
+      RUBY
+
+      expect(conventions_text(nil, files: { "config/application.rb" => application })).to include("**Default locale:** pt-BR\n")
+    end
+
+    it "names the default locale the i18n section read" do
+      i18n = { default_locale: "zh-CN", locale_files: [ { file: "fr.yml", locales: [ "fr" ] } ] }
+
+      expect(conventions_text(i18n)).to include("**Default locale:** zh-CN")
+    end
+
     it "names no UI language from flash text in a comment" do
       controller = <<~RUBY
         class PostsController < ApplicationController
           # redirect_to posts_path, notice: "Gespeichert, schön!"
+          def index
+          end
+        end
+      RUBY
+
+      expect(conventions_text(nil, files: { "app/controllers/posts_controller.rb" => controller })).not_to include("Primary UI language")
+    end
+
+    it "names Japanese for flash text set with flash[:notice] =" do
+      controller = <<~RUBY
+        class PostsController < ApplicationController
+          def create
+            flash[:notice] = "保存しました"
+            flash.now[:alert] = "失敗しました"
+            redirect_to posts_path
+          end
+        end
+      RUBY
+
+      expect(conventions_text(nil, files: { "app/controllers/posts_controller.rb" => controller }))
+        .to include("**Primary UI language:** Japanese (detected from flash messages)")
+    end
+
+    it "names no UI language from flash text inside a string" do
+      controller = <<~RUBY
+        class PostsController < ApplicationController
+          HELP = 'set flash[:notice] = "保存しました" in create'
           def index
           end
         end

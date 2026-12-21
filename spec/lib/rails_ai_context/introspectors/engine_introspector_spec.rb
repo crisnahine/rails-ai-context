@@ -11,11 +11,26 @@ RSpec.describe RailsAiContext::Introspectors::EngineIntrospector do
   describe "#call" do
     subject(:result) { introspector.call }
 
+    # Writes the routes file every other spec boots against; the after hook puts it back.
+    def draw_routes(source)
+      @routes_path = File.join(app.root.to_s, "config/routes.rb")
+      @original = File.read(@routes_path) if File.exist?(@routes_path)
+      File.write(@routes_path, source)
+    end
+
+    after do
+      next unless @routes_path
+
+      if @original
+        File.write(@routes_path, @original)
+      else
+        FileUtils.rm_f(@routes_path)
+      end
+    end
+
     context "with mounted engines in routes" do
       before do
-        @routes_path = File.join(app.root.to_s, "config/routes.rb")
-        @original = File.read(@routes_path) if File.exist?(@routes_path)
-        File.write(@routes_path, <<~RUBY)
+        draw_routes(<<~RUBY)
           Rails.application.routes.draw do
             mount Sidekiq::Web => "/sidekiq"
             mount Flipper::UI, at: "/flipper"
@@ -24,14 +39,6 @@ RSpec.describe RailsAiContext::Introspectors::EngineIntrospector do
             resources :posts
           end
         RUBY
-      end
-
-      after do
-        if @original
-          File.write(@routes_path, @original)
-        else
-          FileUtils.rm_f(@routes_path)
-        end
       end
 
       it "discovers mounted engines" do
@@ -59,21 +66,11 @@ RSpec.describe RailsAiContext::Introspectors::EngineIntrospector do
 
     context "with no mounted engines" do
       before do
-        @routes_path = File.join(app.root.to_s, "config/routes.rb")
-        @original = File.read(@routes_path) if File.exist?(@routes_path)
-        File.write(@routes_path, <<~RUBY)
+        draw_routes(<<~RUBY)
           Rails.application.routes.draw do
             resources :posts
           end
         RUBY
-      end
-
-      after do
-        if @original
-          File.write(@routes_path, @original)
-        else
-          FileUtils.rm_f(@routes_path)
-        end
       end
 
       it "returns empty array" do
@@ -91,9 +88,6 @@ RSpec.describe RailsAiContext::Introspectors::EngineIntrospector do
     end
   end
 
-  # Testing `defined?(Rails::Engine)` answered from the half-finished boot that
-  # entered the static tier, so the marker never fired where it mattered. The
-  # tier decides, per ADR 0002.
   # routes lists what every drawn file mounts; this list read
   # config/routes.rb alone, so the two tools named different sets for one app.
   describe "a routes file split with draw" do
@@ -140,6 +134,9 @@ RSpec.describe RailsAiContext::Introspectors::EngineIntrospector do
     end
   end
 
+  # Testing `defined?(Rails::Engine)` answered from the half-finished boot that
+  # entered the static tier, so the marker never fired where it mattered. The
+  # tier decides, per ADR 0002.
   describe "#static_call" do
     subject(:result) { described_class.new(RailsAiContext::StaticApp.new(Dir.pwd)).static_call }
 
@@ -149,6 +146,18 @@ RSpec.describe RailsAiContext::Introspectors::EngineIntrospector do
 
     it "still reads the mounted engines from config/routes.rb" do
       expect(result[:mounted_engines]).to be_an(Array)
+    end
+  end
+
+  it "describes Flipper mounted the way Flipper documents it, through .app" do
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "config"))
+      File.write(File.join(dir, "config/routes.rb"),
+                 "Rails.application.routes.draw do\n  mount Flipper::UI.app(Flipper) => \"/flipper\"\n  mount Flipper::Api.app(Flipper) => \"/flipper/api\"\nend\n")
+
+      mounted = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:mounted_engines]
+
+      expect(mounted.map { |m| [ m[:engine], m[:category] ] }).to eq([ [ "Flipper::Api.app", "feature_flags" ], [ "Flipper::UI.app", "feature_flags" ] ])
     end
   end
 
@@ -179,6 +188,24 @@ RSpec.describe RailsAiContext::Introspectors::EngineIntrospector do
         result = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
 
         expect(result[:in_repo_engines].first.keys).to eq(%i[name path])
+      end
+    end
+
+    it "lists a mount an in-repo engine's routes.rb adds to the app's table, as the routes section does" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config"))
+        File.write(File.join(dir, "config/routes.rb"), "Rails.application.routes.draw do\n  mount Sidekiq::Web => \"/sidekiq\"\nend\n")
+        FileUtils.mkdir_p(File.join(dir, "engines/reports/app/models"))
+        FileUtils.mkdir_p(File.join(dir, "engines/reports/config"))
+        FileUtils.touch(File.join(dir, "engines/reports/reports.gemspec"))
+        File.write(File.join(dir, "engines/reports/config/routes.rb"), "Rails.application.routes.append do\n  mount Blazer::Engine => \"/blazer\"\nend\n")
+        app = RailsAiContext::StaticApp.new(dir)
+
+        engines = described_class.new(app).static_call[:mounted_engines].map { |m| [ m[:engine], m[:path] ] }
+        routes = RailsAiContext::Introspectors::RouteIntrospector.new(app).static_call[:mounted_engines].map { |m| [ m[:engine], m[:path] ] }
+
+        expect(engines).to include([ "Blazer::Engine", "/blazer" ])
+        expect(engines).to match_array(routes)
       end
     end
 

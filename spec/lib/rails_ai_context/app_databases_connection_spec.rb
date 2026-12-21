@@ -71,7 +71,11 @@ RSpec.describe RailsAiContext::AppDatabases::Database do
     it "reads the primary through the app's own pool" do
       list = databases
 
-      list.fetch(nil).with_connection { |conn| expect(conn.pool).to equal(ActiveRecord::Base.connection_pool) }
+      pool = nil
+
+      list.fetch(nil).with_connection { |conn| pool = conn.pool }
+
+      expect(pool).to equal(ActiveRecord::Base.connection_pool)
     end
 
     it "gives two threads leasing two databases at once each its own answer, and leaves the app's pools as they were" do

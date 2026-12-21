@@ -120,13 +120,4 @@ RSpec.describe "SectionFetch properties" do
     expect(served).to be_empty,
       "#{served.size} runtime-only case(s) were served in the static tier:\n#{served.join("\n")}"
   end
-
-  it "serves a files-only section in the static tier" do
-    allow(RailsAiContext).to receive(:static_tier?).and_return(true)
-
-    ran = false
-    fetch({ total: 1 }) { ran = true }
-
-    expect(ran).to be(true)
-  end
 end

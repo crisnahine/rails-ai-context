@@ -137,14 +137,6 @@ RSpec.describe RailsAiContext::Introspectors::CredentialsIntrospector do
       end
     end
 
-    it "never leaks decrypted values in output" do
-      serialized = result.inspect
-      # Whatever content exists in credentials must not appear raw in output.
-      # We assert the output is a structured hash with no unexpected string payload
-      expect(result[:default]).not_to have_key(:values)
-      expect(serialized).not_to include("secret_key_base")
-    end
-
     context "with a stubbed credentials object containing a sentinel value" do
       let(:sentinel) { "SENTINEL_CREDENTIAL_VALUE_MUST_NEVER_APPEAR" }
       let(:stub_creds) do
@@ -192,7 +184,7 @@ RSpec.describe RailsAiContext::Introspectors::CredentialsIntrospector do
 
       after { FileUtils.rm_f(enc_path) }
 
-      it "surfaces structured error metadata without echoing the exception message" do
+      it "reports the file as present without key names or error metadata, and echoes no exception message" do
         # The inner `attempt_top_level_keys` rescues and returns nil, so the
         # `:default` hash reports `present: true` with no `:top_level_keys`.
         # Critically, the exception message - which includes the absolute
@@ -201,6 +193,7 @@ RSpec.describe RailsAiContext::Introspectors::CredentialsIntrospector do
         expect(default[:file]).to eq("config/credentials.yml.enc")
         expect(default[:present]).to eq(true)
         expect(default[:top_level_keys]).to be_nil
+        expect(default).not_to have_key(:error)
         # Username path from the exception message never leaks. (The
         # hard-coded "config/master.key" reported as `key_file` is a safe
         # relative path and not derived from user input.)
@@ -210,7 +203,6 @@ RSpec.describe RailsAiContext::Introspectors::CredentialsIntrospector do
     end
   end
 
-  # Without a boot there is no credentials object and no decryption, so the files are all it can report.
   # ActiveSupport::EncryptedFile keeps a symlinked content_path as its realpath (encrypted_file.rb, 7.0 to 8.1).
   describe "with credentials files behind symlinks" do
     around do |example|
@@ -268,6 +260,7 @@ RSpec.describe RailsAiContext::Introspectors::CredentialsIntrospector do
     end
   end
 
+  # Without a boot there is no credentials object and no decryption, so the files are all it can report.
   describe "on the static tier" do
     it "reports the credentials files it sees without key names and without failing" do
       Dir.mktmpdir do |dir|
@@ -285,7 +278,8 @@ RSpec.describe RailsAiContext::Introspectors::CredentialsIntrospector do
       end
     end
 
-    # Expected sources are what Rails 7.0.10 and 8.1.4 report as credentials.key_path in a development app.
+    # Expected sources are what Rails 7.0.10 and 8.1.4 report as credentials.key_path in a development app;
+    # 7.1.0.beta1's configuration.rb already takes master.key when the environment's key is missing.
     def static_key_source(rails:, files:)
       Dir.mktmpdir do |dir|
         File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (#{rails})\n\nDEPENDENCIES\n  railties\n")
@@ -304,6 +298,7 @@ RSpec.describe RailsAiContext::Introspectors::CredentialsIntrospector do
       expect(static_key_source(rails: "8.1.4", files: both + %w[config/credentials/development.key])).to eq("file:config/credentials/development.key")
       expect(static_key_source(rails: "7.0.10", files: both)).to eq("missing")
       expect(static_key_source(rails: "7.1.6", files: both)).to eq("file:config/master.key")
+      expect(static_key_source(rails: "7.1.0.beta1", files: both)).to eq("file:config/master.key")
       only_key = %w[config/credentials.yml.enc config/master.key config/credentials/development.key]
       expect(static_key_source(rails: "7.0.10", files: only_key)).to eq("file:config/master.key")
       expect(static_key_source(rails: "8.1.4", files: only_key)).to eq("file:config/credentials/development.key")

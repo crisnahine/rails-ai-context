@@ -16,7 +16,6 @@ RSpec.describe RailsAiContext::Introspectors::RenderCalls do
     end
   end
 
-  # A partial's layout and a collection's spacer are partials Rails renders too.
   describe ".render_calls" do
     it "reads the locals of an ERB render with no parentheses and a hash broken across lines" do
       content = %(<%= render partial: "y", locals: {\n  b: 2,\n  c: 3\n} %>)
@@ -31,6 +30,7 @@ RSpec.describe RailsAiContext::Introspectors::RenderCalls do
       described_class.render_calls(content).flat_map { |_, args, block| described_class.rendered_names(args, block: block) }
     end
 
+    # A partial's layout and a collection's spacer are partials Rails renders too.
     it "reads the layout of a partial render and a collection's spacer, in every render form" do
       expect(names(%(<%= render partial: "posts/row", layout: "posts/frame" %>))).to eq(%w[posts/row posts/frame])
       expect(names(%(<%= render(:partial => "posts/row", :layout => "posts/frame") %>))).to eq(%w[posts/row posts/frame])

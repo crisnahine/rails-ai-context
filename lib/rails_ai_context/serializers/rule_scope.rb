@@ -4,13 +4,12 @@ require "json"
 
 module RailsAiContext
   module Serializers
-    # When an AI tool loads a scoped context file: every session, when the agent
-    # touches a file one of the paths matches, or when the agent picks it by its
-    # description. Each tool spells this in its own frontmatter.
+    # When an AI tool loads a scoped context file: every session, or when the
+    # agent touches a file one of the paths matches. Each tool spells this in
+    # its own frontmatter.
     RuleScope = Data.define(:kind, :paths, :description) do
       def self.always(description) = new(kind: :always, paths: [], description: description)
       def self.paths(*paths, description:) = new(kind: :paths, paths: paths.flatten, description: description)
-      def self.on_request(description) = new(kind: :on_request, paths: [], description: description)
 
       # The frontmatter lines and a blank one after them, or none where the tool
       # reads the scope from something else: a Claude rule with no paths loads
@@ -40,7 +39,7 @@ module RailsAiContext
         case kind
         when :always then [ "---", "description: #{quoted(description)}", "alwaysApply: true", "---" ]
         when :paths then [ "---", "globs:", *listed, "alwaysApply: false", "---" ]
-        else [ "---", "description: #{quoted(description)}", "alwaysApply: false", "---" ]
+        else unsupported(:cursor)
         end
       end
 

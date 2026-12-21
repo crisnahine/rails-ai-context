@@ -184,7 +184,7 @@ p { margin: 0; }
   background: var(--btn-bg);
   color: var(--btn-text);
 }
-.btn-primary:hover { background: var(--accent-ink); border-color: var(--accent-ink); color: #fff; }
+.btn-primary:hover { background: var(--accent-ink); border-color: var(--accent-ink); color: var(--btn-text); }
 
 .btn-small { min-height: 36px; padding: 0 12px; font-size: 0.875rem; }
 
@@ -349,9 +349,6 @@ p { margin: 0; }
   line-height: 1.7;
 }
 .term .p { color: var(--accent); user-select: none; }
-.term .c { color: var(--faint); }
-.term.small { margin-top: 10px; }
-.term.small pre { padding-top: 12px; padding-bottom: 12px; }
 .term.prompt pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; line-height: 1.6; max-height: 420px; overflow-y: auto; }
 
 .copy {
@@ -711,44 +708,6 @@ html:not(.js) .copy { display: none; }
 
 /* Install */
 
-.install {
-  display: grid;
-  gap: 12px;
-  max-width: 820px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.install li {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-  padding: 16px 18px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
-.install li > div {
-  display: grid;
-  grid-template-columns: 190px minmax(0, 1fr);
-  gap: 16px;
-  align-items: center;
-  min-width: 0;
-  flex: 1;
-}
-.install h3 { font-size: 1.02rem; }
-.install .term.small { margin-top: 0; }
-.install-n {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 30px; height: 30px;
-  border-radius: 50%;
-  background: var(--btn-bg);
-  color: var(--btn-text);
-  font: 700 0.85rem/1 var(--font-mono);
-}
-
 .install-more {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -870,7 +829,6 @@ html:not(.js) .copy { display: none; }
 .doc table { width: 100%; margin: 0 0 18px; border-collapse: collapse; font-size: 0.92rem; }
 .doc th, .doc td { padding: 8px 10px; text-align: left; vertical-align: top; border: 1px solid var(--line); }
 .doc th { background: var(--bg-alt); font-weight: 600; }
-.doc .table-wrap { overflow-x: auto; }
 .doc pre {
   margin: 0 0 16px;
   padding: 16px 18px;
@@ -943,7 +901,6 @@ html:not(.js) .steps { grid-template-columns: minmax(0, 1fr); }
   }
   .step-list::before { display: none; }
   .step-list a { flex: none; padding: 10px 12px; border: 1px solid var(--line); background: var(--surface); }
-  .install li > div { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .footer-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .footer-brand { grid-column: 1 / -1; }
   .docs-grid { grid-template-columns: minmax(0, 1fr); gap: 24px; }
@@ -1018,8 +975,6 @@ html:not(.js) .steps { grid-template-columns: minmax(0, 1fr); }
   .clients th { border-top: 1px solid var(--line); padding-bottom: 2px; }
   .clients td { border-top: 0; padding-top: 0; padding-bottom: 12px; }
   .term pre { padding-right: 18px; padding-top: 48px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .term.small pre { padding-top: 46px; }
-  .install li { align-items: flex-start; }
   .panel > h3 { padding: 20px 18px 0; font-size: 1.15rem; }
   .panel > p { padding: 8px 18px 16px; }
   .panel .cmd { padding: 10px 18px; white-space: normal; overflow-wrap: anywhere; }

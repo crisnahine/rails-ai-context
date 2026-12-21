@@ -2,24 +2,21 @@
 
 require_relative "e2e_helper"
 
-# E2E coverage for the 8 "nervous-system" introspectors added in this
-# release - initializers, autoload, connection_pool, active_support,
+# E2E coverage for the 8 "nervous-system" introspectors added in 5.10.0
+# - initializers, autoload, connection_pool, active_support,
 # credentials, security, observability, env.
 #
 # These introspectors read Rails runtime state (Rails.application.initializers,
 # Rails.autoloaders.main, ActiveRecord connection handler, ActiveSupport
 # notifier registry, etc.), so the combustion fixture in unit specs is
 # *necessary* but not *sufficient* - a real `rails new` app exercises
-# the post-boot state AI clients actually see. This spec builds a real
+# the post-boot state AI clients actually see. This spec reads a real
 # app, then runs `bin/rails runner` to invoke the orchestrator in-process
 # and asserts each new introspector produced a non-error Hash.
 RSpec.describe "E2E: nervous-system introspectors", type: :e2e do
   before(:all) do
-    @builder = E2E::TestAppBuilder.new(
-      parent_dir: E2E.root,
-      name: "nervous_system_app",
-      install_path: :in_gemfile
-    ).build!
+    # Read-only: it runs the orchestrator and changes nothing in the app.
+    @builder = E2E.shared_app(install_path: :in_gemfile)
     @cli = E2E::CliRunner.new(@builder)
   end
 
@@ -89,5 +86,7 @@ RSpec.describe "E2E: nervous-system introspectors", type: :e2e do
     expect(result[:env]).to be_a(Hash)
     expect(result[:env]).not_to have_key(:error)
     expect(result[:env][:set]).to be_an(Array)
+    # CliRunner runs the app with RAILS_ENV=test (TestAppBuilder#env).
+    expect(result[:env][:set].map { |entry| entry[:name] }).to include("RAILS_ENV")
   end
 end

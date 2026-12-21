@@ -9,7 +9,9 @@ module RailsAiContext
       static_tier :files_only
 
       PROCFILES = %w[Procfile Procfile.dev].freeze
-      COMPOSE_FILES = %w[docker-compose.yml docker-compose.yaml].freeze
+      # Compose v2 looks for compose.yaml, then compose.yml, and keeps the
+      # docker-compose names for backwards compatibility.
+      COMPOSE_FILES = %w[compose.yaml compose.yml docker-compose.yaml docker-compose.yml].freeze
       # The first one present names the deployment tool.
       DEPLOY_MARKERS = {
         "config/deploy.yml" => "kamal", "Capfile" => "capistrano", "app.json" => "heroku", "fly.toml" => "fly.io",
@@ -118,30 +120,45 @@ module RailsAiContext
         end
       end
 
+      HEALTH_WORDS = "up|health|ping|status|healthz|alive|liveness|readiness"
+      # The word as the whole path, or as the last segment under a static prefix (`/api/health`).
+      # Under a dynamic segment (`/users/:id/status`) it is an action on a record.
+      HEALTH_PATH = %r{\A(?:/[^/:*(]+)*/(?:#{HEALTH_WORDS})\z}
+      # An optional group such as `(/:locale)` also matches the path without it.
+      OPTIONAL_SEGMENT = /\([^()]*\)/
+      HEALTH_WORD = %r{["']/?(?:#{HEALTH_WORDS})["']}
+      ROUTE_VERBS = %i[get post put patch delete match].freeze
+
+      # Rails generates `get "up" => "rails/health#show", as: :rails_health_check`:
+      # `rails_health_check` is a route name, not a macro, so the controller or
+      # the name tells Rails' own check on any path, and the path a custom one.
       def detect_health_check
         routes_path = File.join(root, "config/routes.rb")
         return nil unless File.exist?(routes_path)
 
-        # Detect rails_health_check macro via AST
-        ast_data = SourceIntrospector.walk(routes_path, {
-          health: -> { Listeners::GenericMacroListener.new(:rails_health_check) }
-        })
-        return true if ast_data[:health].any?
+        records = SourceIntrospector.walk(routes_path, { routes: -> { Listeners::RoutesDslListener.new } })[:routes] || []
+        lines = nil
+        found = records.any? do |record|
+          if record[:type] == :route
+            next true if record[:controller] == "rails/health" || record[:name] == "rails_health_check"
 
-        # Fall back to quoted route strings for custom health endpoints.
-        # These are string arguments to route macros (get, match, etc.),
-        # not bare method calls, so regex on content is appropriate.
-        content = RailsAiContext::SafeFile.read(routes_path)
-        return nil unless content
-        return true if RubySource.without_comments(content).match?(%r{["']/?(?:up|health|ping|status|healthz|alive|liveness|readiness)["']})
-        nil
+            # A member or collection route is an action on the resource, not on the app.
+            record[:on].nil? && record[:path].to_s.gsub(OPTIONAL_SEGMENT, "").match?(HEALTH_PATH)
+          elsif record[:type] == :dynamic && ROUTE_VERBS.include?(record[:macro]) && record[:location]
+            # A route the reader cannot resolve (a proc endpoint) has no path, but its line names it.
+            lines ||= RubySource.without_comments(RailsAiContext::SafeFile.read(routes_path) || "").lines
+            lines[record[:location] - 1].to_s.match?(HEALTH_WORD)
+          end
+        end
+        found ? true : nil
       rescue => e
         RailsAiContext.debug_fail(e, nil, label: "detect_health_check")
       end
 
+      # The first build file present of the ones rails_get_env reads.
       def extract_docker_info
-        dockerfile = File.join(root, "Dockerfile")
-        return nil unless File.exist?(dockerfile)
+        dockerfile = EnvReferences::DOCKERFILES.map { |name| File.join(root, name) }.find { |path| File.exist?(path) }
+        return nil unless dockerfile
 
         content = RailsAiContext::SafeFile.read(dockerfile)
         return nil unless content

@@ -4,13 +4,20 @@ require "spec_helper"
 
 RSpec.describe RailsAiContext::Instrumentation do
   describe ".callback" do
+    # unsubscribe given a Regexp removes nothing, so each example hands back
+    # the subscriber it got; one left behind would hear every later spec.
+    let(:listener_count) { -> { ActiveSupport::Notifications.notifier.listeners_for("rails_ai_context.tools.call").size } }
+
+    before { @listeners_before = listener_count.call }
+    after  { expect(listener_count.call).to eq(@listeners_before) }
+
     it "returns a callable" do
       expect(described_class.callback).to respond_to(:call)
     end
 
     it "instruments with ActiveSupport::Notifications" do
       events = []
-      ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |name, _start, _finish, _id, payload|
+      subscriber = ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |name, _start, _finish, _id, payload|
         events << { name: name, payload: payload }
       end
 
@@ -22,31 +29,31 @@ RSpec.describe RailsAiContext::Instrumentation do
       expect(events.first[:payload][:tool_name]).to eq("rails_get_schema")
       expect(events.first[:payload][:duration]).to eq(42)
     ensure
-      ActiveSupport::Notifications.unsubscribe(/rails_ai_context/)
+      ActiveSupport::Notifications.unsubscribe(subscriber)
     end
 
     it "sanitizes method names with slashes to dots" do
       events = []
-      ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |name, _start, _finish, _id, _payload|
+      subscriber = ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |name, _start, _finish, _id, _payload|
         events << name
       end
 
       described_class.callback.call({ method: "resources/read" })
       expect(events.first).to eq("rails_ai_context.resources.read")
     ensure
-      ActiveSupport::Notifications.unsubscribe(/rails_ai_context/)
+      ActiveSupport::Notifications.unsubscribe(subscriber)
     end
 
     it "uses 'unknown' when method is missing" do
       events = []
-      ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |name, _start, _finish, _id, _payload|
+      subscriber = ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |name, _start, _finish, _id, _payload|
         events << name
       end
 
       described_class.callback.call({})
       expect(events.first).to eq("rails_ai_context.unknown")
     ensure
-      ActiveSupport::Notifications.unsubscribe(/rails_ai_context/)
+      ActiveSupport::Notifications.unsubscribe(subscriber)
     end
 
     # v5.8.1 C2 - the MCP SDK forwards raw tool_arguments to the callback.
@@ -56,7 +63,7 @@ RSpec.describe RailsAiContext::Instrumentation do
     describe "tool_arguments redaction (v5.8.1 C2)" do
       it "does NOT forward tool_arguments to subscribers by default" do
         events = []
-        ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |_n, _s, _f, _id, payload|
+        subscriber = ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |_n, _s, _f, _id, payload|
           events << payload
         end
 
@@ -76,7 +83,7 @@ RSpec.describe RailsAiContext::Instrumentation do
         expect(payload[:tool_name]).to eq("rails_query")
         expect(payload[:duration]).to eq(10)
       ensure
-        ActiveSupport::Notifications.unsubscribe(/rails_ai_context/)
+        ActiveSupport::Notifications.unsubscribe(subscriber)
       end
 
       it "forwards tool_arguments when the user opts in via config" do
@@ -84,7 +91,7 @@ RSpec.describe RailsAiContext::Instrumentation do
         RailsAiContext.configuration.instrumentation_include_arguments = true
 
         events = []
-        ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |_n, _s, _f, _id, payload|
+        subscriber = ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |_n, _s, _f, _id, payload|
           events << payload
         end
 
@@ -96,7 +103,7 @@ RSpec.describe RailsAiContext::Instrumentation do
 
         expect(events.first[:tool_arguments]).to eq({ sql: "SELECT id FROM users" })
       ensure
-        ActiveSupport::Notifications.unsubscribe(/rails_ai_context/)
+        ActiveSupport::Notifications.unsubscribe(subscriber)
         RailsAiContext.configuration.instrumentation_include_arguments = original
       end
     end
@@ -106,7 +113,7 @@ RSpec.describe RailsAiContext::Instrumentation do
     # overwrite the tool's actual return value.
     describe "subscriber failure isolation (v5.8.1 C2)" do
       it "swallows subscriber exceptions instead of crashing the tool call" do
-        ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |_n, _s, _f, _id, _payload|
+        subscriber = ActiveSupport::Notifications.subscribe(/rails_ai_context/) do |_n, _s, _f, _id, _payload|
           raise "simulated subscriber crash (Datadog dropped connection, etc.)"
         end
 
@@ -115,7 +122,7 @@ RSpec.describe RailsAiContext::Instrumentation do
           described_class.callback.call({ method: "tools/call", tool_name: "rails_get_schema" })
         }.not_to raise_error
       ensure
-        ActiveSupport::Notifications.unsubscribe(/rails_ai_context/)
+        ActiveSupport::Notifications.unsubscribe(subscriber)
       end
     end
   end

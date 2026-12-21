@@ -148,17 +148,11 @@ RSpec.describe RailsAiContext::Introspectors::RakeTaskIntrospector do
       end
     end
 
-    def write(rel, body)
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     subject(:result) { described_class.new(RailsAiContext::StaticApp.new(@root)).call }
 
     it "merges tasks Rake defines as one and gives each description as rake -T prints it" do
-      write("Rakefile", "desc \"Top level\"\ntask :rakefile_task, [:a, :b] do |t, args|\nend\ntask default: :spec\n")
-      write("lib/tasks/icon.rake", <<~RUBY)
+      write_file(@root, "Rakefile", "desc \"Top level\"\ntask :rakefile_task, [:a, :b] do |t, args|\nend\ntask default: :spec\n")
+      write_file(@root, "lib/tasks/icon.rake", <<~RUBY)
         namespace :icon do
           desc "Build every icon"
           task :all => :ios
@@ -187,12 +181,12 @@ RSpec.describe RailsAiContext::Introspectors::RakeTaskIntrospector do
     end
 
     it "names the app's generators, the built-in templates it overrides and its Railties" do
-      write("lib/generators/service/service_generator.rb", "class ServiceGenerator < Rails::Generators::NamedBase\nend\n")
-      write("lib/generators/service/templates/service.rb.tt", "class <%= class_name %>; end\n")
-      write("lib/generators/service/USAGE", "Description:\n    Creates a service object.\n\nExample:\n    bin/rails g service Pay\n")
-      write("lib/generators/admin/page/page_generator.rb", "module Admin\n  class PageGenerator < Rails::Generators::Base\n  end\nend\n")
-      write("lib/templates/active_record/model/model.rb.tt", "class <%= class_name %> < ApplicationRecord; end\n")
-      write("lib/my_thing/railtie.rb", <<~RUBY)
+      write_file(@root, "lib/generators/service/service_generator.rb", "class ServiceGenerator < Rails::Generators::NamedBase\nend\n")
+      write_file(@root, "lib/generators/service/templates/service.rb.tt", "class <%= class_name %>; end\n")
+      write_file(@root, "lib/generators/service/USAGE", "Description:\n    Creates a service object.\n\nExample:\n    bin/rails g service Pay\n")
+      write_file(@root, "lib/generators/admin/page/page_generator.rb", "module Admin\n  class PageGenerator < Rails::Generators::Base\n  end\nend\n")
+      write_file(@root, "lib/templates/active_record/model/model.rb.tt", "class <%= class_name %> < ApplicationRecord; end\n")
+      write_file(@root, "lib/my_thing/railtie.rb", <<~RUBY)
         module MyThing
           class Railtie < Rails::Railtie
             initializer "my_thing.setup" do; end
@@ -214,7 +208,7 @@ RSpec.describe RailsAiContext::Introspectors::RakeTaskIntrospector do
     end
 
     it "never lists a template linked from outside the app, and survives a symlink loop" do
-      write("lib/templates/active_record/model/model.rb.tt", "class <%= class_name %>; end\n")
+      write_file(@root, "lib/templates/active_record/model/model.rb.tt", "class <%= class_name %>; end\n")
       Dir.mktmpdir do |outside|
         File.write(File.join(outside, "hosts"), "127.0.0.1 localhost\n")
         FileUtils.mkdir_p(File.join(outside, "erb"))
@@ -236,7 +230,7 @@ RSpec.describe RailsAiContext::Introspectors::RakeTaskIntrospector do
     end
 
     it "survives a generator file that does not parse, and still lists the class it declares" do
-      write("lib/generators/bad/bad_generator.rb", "class BadGenerator < (((\n\xFF")
+      write_file(@root, "lib/generators/bad/bad_generator.rb", "class BadGenerator < (((\n\xFF")
 
       expect(result[:generators]).to eq([ { command: "bin/rails generate bad", file: "lib/generators/bad/bad_generator.rb" } ])
     end

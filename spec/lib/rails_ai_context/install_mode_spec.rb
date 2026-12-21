@@ -99,8 +99,10 @@ RSpec.describe RailsAiContext::InstallMode do
       end
     end
 
-    # The CLI names the app it reads before anything boots it.
+    # The CLI names the app it reads before anything boots it. Rails' root
+    # bundles the gem, so only the root the CLI set answers true.
     it "reads the root the CLI set over Rails'" do
+      File.write(File.join(tmpdir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails-ai-context (5.13.0)\n")
       Dir.mktmpdir do |app|
         File.write(File.join(app, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.1.0)\n")
         previous = RailsAiContext.configuration.app_root

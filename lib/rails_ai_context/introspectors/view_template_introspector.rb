@@ -8,10 +8,12 @@ module RailsAiContext
     # partial references, Stimulus controller usage, line counts.
     # Separate from ViewIntrospector which focuses on structural discovery.
     #
-    # Every extractor here is regex by design. The same matcher runs over ERB,
-    # HAML, Slim and Phlex `.rb` views, and only the last of those has a Ruby
-    # AST. Splitting the Phlex path onto listeners would mean two definitions
-    # of "what a partial reference is" that could drift apart.
+    # The template extractors here are regex by design. The same matcher runs
+    # over ERB, HAML, Slim and Phlex `.rb` views, and only the last of those has
+    # a Ruby AST. Splitting the Phlex path onto listeners would mean two
+    # definitions of "what a partial reference is" that could drift apart.
+    # Only what nothing but Ruby reaches reads the AST: `phlex_view?`, and
+    # `ruby_identifiers` for the Stimulus names a Ruby file sets.
     class ViewTemplateIntrospector < Base
       extend StaticTier
       static_tier :files_only
@@ -24,12 +26,11 @@ module RailsAiContext
       # A digit cannot open an ivar name either, so `:'@1x'` is a symbol.
       IVAR = /(?<![\w@])@([A-Za-z_]\w*)/
 
+      # Both scans walk every views root (ViewFile.each), not app/views alone.
       def call
-        views_dir = File.join(root, "app", "views")
-
         {
-          templates: scan_templates(views_dir),
-          partials: scan_partials(views_dir)
+          templates: scan_templates,
+          partials: scan_partials
         }
       end
 
@@ -78,7 +79,7 @@ module RailsAiContext
       # Also matches: render Components::Nested::Name.new(...)
       def self.extract_phlex_component_renders(content)
         components = Set.new
-        RailsAiContext::RubySource.code_only(content).scan(COMPONENT_RENDER).each do |match|
+        RailsAiContext::RubySource.code_only(content).scan(RenderCalls::COMPONENT_RENDER).each do |match|
           components << match[0]
         end
         components.to_a.sort
@@ -265,7 +266,7 @@ module RailsAiContext
 
       private
 
-      def scan_templates(_views_dir)
+      def scan_templates
         templates = {}
         RailsAiContext::ViewFile.each(root).each do |path, relative|
           next if File.basename(path).start_with?("_") # skip partials
@@ -277,13 +278,11 @@ module RailsAiContext
           content = RailsAiContext::SafeFile.read(path) or next
           markup = self.class.strip_markup_comments(content)
 
-          slots = extract_slot_refs(self.class.code_in(markup, path: path))
-
           entry = {
             lines: content.lines.count,
             ivars: extract_ivars(content, path),
             partials: extract_partial_refs(markup, File.dirname(relative), path),
-            stimulus: extract_stimulus_refs(markup)
+            stimulus: self.class.template_stimulus_refs(markup)
           }
           if self.class.phlex_view?(path, content)
             entry.merge!(
@@ -292,7 +291,6 @@ module RailsAiContext
               phlex: true
             )
           end
-          entry[:slots] = slots unless slots.empty?
           templates[relative] = entry
         end
         templates
@@ -362,18 +360,19 @@ module RailsAiContext
         self.class.ivars_in(content, path: path)
       end
 
-      def scan_partials(_views_dir)
+      def scan_partials
         partials = {}
         RailsAiContext::ViewFile.each(root, "**/_*").each do |path, relative|
           next unless RailsAiContext::ViewFile.template?(path)
           content = RailsAiContext::SafeFile.read(path) or next
           markup = self.class.strip_markup_comments(content)
           code = self.class.code_in(markup, path: path)
+          builders = RenderCalls.form_builders(markup, path: path)
           partials[relative] = {
             lines: content.lines.count,
-            fields: extract_model_fields(code),
+            fields: extract_model_fields(code, builders.keys),
             helpers: extract_helper_calls(code),
-            partials: extract_partial_refs(markup, File.dirname(relative), path)
+            partials: extract_partial_refs(markup, File.dirname(relative), path, builders: builders)
           }
         end
         partials
@@ -392,7 +391,11 @@ module RailsAiContext
         strftime iso8601 beginning_of_day end_of_day ago from_now
       ].freeze
 
-      def extract_model_fields(content)
+      # A partial handed its builder as a local declares no block, so the names
+      # Rails guides (`f`) and the scaffold generator (`form`) use stand in.
+      FORM_BUILDER_LOCALS = %w[f form].freeze
+
+      def extract_model_fields(content, builders = [])
         fields = []
         # Only extract from @variable.field patterns (instance variable receivers)
         content.scan(/@\w+\.(\w+)/).each do |m|
@@ -405,8 +408,9 @@ module RailsAiContext
           next if field.end_with?("?", "!")
           fields << field
         end
-        # Also extract from form helper symbols: f.text_field :name, f.select :status
-        content.scan(/f\.\w+(?:_field|_area|_select)?\s+:(\w+)/).each do |m|
+        # Also extract from form helper symbols: f.text_field :name, form.select :status
+        names = (FORM_BUILDER_LOCALS | builders).map { |name| Regexp.escape(name) }.join("|")
+        content.scan(/(?<![\w.@])(?:#{names})\.\w+\s+:(\w+)/).each do |m|
           fields << m[0] if m[0].length >= 2
         end
         fields.uniq.first(15)
@@ -414,17 +418,14 @@ module RailsAiContext
 
       def extract_helper_calls(content)
         helpers = []
-        # Custom helper methods (render_*, format_*, *_path, *_url)
+        # Custom helper methods (render_*, format_*); route helpers are left to the routes tool
         content.scan(/\b(render_\w+|format_\w+)\b/).each { |m| helpers << m[0] }
         helpers.uniq
       end
 
-      COMPONENT_RENDER = /render[\s(]+([A-Z]\w+(?:::\w+)*)\.new/
-
-      def extract_partial_refs(content, folder = ".", path = nil)
+      def extract_partial_refs(content, folder = ".", path = nil, builders: RenderCalls.form_builders(content, path: path))
         refs = []
         spans = []
-        builders = RenderCalls.form_builders(content, path: path)
         # The partial or template a render call names, positionally or as a
         # keyword anywhere in its arguments, with or without parentheses.
         RenderCalls.render_calls(content, path: path).each do |at, args, block|
@@ -452,7 +453,7 @@ module RailsAiContext
           refs << match[2] if match[2].match?(RenderCalls::PARTIAL_NAME)
         end
         # Phlex: render ComponentName.new(...) or render(ComponentName.new(...)); a render call found above is code already.
-        content.to_enum(:scan, COMPONENT_RENDER).each do
+        content.to_enum(:scan, RenderCalls::COMPONENT_RENDER).each do
           match = Regexp.last_match
           at = match.begin(0)
           next unless spans.any? { |span| span.begin == at + "render".length } || (code ||= ruby_code(content, path))[at] != " "
@@ -470,16 +471,6 @@ module RailsAiContext
       # Globbed on its own: scan_partials reads each partial's references, which need the whole set first.
       def partial_names
         @partial_names ||= RenderCalls.partials_on_disk(root)
-      end
-
-      def extract_stimulus_refs(content)
-        self.class.stimulus_refs(content)
-      end
-
-      def extract_slot_refs(content)
-        content.scan(/\b(?:renders_one|renders_many)\s+:(\w+)/).flatten
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "extract_slot_refs")
       end
     end
   end

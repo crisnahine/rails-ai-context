@@ -52,7 +52,6 @@ RSpec.describe "controllers named through an inflection" do
     [ RailsAiContext::Tools::GetRoutes, RailsAiContext::Tools::GetView,
       RailsAiContext::Tools::GetTestInfo, RailsAiContext::Tools::GenerateTest,
       RailsAiContext::Tools::AnalyzeFeature ].each do |tool|
-      tool.reset_cache! if tool.respond_to?(:reset_cache!)
       allow(tool).to receive(:cached_context).and_return(context)
     end
     allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(root))
@@ -110,8 +109,14 @@ RSpec.describe "controllers named through an inflection" do
     expect(warnings.join).to include("@nope")
   end
 
+  # The gap check rescues its own errors and prints nothing, so an absence
+  # alone passes when it never ran. A sibling with no spec has to be reported.
   it "does not report a controller with a spec as untested" do
-    expect(text(RailsAiContext::Tools::AnalyzeFeature.call(feature: "inbox")))
-      .not_to include("no test file found")
+    context[:controllers][:controllers]["ActivityPub::InboxRepliesController"] =
+      { file: "app/controllers/activitypub/inbox_replies_controller.rb", actions: [ "index" ] }
+
+    body = text(RailsAiContext::Tools::AnalyzeFeature.call(feature: "inbox"))
+    expect(body).to include("Controller `ActivityPub::InboxRepliesController` - no test file found")
+    expect(body).not_to include("Controller `ActivityPub::InboxesController` - no test file found")
   end
 end

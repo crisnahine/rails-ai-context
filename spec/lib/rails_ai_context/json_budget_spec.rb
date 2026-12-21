@@ -154,4 +154,17 @@ RSpec.describe RailsAiContext::JsonBudget do
     cap(20)
     expect(JSON.parse(RailsAiContext::JsonBudget.for_resource(schema))).to eq({ "_truncated" => true })
   end
+
+  it "keeps a payload's notes and the report of an earlier fit when it fits again" do
+    first_text = described_class.generate(schema, 3_000)
+    first = JSON.parse(first_text).merge("_notes" => [ "a note added after the first fit" ])
+
+    again = JSON.parse(described_class.generate(first, first_text.length - 200))
+
+    expect(again["_notes"]).to eq(first["_notes"])
+    expect(again.dig("_truncated", "original_chars")).to eq(first.dig("_truncated", "original_chars"))
+    expect(again.dig("_truncated", "clipped")).to include(hash_including("path" => "tables", "total" => 40))
+    expect(again["tables"].size).to be < first["tables"].size
+    expect(again.dig("_truncated", "clipped").find { |clip| clip["path"] == "tables" }["kept"]).to eq(again["tables"].size)
+  end
 end

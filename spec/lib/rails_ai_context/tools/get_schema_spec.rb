@@ -685,6 +685,9 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
     end
 
     it "sorts tables by column count descending in standard view" do
+      # Schema order puts comments first, so only the sort moves users ahead.
+      reversed = tables.to_a.reverse.to_h
+      allow(described_class).to receive(:cached_context).and_return({ schema: { adapter: "sqlite3", tables: reversed, total_tables: 3 }, models: {} })
       result = described_class.call
       text = result.content.first[:text]
       # users has 7 columns, posts has 7, comments has 4
@@ -774,6 +777,21 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
       expect(all["fk_ignore_pattern_note"]).to include("SchemaDumper.fk_ignore_pattern")
       text(false)
       expect(JSON.parse(described_class.call(table: "kids", format: "json").content.first[:text])).not_to have_key("fk_ignore_pattern_note")
+    end
+
+    it "says it for a table whose copies differ across databases, in markdown and JSON" do
+      fks = [ { from_table: "kids", to_table: "parents", column: "pa", primary_key: "id" } ]
+      allow(described_class).to receive(:cached_context).and_return({ models: {}, schema: {
+        adapter: "static_parse", fk_ignore_pattern_unread: true,
+        tables: { "kids" => { columns: [ { name: "pa", type: "bigint" } ], foreign_keys: fks } },
+        secondary_databases: { "shard_two" => { tables: { "kids" => { columns: [ { name: "pa", type: "bigint" }, { name: "x", type: "string" } ], foreign_keys: fks } } } }
+      } })
+
+      text = described_class.call(table: "kids").content.first[:text]
+      json = JSON.parse(described_class.call(table: "kids", format: "json").content.first[:text])
+
+      expect(text).to include("**Database:** shard_two", "This app sets SchemaDumper.fk_ignore_pattern")
+      expect(json["fk_ignore_pattern_note"]).to include("SchemaDumper.fk_ignore_pattern")
     end
   end
 
@@ -866,7 +884,7 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
   describe "a table asked for from a replay that skipped migration helper calls" do
     def ask(skipped)
       schema = { adapter: "static_parse", tables: { "posts" => { columns: [ { name: "id", type: "bigint" } ], indexes: [], foreign_keys: [] } }, total_tables: 1,
-                 note: "Reconstructed from 2 migration files, 3 migration helper calls not replayed" }
+                 note: "Reconstructed from 2 migration files, 3 migration statements not replayed" }
       schema[:skipped_calls] = skipped if skipped
       allow(described_class).to receive(:cached_context).and_return({ schema: schema, models: {} })
       described_class.call(table: "users").content.first[:text]
@@ -877,7 +895,7 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
 
       expect(text).to start_with("Table 'users' is not in the schema the replay built.")
       expect(text).not_to include("not found.")
-      expect(text).to include("3 migration helper calls were not replayed (db/migrate/1000016_aggregated_migrations.rb:7, " \
+      expect(text).to include("3 migration statements were not replayed (db/migrate/1000016_aggregated_migrations.rb:7, " \
                               "db/migrate/1000016_aggregated_migrations.rb:9, db/migrate/2_b.rb:3), so a table they create is missing from this schema and " \
                               "'users' may exist")
     end
@@ -889,6 +907,18 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
       expect(ask(nil)).not_to include("not replayed (")
       expect(ask([])).not_to include("may exist")
       expect(ask(nil)).to start_with("Table 'users' not found.")
+    end
+
+    it "says the table may exist when a secondary database's replay skipped a statement" do
+      queue = { adapter: "static_parse", tables: { "jobs" => { columns: [ { name: "id", type: "bigint" } ], indexes: [], foreign_keys: [] } },
+                skipped_calls: %w[db/queue_migrate/2_revert.rb:3] }
+      schema = { adapter: "static_parse", tables: { "posts" => { columns: [ { name: "id", type: "bigint" } ], indexes: [], foreign_keys: [] } }, total_tables: 1,
+                 secondary_databases: { "queue" => queue } }
+      allow(described_class).to receive(:cached_context).and_return({ schema: schema, models: {} })
+      text = described_class.call(table: "archives").content.first[:text]
+
+      expect(text).to start_with("Table 'archives' is not in the schema the replay built.")
+      expect(text).to include("1 migration statement was not replayed (db/queue_migrate/2_revert.rb:3), so a table it creates is missing from this schema and 'archives' may exist")
     end
   end
 
@@ -1223,6 +1253,14 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
       expect(text).to include("db/schema.rb declares 4")
       expect(text).to include("rails db:migrate")
     end
+
+    it "says the same at every listing detail" do
+      %w[standard full].each do |detail|
+        text = described_class.call(detail: detail).content.first[:text]
+
+        expect(text).to include("db/schema.rb declares 4", "**Pending migrations:** 1 - 20260920000000")
+      end
+    end
   end
 
   # Both counts, and the header above them, take a virtual table as a table and
@@ -1371,10 +1409,30 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
       expect(text).to include("offset:")
     end
 
+    it "names the rows a later page holds at every detail level" do
+      %w[summary standard full].each do |level|
+        text = described_class.call(detail: level, limit: 1, offset: 1).content.first[:text]
+        expect(text).to include("_Showing 2-2 of 3. Use offset:2 for next page._"), level
+      end
+    end
+
     it "paginates full detail view" do
       result = described_class.call(detail: "full", limit: 1, offset: 0)
       text = result.content.first[:text]
       expect(text).to include("1 of 3 tables")
+    end
+
+    # paginate clamps both, so call keeps no clamp of its own to disagree with it.
+    it "reads a negative offset as the start and a negative limit as one table" do
+      negative = described_class.call(detail: "summary", offset: -3, limit: -5).content.first[:text]
+      first = described_class.call(detail: "summary", offset: 0, limit: 1).content.first[:text]
+      expect(negative).to eq(first)
+    end
+
+    it "gives a cache_key on a paginated page at every detail" do
+      %w[summary standard full].each do |detail|
+        expect(described_class.call(detail: detail, limit: 1).content.first[:text]).to include("_cache_key: ")
+      end
     end
   end
 
@@ -1396,11 +1454,15 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
     end
   end
 
-  describe "standard detail shows indexed/unique column hints" do
-    it "marks unique columns with [unique] in standard view" do
-      result = described_class.call(detail: "standard")
-      text = result.content.first[:text]
-      expect(text).to include("[unique]")
+  describe "standard detail column list" do
+    # comments has no timestamps; posts has both.
+    it "tells a table with timestamps from one without" do
+      lines = described_class.call(detail: "standard").content.first[:text].lines.map(&:chomp)
+      posts = lines[lines.index { |l| l.start_with?("### posts") } + 1]
+      comments = lines[lines.index { |l| l.start_with?("### comments") } + 1]
+
+      expect(posts).to include("created_at:datetime", "updated_at:datetime")
+      expect(comments).not_to include("created_at")
     end
   end
 
@@ -1796,5 +1858,16 @@ RSpec.describe RailsAiContext::Tools::GetSchema do
 
       expect(text).to match(/Tables with no model file in this app\*\*: boxes, users$/)
     end
+  end
+
+  # A collector that failed inside the section rides beside the data, so a JSON reader sees the part is missing.
+  it "names a collector that failed in the schema section under _partial in a JSON answer" do
+    schema = { adapter: "postgresql", tables: { "kids" => { columns: [ { name: "id", type: "bigint" } ], indexes: [], foreign_keys: [] } } }
+    allow(described_class).to receive(:cached_context).and_return({ schema: schema, models: {},
+      _warnings: [ { introspector: "schema", collector: "extract_check_constraints", error: "boom" } ] })
+
+    answer = JSON.parse(described_class.call(table: "kids", format: "json").content.first[:text])
+
+    expect(answer["_partial"]).to eq([ "Partial answer: extract_check_constraints failed in the schema section (boom). What it reads is missing here, not empty." ])
   end
 end

@@ -16,11 +16,21 @@ RSpec.describe RailsAiContext::ContextFileReport do
   end
 
   describe ".entries" do
-    it "walks the three buckets in one order, carrying the reason with its path" do
-      expect(described_class.entries(result)).to eq(
+    it "walks every bucket in one order, carrying the reason with its path" do
+      every = {
+        not_applicable: { "/app/.claude/rules/rails-models.md" => "no models" },
+        trimmed: [ "/app/AGENTS.md" ],
+        removed: [ "/app/.cursor/rules/rails-jobs.mdc" ],
+        skipped: [ "/app/.claude/rules/rails-schema.md" ],
+        written: [ "/app/CLAUDE.md" ]
+      }
+
+      expect(described_class.entries(every)).to eq(
         [
           [ :written, "/app/CLAUDE.md", nil ],
           [ :skipped, "/app/.claude/rules/rails-schema.md", nil ],
+          [ :removed, "/app/.cursor/rules/rails-jobs.mdc", nil ],
+          [ :trimmed, "/app/AGENTS.md", nil ],
           [ :not_applicable, "/app/.claude/rules/rails-models.md", "no models" ]
         ]
       )

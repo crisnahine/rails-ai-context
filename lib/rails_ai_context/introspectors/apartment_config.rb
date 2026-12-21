@@ -12,7 +12,8 @@ module RailsAiContext
       def read(root)
         PathResolver.initializer_paths(root).each do |path|
           source = SafeFile.read(path, max_size: RailsAiContext.configuration.max_file_size)
-          next unless source&.include?("Apartment.configure")
+          # A prefilter over code_only text, so a commented-out or mentioned call does not count.
+          next unless source && RubySource.code_only(source).include?("Apartment.configure")
           tree = AstCache.parse_string(source)
           # A partial tree would read a cut-off list as no list.
           next if tree.errors.any?

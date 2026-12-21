@@ -21,8 +21,6 @@ RSpec.describe RailsAiContext::Serializers::CompactSerializerHelper do
   describe "the Commands section" do
     let(:commands_host) do
       Class.new do
-        include RailsAiContext::Serializers::StackOverviewHelper
-        include RailsAiContext::Serializers::StackOverviewHelper
         include RailsAiContext::Serializers::CompactSerializerHelper
 
         def context = { tests: { framework: "rspec" } }
@@ -34,7 +32,6 @@ RSpec.describe RailsAiContext::Serializers::CompactSerializerHelper do
     # Naming the paths had agents open the first one without looking; pointing at the tool did not.
     it "points at the test tool where model tests are not named the way an agent guesses" do
       host = Class.new do
-        include RailsAiContext::Serializers::StackOverviewHelper
         include RailsAiContext::Serializers::CompactSerializerHelper
 
         def context = { tests: { framework: "rspec", model_test_paths: %w[spec/models/<model>_spec.rb spec/models/<model>_model_spec.rb] } }
@@ -227,12 +224,14 @@ RSpec.describe RailsAiContext::Serializers::CompactSerializerHelper do
     end
 
     it "keeps a comment line inside a fenced block that fits" do
-      with_budget(12)
+      with_budget(10)
       body = [ "# App", "```ruby", "x = 1", "# set up", "```", "- Models: 3", "- Routes: 9", "- Jobs: 2", "" ]
 
       output = host.cap(body, keep: rules)
 
-      expect(output).to include("```ruby\nx = 1\n# set up\n```")
+      expect(output).to include("```ruby\nx = 1\n# set up\n```\n- Models: 3")
+      expect(output).not_to include("- Routes: 9")
+      expect(output).to include("_Cut to fit:")
     end
 
     # The kept sections are the how-to-behave half of the file: at 60 lines
@@ -278,8 +277,6 @@ RSpec.describe RailsAiContext::Serializers::CompactSerializerHelper do
         end
 
         def job_names = []
-        def arch_labels_hash = {}
-        def pattern_labels_hash = {}
       end.new
     end
 

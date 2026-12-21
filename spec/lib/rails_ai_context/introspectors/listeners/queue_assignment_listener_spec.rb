@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require "spec_helper"
-require "prism"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::QueueAssignmentListener do
   it "reads a class body's @queue and self.queue =, not one assigned inside a method" do

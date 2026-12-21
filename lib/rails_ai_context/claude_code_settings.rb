@@ -313,8 +313,8 @@ module RailsAiContext
       return [] unless registry.is_a?(Hash)
 
       folders = enabled_sessions(id)
-      Array(registry[id]).select { |install| install.is_a?(Hash) && folders.any? { |folder| installed_for?(install, folder) } }
-                         .map { |install| Install.new(scope: install["scope"] || "user", path: install["projectPath"]) }.uniq
+      registry_installs(id).select { |install| install.is_a?(Hash) && folders.any? { |folder| installed_for?(install, folder) } }
+                           .map { |install| Install.new(scope: install["scope"] || "user", path: install["projectPath"]) }.uniq
     end
 
     # Where an install of an enabled plugin belongs: the user's scope where user or managed settings
@@ -559,6 +559,13 @@ module RailsAiContext
       SafePath.canonical(project_key(path)).b == SafePath.canonical(project_key(folder)).b
     end
 
+    # The registry's installs of an id: a list, or an older registry's single install, which
+    # Array() would split into its key and value pairs.
+    def registry_installs(id)
+      entry = registry[id]
+      entry.is_a?(Hash) ? [ entry ] : Array(entry)
+    end
+
     def registry
       return @registry if defined?(@registry)
 
@@ -593,7 +600,7 @@ module RailsAiContext
         return entry && entry["source"].is_a?(String) ? File.expand_path(entry["source"], source) : nil
       end
 
-      installs = registry.is_a?(Hash) ? Array(registry[id]) : []
+      installs = registry.is_a?(Hash) ? registry_installs(id) : []
       installs.find { |entry| entry.is_a?(Hash) && installed_for?(entry, folder) && entry["installPath"].is_a?(String) }&.dig("installPath")
     end
 

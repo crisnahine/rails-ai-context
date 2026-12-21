@@ -2,6 +2,7 @@
 
 require "concurrent"
 require "pathname"
+require "strscan"
 require_relative "safe_path"
 
 module RailsAiContext
@@ -105,6 +106,165 @@ module RailsAiContext
         .gsub(%r{(\A|[\s"'`(:\[=,])(?:#{alternation})/}, '\1')
         .gsub(%r{(\A|[\s"'`(:\[=,])(?:#{alternation})(?=\z|[\s"'`)\],;:])}, '\1.')
     end
+
+    # Paths of any OS: a separator is / or \ (doubled where JSON escapes it), and a Windows path starts at its drive.
+    PATH_TAIL = %r{(?:[^\s'"`:,/\\]+[/\\]+)*([^\s'"`:,/\\]+)}
+    # A path that starts with / is a Unix one, where \ is no separator but a regex escape
+    # (/\d+\s*/), so it ends the path. One at a drive or at \\ or \/ (UNC, escaped JSON) takes both.
+    ABSOLUTE_PATH = %r{
+      (?<![\w.:/\\~])/+(?:[^\s'"`:,/\\]+/+)+[^\s'"`:,/\\]+
+      | (?:(?<![\w.:/\\~])[A-Za-z]:|(?<![^\s'"`,;=()\[\]{}<>|])(?=\\[/\\]))[/\\]+(?:[^\s'"`:,/\\]+[/\\]+)+[^\s'"`:,/\\]+
+    }x
+    # Below a known root, a folder may hold an inner space when the file it leads to exists.
+    SPACED_NAME = %r{[^\s'"`:,/\\](?:[^\n'"`:,/\\]*[^\s'"`:,/\\])?}
+    SPACED_FOLDER = %r{#{SPACED_NAME}[/\\]}
+    FILE_NAME = %r{[^\s'"`:,/\\]+\.\w+(?![^\s'"`:,/\\]*[/\\])}
+    # PATH_MAX: no file has a longer path, so a folder run past it is never checked.
+    PATH_LIMIT = 4096
+    # A folder that holds people's home folders, wherever it sits in a path.
+    HOME_WORD = /(?i:Users|home|Documents and Settings)/
+    # A web URL's scheme and //, whose path is on another machine. Any other scheme (ssh, sftp,
+    # smb, an editor's) can name a file here, so its path is read like any other.
+    WEB_URL = %r{
+      (?<=\b[Hh][Tt][Tt][Pp]:|\b[Hh][Tt][Tt][Pp][Ss]:|\b[Ff][Tt][Pp]:|\b[Ww][Ss]:|\b[Ww][Ss][Ss]:)(?:\\?/){2}
+    }x
+    # Where a path starts: after a blank, a quote or a bracket, after file:// or a colon that is no
+    # web URL's, never inside another path. A separator may be JSON-escaped (\/, \\). A folder
+    # before a home folder holds none of these, so a try that fails never starts again inside the
+    # same path and the scan stays linear.
+    PATH_START = %r{
+      (?:(?<![^\s'"`,;=()\[\]{}<>|])|(?<=://|:\\/\\/)|(?<=[^/\\]:)(?!#{WEB_URL})(?=(?:\\?/|\\{1,2}){1,2}[^/\\]))
+    }x
+    # The host after a scheme's //, which may hold a user, a port or brackets (git@host:2222, [::1]).
+    AUTHORITY = %r{(?<=:)(?:\\?/){2}[^\s'"`/\\,;=(){}<>|]*+(?=[/\\])}
+    PREFIX_FOLDER = %r{[^\s'"`:,;=()\[\]{}<>|/\\]+}
+    # One word of a person's name: an apostrophe or a dot inside it (O'Brien, jane.doe) is
+    # part of it, one at its end before a sentence goes on is not.
+    NAME_WORD = %r{\.*[^\s'"`:,;=()\[\]{}<>|/\\.]+(?:[.']+[^\s'"`:,;=()\[\]{}<>|/\\.']+)*(?:[.']+(?=[/\\]))?}
+    # A word that goes on with the sentence after a bare home folder: a name never runs into one.
+    SENTENCE_WORD = /(?:is|are|was|were|be|been|not|no|and|or|but|by|for|from|in|into|on|at|of|to|with|while|when|where|which|that|the|then|than|as|if|so|because|after|before|until|does|did|has|have|had|can|cannot|could|would|should|will|must|may)(?=[\s'"`:,;.()\[\]{}<>|]|\z)/
+    # Anyone's home folder on any OS, under any prefix (/Volumes/<disk>, /System/Volumes/Data,
+    # /mnt/c, /var, a drive, a URL's host), up to the folder after a Users or home folder.
+    HOME_AT = %r{
+      #{PATH_START}
+      (?:[A-Za-z]:|#{AUTHORITY})?
+      (?:[/\\]+(?!#{HOME_WORD}[/\\])(?:(?i:Volumes)[/\\]+(?!#{HOME_WORD}[/\\])#{SPACED_NAME}(?=[/\\])|#{PREFIX_FOLDER}))*+
+      [/\\]+#{HOME_WORD}[/\\]+
+    }x
+    # That folder is a person's name, which may hold spaces, so it runs across blanks until
+    # another path starts. In a path it runs to the next separator whatever words it holds.
+    NAME_RUN = %r{[\ \t]++(?!["'`(]?(?:[/\\]|[A-Za-z]:[/\\]))}
+    HOME_FOLDER = %r{#{HOME_AT}(?>#{NAME_WORD}(?:#{NAME_RUN}#{NAME_WORD})*)}
+    # Named bare, it also stops where the sentence goes on (/home/deploy is not writable).
+    HOME_BARE = %r{#{HOME_AT}(?>#{NAME_WORD}(?:#{NAME_RUN}(?!#{SENTENCE_WORD})#{NAME_WORD})*)}
+    # What may follow a whole home folder named bare: a sentence's dots, then its end.
+    BARE_END = %r{[/\\]*+(?=\.*(?:[\s'"`:,;()\[\]{}<>|]|\z))}
+    private_constant :PATH_TAIL, :ABSOLUTE_PATH, :SPACED_NAME, :SPACED_FOLDER, :FILE_NAME, :PATH_LIMIT,
+                     :HOME_WORD, :WEB_URL, :PATH_START, :AUTHORITY, :PREFIX_FOLDER, :NAME_WORD, :SENTENCE_WORD,
+                     :HOME_AT, :NAME_RUN, :HOME_FOLDER, :HOME_BARE, :BARE_END
+
+    # For free text that leaves the machine or goes into the committed context,
+    # such as an exception message: a file in the app is named from its root, a
+    # gem's from the gem (base_names: true names it by its base name too), any
+    # other by its base name, and a home folder itself as ~, so no user name or
+    # install prefix is carried. The roots and home folders go by whole name
+    # first, since a space in one (/home/John Doe) breaks the folder run before it.
+    def portable_text(text, root, base_names: false)
+      text = relativize_text(utf8(text), root)
+      text = gem_relative_text(text) unless base_names
+      homes = CLI::AppRoot.home_dirs.map { |dir| utf8(dir.dup.force_encoding(Encoding.find("filesystem"))) }
+      roots = [ *homes, *Gem.path, Gem.dir ].map { |dir| utf8(dir) }.reject { |dir| dir.empty? || dir == "/" }
+      known = roots.uniq.sort_by { |dir| -dir.length }.map { |dir| Regexp.escape(dir) }
+      any_root = /#{[ *known, HOME_FOLDER ].join("|")}/
+      text = existing_files_by_name(text, %r{(?:#{any_root})[/\\]})
+      text = text.gsub(%r{(?:#{any_root})[/\\]+#{PATH_TAIL}}) { |path| last_piece(path) }
+      home_names = homes.map(&:to_s).reject(&:empty?).map { |dir| Regexp.escape(dir) }
+      text = text.gsub(/(?:#{[ *home_names, HOME_BARE ].join("|")})#{BARE_END}/, "~")
+      text.gsub(ABSOLUTE_PATH) { |path| last_piece(path) }
+    end
+
+    # Read as UTF-8, so a message in another encoding, or with bytes none reads, cannot raise here.
+    def utf8(text)
+      text = text.to_s
+      text = text.dup.force_encoding(Encoding::UTF_8) if text.encoding == Encoding::BINARY
+      text = text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace) unless text.encoding == Encoding::UTF_8
+      text.valid_encoding? ? text : text.scrub
+    end
+    private_class_method :utf8
+
+    # One whole path, such as a backtrace frame's file, which may hold a colon or a space
+    # anywhere: named as relativize names it, else by its base name, and a home folder as ~.
+    def portable_file(path, root)
+      path = path.to_s
+      relative = relativize(path, root)
+      return relative unless SafePath.absolute?(relative)
+
+      return "~" if CLI::AppRoot.home_dirs.include?(relative.b.sub(%r{[/\\]+\z}n, ""))
+
+      last_piece(relative)
+    end
+
+    # The last piece of a path, split on either separator. One right after a Users or
+    # home folder is a person's name, so it reads ~.
+    def last_piece(path)
+      pieces = path.split(%r{[/\\]+}).reject(&:empty?)
+      return path if pieces.empty?
+
+      pieces.size > 1 && pieces[-2].match?(/\A#{HOME_WORD}\z/) ? "~" : pieces.last
+    end
+    private_class_method :last_piece
+
+    # A path under a gem prefix keeps the gem and version, as relativize gives it.
+    def gem_relative_text(text)
+      prefixes = gem_roots.to_h { |gem_root| [ gem_root, "" ] }
+      gem_checkouts.each { |dir, name| prefixes[dir] ||= "#{name}/" }
+      return text if prefixes.empty?
+
+      known = prefixes.keys.sort_by { |dir| -dir.length }.map { |dir| Regexp.escape(dir) }.join("|")
+      text.gsub(%r{(?<![\w.:/~])(?:#{known})(?=[^\s'"`:,/])}) { |prefix| prefixes[prefix] }
+    end
+    private_class_method :gem_relative_text
+
+    # Each path after a known root that is a file on this machine, by its base name: the
+    # first file-name end on the line that exists, as a dotted folder (`v1.2 build/`) ends one too.
+    # Walked by byte offset: a character offset into UTF-8 text is counted from its start each time.
+    def existing_files_by_name(text, root)
+      scanner = StringScanner.new(text, fixed_anchor: true)
+      out = +""
+      pos = 0
+      while scanner.skip_until(root)
+        found = scanner.matched
+        start = scanner.pos - found.bytesize
+        path = existing_path(scanner, start)
+        out << text.byteslice(pos, start - pos) << (path ? File.basename(path) : found)
+        pos = start + (path || found).bytesize
+        scanner.pos = pos
+      end
+      out << text.byteslice(pos..)
+    end
+    private_class_method :existing_files_by_name
+
+    # Walks the folders from the scanner's place one at a time, trying the file name each one
+    # starts with, so every character after the root is read once.
+    def existing_path(scanner, start)
+      while scanner.pos - start < PATH_LIMIT
+        name = scanner.match?(FILE_NAME)
+        path = name && scanner.string.byteslice(start, scanner.pos + name - start)
+        return path if path && file?(path)
+
+        scanner.skip(SPACED_FOLDER) or return nil
+      end
+      nil
+    end
+    private_class_method :existing_path
+
+    # A NUL byte names no file, and File.exist? raises on it.
+    def file?(path)
+      File.exist?(path)
+    rescue ArgumentError
+      false
+    end
+    private_class_method :file?
 
     # A file of the gem the app sits inside (an engine's test/dummy) is the
     # app's own source: "../../app/models/x.rb". Compared as real paths, since

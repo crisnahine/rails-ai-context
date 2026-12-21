@@ -92,9 +92,7 @@ RSpec.describe "Claude Code plugin" do
   end
 
   it "names in SETUP.md the allowlist entry that admits its server" do
-    args = JSON.parse(File.read(File.join(plugin, ".mcp.json")))["mcpServers"]["rails-ai-context"]["args"]
-
-    expect(File.read(File.join(repo, "docs", "SETUP.md"))).to include(JSON.generate("serverCommand" => [ "ruby", *args ]))
+    expect(File.read(File.join(repo, "docs", "SETUP.md"))).to include(JSON.generate("serverCommand" => [ "ruby", *server_args ]))
   end
 
   it "names in SETUP.md the version it needs" do
@@ -298,28 +296,6 @@ RSpec.describe "Claude Code plugin" do
       File.write(File.join(dir, "apps", "gamma", "config", "application.rb"), "")
       out, = Open3.capture2e(env, Gem.ruby, script, chdir: File.join(dir, "apps"))
       expect(out).to include("Verify Before You Write").and include("alpha (served by its own bundled copy), beta (served by its own bundled copy), gamma. ")
-    end
-  end
-
-  # A gem with no router serves one app; the plugin's entry has no way to pass the --app-path the binary asks for.
-  it "names where to start Claude Code in a folder of apps, by their paths from there, on a gem that serves one app" do
-    Dir.mktmpdir do |gems|
-      Dir.mktmpdir do |dir|
-        install_checkout(gems, RailsAiContext::VERSION)
-        FileUtils.rm(Dir.glob(File.join(gems, "gems", "*", "lib", "rails_ai_context", "{cli/refusal,workspace_server}.rb")))
-        %w[shop/web admin/web].each do |name|
-          FileUtils.mkdir_p(File.join(dir, name, "config"))
-          File.write(File.join(dir, name, "config", "application.rb"), "")
-        end
-        reason = refusal(dir, gem_home: gems)
-
-        expect(reason).to include("holds 2 Rails apps (admin/web, shop/web)").and include("start Claude Code in one of them")
-        # The model can still run each app's tools now, as commands.
-        expect(reason).to include("Until then, each app's tools run as `rails-ai-context --app-path <app> tool <name>`, with <app> one of: admin/web, shop/web.")
-        expect(reason).to include("`claude plugin disable rails-ai-context@rails-ai-context --scope project` run here, or with `--scope local` " \
-                                  "where a --scope local install turns it on. On macOS and Linux, a local setting at the root of a git " \
-                                  "repository the apps share reaches them too.")
-      end
     end
   end
 
@@ -712,6 +688,21 @@ RSpec.describe "Claude Code plugin" do
       end
     end
 
+    # Settings the gem cannot read may turn any section off, as a line its reader cannot follow does.
+    it "names no rails_get_config section in rule 3 where the gem cannot read the app's settings" do
+      Dir.mktmpdir do |dir|
+        app(dir)
+        write(File.join(dir, "config", "initializers", "rails_ai_context.rb"),
+              "RailsAiContext.configure do |config|\n  config.skip_tools = %w[rails_get_gems] + %w[rails_get_conventions]\nend\n")
+        unread = File.join(dir, "unread.rb")
+        File.write(unread, "module Kernel\n  alias_method :__unread_require, :require\n  def require(name)\n" \
+                           "    raise LoadError, \"no gem\" if name == \"rails_ai_context\"\n    __unread_require(name)\n  end\nend\n")
+        out, = session_start(dir, env: { "RUBYOPT" => [ ENV.fetch("RUBYOPT", nil), "-r#{unread}" ].compact.join(" ") })
+
+        expect(out).to include(rendered(%w[rails_get_gems rails_get_conventions]))
+      end
+    end
+
     # A line the reader cannot follow keeps the literals of the lists it does not touch, and rule 3 never names a
     # section skip_tools may turn off.
     it "leaves out of rule 3 every section whose skip_tools it cannot read, and keeps the literals beside another refused list" do
@@ -806,23 +797,6 @@ RSpec.describe "Claude Code plugin" do
         expect(out).to start_with(File.read(File.join(plugin, "rules.md")))
         expect(out).to end_with("This session's folder holds several Rails apps: admin, shop. Every rails_* tool takes `app`, " \
                                 "one of those names, for the app to answer about.\n")
-      end
-    end
-
-    it "names the --app-path form above several apps where the installed gem serves one app" do
-      Dir.mktmpdir do |gems|
-        Dir.mktmpdir do |dir|
-          install_checkout(gems, RailsAiContext::VERSION)
-          FileUtils.rm(Dir.glob(File.join(gems, "gems", "*", "lib", "rails_ai_context", "{cli/refusal,workspace_server}.rb")))
-          app(File.join(dir, "work", "shop"))
-          app(File.join(dir, "admin"))
-          out, = session_start(dir, env: gemless(gems))
-
-          expect(out).to start_with(File.read(File.join(plugin, "rules.md")))
-          expect(out).to end_with("This session's folder holds several Rails apps, and the plugin's server serves none of them here: " \
-                                  "run each app's tools as `rails-ai-context --app-path <app> tool <name>` from #{File.realpath(dir)}, " \
-                                  "with <app> one of: admin, work/shop.\n")
-        end
       end
     end
 
@@ -1199,7 +1173,8 @@ RSpec.describe "Claude Code plugin" do
         env = gemless(File.join(base, "gems")).merge("HOME" => File.join(base, "home"), "USERPROFILE" => profile)
 
         # Elsewhere the memory is under HOME, so this one is a project's CLAUDE.md, which keeps AGENTS.md from loading.
-        expect(session_start(dir, env: env).first).to include(rules) unless Gem.win_platform?
+        # The checkout here has none of the gem's dependencies, so its settings go unread and rule 3 names no section.
+        expect(session_start(dir, env: env).first).to include(rendered(%w[rails_get_conventions rails_get_gems])) unless Gem.win_platform?
         expect(session_start(dir, env: env.merge("RUBYOPT" => "-r#{windows}"))).to eq([ "", 0 ])
       end
     end

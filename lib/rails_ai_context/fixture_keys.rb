@@ -16,7 +16,7 @@ module RailsAiContext
     # A label ERB printed into was computed, so its real names are unknown.
     def self.name?(key)
       key = key.to_s
-      key != ANCHOR && !key.start_with?("_") && !ConfigYaml.marked?(key)
+      key != ANCHOR && key != CONFIG && !ConfigYaml.marked?(key)
     end
 
     # label => attributes, or nil when not fixtures; ERB unrun, cached by digest so readers share a parse.

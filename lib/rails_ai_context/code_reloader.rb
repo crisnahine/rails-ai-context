@@ -16,6 +16,24 @@ module RailsAiContext
     # or when Zeitwerk loaded it later. `files` is nil until a server tracks.
     LOADED_CODE = { mutex: Mutex.new, files: nil, root: nil, hooked: false }
 
+    # A routes reload that raised, per routes reloader, until one runs clean.
+    ROUTES_RELOAD_FAILURES = {}.compare_by_identity
+
+    # Prepended on a routes reloader, so each reload notes how it went,
+    # whoever ran it: Rails' reloader hook on a code change, a request through
+    # the app, or RouteIntrospector. A routes file that raises part way leaves
+    # the table cut short and the file marked seen, so no later check redraws it.
+    module RoutesReloadOutcome
+      def reload!
+        result = super
+        CodeReloader.routes_reloaded(self)
+        result
+      rescue StandardError, ScriptError => e
+        CodeReloader.routes_reload_failed(self, e)
+        raise
+      end
+    end
+
     module_function
 
     # Reload the app's autoloaded code. Returns whether a reload actually ran,
@@ -23,6 +41,7 @@ module RailsAiContext
     def reload!
       return false unless reloadable?
 
+      watch_routes_reload(Rails.application.routes_reloader)
       Rails.application.reloader.reload!
       true
     rescue StandardError, ScriptError => e
@@ -32,6 +51,25 @@ module RailsAiContext
       # must survive it.
       $stderr.puts "[rails-ai-context] code reload failed: #{e.class}: #{e.message}" if ENV["DEBUG"]
       false
+    end
+
+    def watch_routes_reload(reloader)
+      return unless reloader.respond_to?(:reload!)
+      return if reloader.singleton_class < RoutesReloadOutcome
+
+      reloader.singleton_class.prepend(RoutesReloadOutcome)
+    end
+
+    def routes_reloaded(reloader)
+      ROUTES_RELOAD_FAILURES.delete(reloader)
+    end
+
+    def routes_reload_failed(reloader, error)
+      ROUTES_RELOAD_FAILURES[reloader] = "routes did not reload, so the table holds only the routes drawn before the error: #{error.class}: #{error.message}"
+    end
+
+    def routes_reload_failure(reloader)
+      ROUTES_RELOAD_FAILURES[reloader]
     end
 
     # Run a block with the sharing lock held, so a reload cannot unload

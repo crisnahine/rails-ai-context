@@ -55,8 +55,6 @@ module RailsAiContext
           models_data = Payload.models(ctx)
 
           total = tables.size
-          offset = [ offset.to_i, 0 ].max
-          limit = [ limit.to_i, 0 ].max if limit && limit.to_i < 0
 
           # Single table - case-insensitive lookup with model name normalization
           # Accepts: "users", "Users", "User" (model name → pluralized+underscored table)
@@ -102,20 +100,24 @@ module RailsAiContext
               end
               return not_found_response("Table", table, Payload.schema_tables(schema).map { |_, name, _| name }.uniq.sort, recovery_tool: recovery,
                                                                                                          note: [ Payload.missing_qualified_table(schema, table), Payload.skipped_calls_note(schema, table) ].compact.join("\n\n").presence,
-                                                                                                         verdict: (schema[:skipped_calls].present? ? "is not in the schema the replay built" : "not found"))
+                                                                                                         verdict: (Payload.skipped_calls(schema).any? ? "is not in the schema the replay built" : "not found"))
             end
             # Databases holding the same table read as one; ones that differ each show their own.
             groups = Payload.schema_tables(schema).select { |_, name, _| name == table_key }
               .group_by { |_, _, data| data }.map { |data, rows| [ rows.map { |db, _, _| db || "primary" }, data ] }
             if groups.size > 1
-              return json_response(table: table_key, databases: groups.flat_map { |dbs, data| dbs.map { |db| [ db, data.except(:unread_calls) ] } }.to_h) if format == "json"
+              if format == "json"
+                return json_response({ table: table_key, databases: groups.flat_map { |dbs, data| dbs.map { |db| [ db, data.except(:unread_calls) ] } }.to_h,
+                                       fk_ignore_pattern_note: fk_pattern_text(schema, *groups.map(&:last)) }.compact)
+              end
 
               output = groups.map do |dbs, data|
                 in_db = models_data.select { |_, model| model.is_a?(Hash) && model[:table_name] == table_key && Payload.model_databases(schema, model).intersect?(dbs) }
-                format_table_markdown(table_key, data, in_db, schema[:enum_types], schema[:search_path]).sub("\n\n", "\n\n**Database:** #{dbs.join(", ")}\n")
+                format_table_markdown(table_key, data, in_db, schema[:enum_types], schema[:search_path], listed_as: listed_as, schema: schema)
+                  .sub("\n\n", "\n\n**Database:** #{dbs.join(", ")}\n")
               end.join("\n\n")
             else
-              return json_response(table_data.except(:unread_calls).merge({ database: database, fk_ignore_pattern_note: (FK_PATTERN_TEXT if schema[:fk_ignore_pattern_unread] && table_data[:foreign_keys]&.any?) }.compact)) if format == "json"
+              return json_response(table_data.except(:unread_calls).merge({ database: database, fk_ignore_pattern_note: fk_pattern_text(schema, table_data) }.compact)) if format == "json"
 
               output = format_table_markdown(table_key, table_data, models_data, schema[:enum_types], schema[:search_path],
                                              listed_as: listed_as, schema: schema, database: (databases.first if databases.size == 1))
@@ -150,9 +152,9 @@ module RailsAiContext
             coverage = model_coverage_lines(tables, models_data, schema)
             lines.concat([ "" ] + coverage) if coverage.any?
             lines.concat(secondary_databases_lines(schema, ctx))
-            if page[:offset] + page[:limit] < total
-              lines << "" << "_Showing #{paginated.size} of #{total}. Use `offset:#{page[:offset] + page[:limit]}` for more, or `table:\"name\"` for full detail._"
-              lines << "_cache_key: #{cache_key}_"
+            # paginate words the range, so every paged tool says which rows it holds.
+            unless page[:hint].empty?
+              lines << "" << page[:hint] << "_Use `table:\"name\"` for full detail._"
             end
             text_response(lines.join("\n"))
 
@@ -171,7 +173,8 @@ module RailsAiContext
             lines.concat(static_source_lines(schema))
             paginated.each do |name|
               data = tables[name]
-              timestamp_cols = %w[id created_at updated_at]
+              # The id is implied; every other column is listed.
+              hidden_cols = %w[id]
 
               # A unique index on several columns constrains the set, so each names its partners.
               # [indexed] means the column leads an index; a trailing one names what it sits behind.
@@ -209,7 +212,7 @@ module RailsAiContext
               end
 
               cols = (data[:columns] || [])
-                .reject { |c| timestamp_cols.include?(c[:name]) }
+                .reject { |c| hidden_cols.include?(c[:name]) }
                 .map do |c|
                   hints = []
                   wheres = unique_cols[c[:name]]
@@ -262,9 +265,7 @@ module RailsAiContext
             coverage = model_coverage_lines(tables, models_data, schema)
             lines.concat(coverage + [ "" ]) if coverage.any?
             lines.concat(secondary_databases_lines(schema, ctx))
-            if page[:offset] + page[:limit] < total
-              lines << "_Showing #{paginated.size} of #{total}. Use `offset:#{page[:offset] + page[:limit]}` for more._"
-            end
+            lines << page[:hint] unless page[:hint].empty?
             lines << "_Use `detail:\"summary\"` for all #{Introspectors::SchemaConventions.relations_phrase(tables)}, `detail:\"full\"` for indexes/FKs, or `table:\"name\"` for one table._" if total > page[:limit]
             text_response(lines.join("\n"))
 
@@ -278,7 +279,7 @@ module RailsAiContext
             end
 
             lines = [ "# Schema Full Detail (#{paginated.size} of #{Introspectors::SchemaConventions.relations_phrase(tables)})", "" ]
-            lines.concat(note_lines(schema))
+            lines.concat(static_source_lines(schema))
             paginated.each do |name|
               lines << format_table_markdown(name, tables[name], models_data, schema[:enum_types], schema[:search_path], schema: schema, database: "primary")
               lines << ""
@@ -286,9 +287,8 @@ module RailsAiContext
             coverage = model_coverage_lines(tables, models_data, schema)
             lines.concat(coverage + [ "" ]) if coverage.any?
             lines.concat(secondary_databases_lines(schema, ctx))
-            if page[:offset] + page[:limit] < total
-              lines << "_Showing #{paginated.size} of #{total}. Use `offset:#{page[:offset] + page[:limit]}` for more._"
-              lines << "_cache_key: #{cache_key}_"
+            unless page[:hint].empty?
+              lines << page[:hint]
             end
             text_response(lines.join("\n"))
           end
@@ -426,6 +426,12 @@ module RailsAiContext
                         "out only where it matches Rails' default (fk_rails_ and ten hex digits), so a booted read may hide a name listed here " \
                         "or list one hidden here."
       FK_PATTERN_NOTE = "_#{FK_PATTERN_TEXT}_"
+
+      # One test for both one-table paths, so a table whose copies differ
+      # across databases carries the note a table in one database does.
+      private_class_method def self.fk_pattern_text(schema, *tables)
+        FK_PATTERN_TEXT if schema[:fk_ignore_pattern_unread] && tables.any? { |data| data[:foreign_keys]&.any? }
+      end
 
       # The dump a static parse read, from its own note when nothing else names it.
       private_class_method def self.dump_name(schema)
@@ -626,7 +632,7 @@ module RailsAiContext
       # listed_as: the listing's name for a table asked for by its qualified name.
       private_class_method def self.format_table_markdown(name, data, models, enum_types = nil, search_path = nil, listed_as: nil, schema: nil, database: nil)
         columns = data[:columns] || []
-        # Always show Nullable and Default - agents need these for migrations and validations
+        # Null shows for every typed table; Default only when some column has one
         has_defaults = columns.any? { |c| c.key?(:default) && !c[:default].nil? }
 
         model_refs = models_for_table([ name, listed_as ], models, schema: schema, database: database)

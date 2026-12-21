@@ -27,24 +27,19 @@ RSpec.describe RailsAiContext::Introspectors::ConnectionPoolIntrospector do
       expect(entry[:adapter]).to be_a(String)
     end
 
-    it "exposes adapter-level config from configuration_hash when available" do
-      # Regression guard: if Rails renames `configuration_hash` or changes the
-      # shape of its return, `extract_pool_config` / `extract_adapter_options`
-      # will silently return empty hashes. Assert at least one entry has either
-      # a :pool_config or :adapter_options so we catch that drift.
-      has_extras = result[:databases].any? do |e|
-        (e[:pool_config].is_a?(Hash) && e[:pool_config].any?) ||
-          (e[:adapter_options].is_a?(Hash) && e[:adapter_options].any?)
-      end
-      # Combustion's SQLite fixture may omit pool knobs entirely - accept
-      # true-or-none, but if present, the shape must be a Hash.
-      result[:databases].each do |e|
-        expect(e[:pool_config]).to be_a(Hash) if e.key?(:pool_config)
-        expect(e[:adapter_options]).to be_a(Hash) if e.key?(:adapter_options)
-      end
-      # Sanity: if the fixture DID have pool knobs, the flag must be true.
-      # This is a one-way guard - asserts the shape matches when present.
-      expect(has_extras).to eq(true).or(eq(false))
+    # The fixture's database.yml has no pool or adapter keys, so this config carries them:
+    # if Rails renames `configuration_hash` or changes its shape, both come back empty and this fails.
+    it "reads pool and adapter settings from the database config" do
+      configurations = ActiveRecord::DatabaseConfigurations.new(
+        Rails.env => { "primary" => { "adapter" => "sqlite3", "database" => ":memory:", "pool" => 7,
+                                      "checkout_timeout" => 3, "prepared_statements" => false, "encoding" => "utf8" } }
+      )
+      allow(ActiveRecord::Base).to receive(:configurations).and_return(configurations)
+
+      entry = described_class.new(Rails.application).call[:databases].first
+
+      expect(entry[:pool_config]).to eq(pool: 7, checkout_timeout: 3)
+      expect(entry[:adapter_options]).to eq(prepared_statements: false, encoding: "utf8")
     end
 
     it "lists a replica, which configs_for hides unless asked" do
@@ -85,6 +80,27 @@ RSpec.describe RailsAiContext::Introspectors::ConnectionPoolIntrospector do
       it "reports the selector" do
         allow(Rails.application.middleware).to receive(:any?).and_return(false)
         expect(result[:automatic_shard_selector]).to be(true)
+      end
+    end
+
+    context "when an initializer only names the ShardSelector in comments or switches roles" do
+      let(:init_path) { File.join(Rails.root, "config/initializers/db/multi_db.rb") }
+
+      before do
+        FileUtils.mkdir_p(File.dirname(init_path))
+        File.write(init_path, <<~RUBY)
+          # Inserts middleware to perform automatic shard swapping. The `shard_selector` hash
+          # can be used to pass options to the `ShardSelector` middleware.
+          ActiveRecord::Base.connected_to role: :reading do
+          end
+        RUBY
+      end
+
+      after { FileUtils.rm_rf(File.dirname(init_path)) }
+
+      it "does not report the selector" do
+        allow(Rails.application.middleware).to receive(:any?).and_return(false)
+        expect(result[:automatic_shard_selector]).to be(false)
       end
     end
 

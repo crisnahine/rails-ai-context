@@ -226,7 +226,7 @@
     <div class="tools reveal">
 {{toolList}}
     </div>
-    <p class="tools-note reveal">The list, the names and the one-line summaries are read from the tool registry when this page is built, and the categories from <a href="TOOLS.html">the tools reference</a>, which has every parameter. MCP clients can also read five resource templates and nine static resources, such as <code>rails-ai-context://models/{name}</code> and <code>rails://schema</code>.</p>
+    <p class="tools-note reveal">The list, the names and the one-line summaries are read from the tool registry when this page is built, and the categories from <a href="TOOLS.html">the tools reference</a>, which has every parameter. MCP clients can also read {{resourceTemplates}} resource templates and {{staticResources}} static resources, such as <code>rails-ai-context://models/{name}</code> and <code>rails://schema</code>.</p>
   </div>
 </section>
 
@@ -321,7 +321,7 @@
       <div>
         <h3>What it needs</h3>
         <ul class="ticks">
-          <li>Ruby 3.1 or newer and Rails 7.0 to 8.1. CI runs the suite on 17 Ruby and Rails pairs on Linux, plus macOS and Windows legs.</li>
+          <li>Ruby 3.1 or newer and Rails 7.0 to 8.1. CI runs the suite on {{ciPairs}} Ruby and Rails pairs on Linux, plus macOS and Windows legs.</li>
           <li>Optional: <code>brakeman</code> for <code>security_scan</code>, <code>listen</code> for <code>watch</code>, <code>ripgrep</code> for a faster <code>search_code</code>.</li>
           <li>A booted app for <code>query</code>, <code>runtime_info</code> and <code>doctor</code>. Everything else also answers from the source.</li>
         </ul>

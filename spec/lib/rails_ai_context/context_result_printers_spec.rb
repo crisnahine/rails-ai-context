@@ -11,51 +11,6 @@ require "rake"
 # every surface. Dropping it silently made a deliberate omission look like
 # a failed run.
 RSpec.describe "not-applicable context files on every surface" do
-  def capture_stderr
-    previous = $stderr
-    $stderr = StringIO.new
-    yield
-    $stderr.string
-  ensure
-    $stderr = previous
-  end
-
-  it "never asks about legacy files under --defaults" do
-    Dir.mktmpdir do |dir|
-      allow(Rails).to receive(:root).and_return(Pathname.new(dir))
-      generator = RailsAiContext::Generators::InstallGenerator.new([], { defaults: true, tools: "claude" }, destination_root: dir)
-      %i[say create_initializer create_yaml_config install_validation_hook generate_context_files].each { |step| allow(generator).to receive(step) }
-
-      expect(RailsAiContext::LegacyCleanup).to receive(:ask)
-        .with(anything, [ :claude ], root: anything, warn_only: true, delete: false).and_return([])
-
-      generator.install
-    end
-  end
-
-  # The configuration was loaded at boot, before the installer's questions,
-  # so a switch to CLI mode wrote every file in MCP form.
-  it "generates in the mode the installer was just told" do
-    generator = RailsAiContext::Generators::InstallGenerator.new
-    generator.instance_variable_set(:@selected_formats, [ :claude ])
-    generator.instance_variable_set(:@tool_mode, :cli)
-    allow(RailsAiContext::LegacyCleanup).to receive(:prompt_legacy_files)
-    allow(generator).to receive(:say)
-    config = RailsAiContext.configuration
-    was = [ config.tool_mode, config.ai_tools, config.context_files ]
-    seen = nil
-    allow(RailsAiContext).to receive(:generate_context) do
-      seen = [ config.tool_mode, config.ai_tools, config.context_files ]
-      { written: [], skipped: [], not_applicable: {} }
-    end
-
-    generator.send(:generate_context_files)
-
-    expect(seen).to eq([ :cli, [ :claude ], true ])
-  ensure
-    config.tool_mode, config.ai_tools, config.context_files = was
-  end
-
   it "names them in the install generator output" do
     generator = RailsAiContext::Generators::InstallGenerator.new
     generator.instance_variable_set(:@selected_formats, [ :claude ])

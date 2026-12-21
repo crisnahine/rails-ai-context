@@ -50,12 +50,13 @@ RSpec.describe "Pointers to other tools in tool answers" do
   end
 
   # [tool name, source of the other arguments, line] of each pointer call that names its tool.
+  # call_pointer hands its name on to pointer, so it names a tool the same way.
   def pointer_calls(source)
     found = []
     walk = lambda do |node|
       next unless node.is_a?(Prism::Node)
 
-      first, *rest = node.arguments&.arguments.to_a if node.is_a?(Prism::CallNode) && node.name == :pointer
+      first, *rest = node.arguments&.arguments.to_a if node.is_a?(Prism::CallNode) && %i[pointer call_pointer].include?(node.name)
       found << [ first.unescaped, rest.map(&:slice).join(", "), node.location.start_line ] if first.is_a?(Prism::StringNode)
       node.compact_child_nodes.each { |child| walk.call(child) }
     end
@@ -85,6 +86,15 @@ RSpec.describe "Pointers to other tools in tool answers" do
 
     expect(wrong_pointers(source)).to eq([ [ 1, "a section goes by its retired name" ], [ 2, "a section goes by its retired name" ],
                                            [ 5, "rails_get_nothing is not a tool" ] ])
+  end
+
+  it "finds a call_pointer that names no tool" do
+    source = <<~'RUBY'
+      call_pointer("rails_get_model_details", %(detail:"summary"), "to see all models")
+      call_pointer("rails_get_modle_details", %(detail:"summary"), "to see all models")
+    RUBY
+
+    expect(wrong_pointers(source)).to eq([ [ 2, "rails_get_modle_details is not a tool" ] ])
   end
 
   it "finds none in the gem" do

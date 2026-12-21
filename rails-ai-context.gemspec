@@ -75,7 +75,10 @@ Gem::Specification.new do |spec|
       docs/adr/0005-workspace-mcp-entries.md
       docs/adr/0006-strong-params-resolve-as-ruby-runs.md
       docs/adr/0007-every-install-question-has-a-flag.md
+      docs/adr/0011-claude-plugin-runs-the-installed-gem.md
+      docs/adr/0012-one-plugin-server-serves-every-app-in-the-session.md
       docs/adr/0014-security-lists-union-across-tiers.md
+      docs/adr/0015-a-failed-collector-is-a-warning.md
     ]
     listed.select do |f|
       linked.include?(f) ||
@@ -91,12 +94,12 @@ Gem::Specification.new do |spec|
   # Core dependencies
   spec.add_dependency "mcp", ">= 0.13", "< 2.0"   # Official MCP Ruby SDK; schemas read via Tool#to_h (stable 0.13 to 1.x)
   spec.add_dependency "railties", ">= 7.0", "< 9.0"
-  spec.add_dependency "thor", ">= 1.2", "< 3.0"   # 1.0 and 1.1 reference DidYouMean::SPELL_CHECKERS, gone in Ruby 3.1
+  spec.add_dependency "thor", ">= 1.5", "< 3.0"   # 1.5 adds the built-in `tree` command docs/CLI.md lists
   spec.add_dependency "zeitwerk", "~> 2.5"         # 2.5 is what railties 7.0 allows
 
-  # AST foundation (Phase 1: Ground Truth Engine)
+  # Reading Ruby source
   spec.add_dependency "prism", ">= 1.4", "< 3.0"            # Ruby parser - stdlib in 3.3+, gem for 3.1-3.2
-  spec.add_dependency "concurrent-ruby", ">= 1.2", "< 3.0"  # Thread-safe AST cache via Concurrent::Map
+  spec.add_dependency "concurrent-ruby", ">= 1.2", "< 3.0"  # Concurrent::Map for the process-wide caches (AST, path roots, introspector lookups)
 
   # Dev dependencies
   spec.add_development_dependency "rspec", "~> 3.13"

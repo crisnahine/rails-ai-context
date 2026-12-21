@@ -158,6 +158,40 @@ RSpec.describe RailsAiContext::Install::ClaudePluginRemoval do
       .to eq([ "managed-mcp.json runs the gem's server `rails`: ask whoever manages it to take it out before you remove the gem." ])
   end
 
+  it "still names the disable step when the plugin settings cannot be read, with the error's first line" do
+    root = app("shop")
+    installed(id)
+    on(id)
+    allow_any_instance_of(RailsAiContext::ClaudeCodeSettings).to receive(:enabled_plugin_ids).and_raise(NoMethodError, "boom\n\n  enabled_plugin_ids\n  ^^^^")
+
+    expect(described_class.lines([ root ], cwd: root))
+      .to eq([ "Could not read Claude Code's plugin settings (boom). If the rails-ai-context plugin is on, " \
+               "`claude plugin disable #{id} --scope local` turns it off before you remove the gem." ])
+  end
+
+  it "names the folder to disable the plugin in for each app whose settings cannot be read" do
+    work = File.join(@dir, "work")
+    shop = app("work/shop")
+    blog = app("work/blog")
+    forum = app("work/forum")
+    installed(id)
+    [ shop, blog ].each { |root| write(File.join(root, ".claude", "settings.json"), "enabledPlugins" => { id => true }) }
+    allow_any_instance_of(RailsAiContext::ClaudeCodeSettings).to receive(:enabled_plugin_ids).and_wrap_original do |original|
+      raise Errno::EACCES, "settings" unless original.receiver.instance_variable_get(:@root) == forum
+
+      original.call
+    end
+
+    expect(described_class.lines([ shop, blog, forum ], cwd: work, workspace: true))
+      .to eq(%w[shop blog].map { |name|
+        "Could not read Claude Code's plugin settings (Permission denied - settings). If the rails-ai-context plugin is on, " \
+          "`claude plugin disable #{id} --scope local` run in #{name} turns it off before you remove the gem."
+      })
+    expect(described_class.lines([ shop, blog ], cwd: work, workspace: true))
+      .to eq([ "Could not read Claude Code's plugin settings (Permission denied - settings). If the rails-ai-context plugin is on, " \
+               "`claude plugin disable #{id} --scope local` run in shop and in blog turns it off before you remove the gem." ])
+  end
+
   it "names the relative CLAUDE_CONFIG_DIR that leaves each session reading its own folder's plugins" do
     root = app("shop")
     allow(ENV).to receive(:[]).and_call_original
@@ -166,8 +200,8 @@ RSpec.describe RailsAiContext::Install::ClaudePluginRemoval do
     expect(described_class.lines([ root ], cwd: root).first).to start_with("CLAUDE_CONFIG_DIR (`ccrel`) is not an absolute path, so each Claude Code session")
   end
 
-  # In a folder of apps one line covers them all where it holds for each; else each names its app.
-  it "says one line for a folder of apps it holds for, and names the app where they differ" do
+  # Apps in one git repository share its local file, so one line covers them whichever of them run the plugin.
+  it "says one line for a folder of apps in one git repository, whichever of them run the plugin" do
     skip "Claude Code keeps each folder's local settings apart on Windows" if Gem.win_platform?
 
     work = File.join(@dir, "work")
@@ -187,5 +221,25 @@ RSpec.describe RailsAiContext::Install::ClaudePluginRemoval do
       .to eq([ "The rails-ai-context Claude Code plugin runs the installed gem; take it out before the gem: `claude plugin disable #{id} " \
                "--scope local` run in shop turns it off for every session in this git repository, or `claude plugin uninstall #{id} " \
                "--scope user` takes it out everywhere." ])
+  end
+
+  # In a folder of apps one line covers them all where it holds for each; else each names its app.
+  it "says one line for a folder of repositories it holds for, and names the app where they differ" do
+    skip "Claude Code keeps each folder's local settings apart on Windows" if Gem.win_platform?
+
+    work = File.join(@dir, "work")
+    shop = app("work/shop")
+    blog = app("work/blog")
+    installed(id)
+    on(id)
+    said = described_class.lines([ shop, blog ], cwd: work, workspace: true)
+    expect(said.size).to eq(1)
+    expect(said.first).to include("turns it off for the apps here")
+
+    FileUtils.rm_f(File.join(config, "settings.json"))
+    write(File.join(shop, ".claude", "settings.json"), "enabledPlugins" => { id => true })
+    said = described_class.lines([ shop, blog ], cwd: work, workspace: true)
+    expect(said.size).to eq(1)
+    expect(said.first).to include("`claude plugin disable #{id} --scope local` run in shop turns it off for shop,")
   end
 end

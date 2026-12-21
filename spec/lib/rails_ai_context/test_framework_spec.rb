@@ -219,7 +219,8 @@ RSpec.describe RailsAiContext::TestFramework do
       "class Bar\n  M = Module.new\nend\nclass Foo < Bar\n  M ||= Module.new\n  class M::DraftTest < ActiveSupport::TestCase\n  end\nend\n" => [ [ "::Bar::M::Draft", [] ] ],
       "module Shop\n  class Shop::Draft\n    RSpec.describe Item do\n    end\n  end\nend\n" => [ [ "Item", %w[Shop::Draft Shop] ] ]
     }.each do |source, constants|
-      it "reads #{constants.inspect} from #{source.lines.grep(/describe|class|shared/).first.strip}" do
+      # The whole source, a line to each `;`: several cases share their describe or class line.
+      it "reads #{constants.inspect} from #{source.lines.map(&:strip).join("; ")}" do
         expect(described_class.test_subjects(source).described).to match_array(constants)
       end
     end
@@ -278,6 +279,35 @@ RSpec.describe RailsAiContext::TestFramework do
 
         expect { expect(suite.tested?(:controller, "admin/orders", "Admin::OrdersController")).to be(true) }
           .not_to change(RailsAiContext::AstCache, :size)
+      end
+    end
+
+    # The table holds paths with Rails' optional "(.:format)" taken out, so "/posts" answers "/posts.json" too,
+    # and a scope "(:locale)" route answers "/en/posts".
+    it "credits a request that sends or leaves out a route's optional group or format" do
+      Dir.mktmpdir do |root|
+        test = "spec/requests/listing_spec.rb"
+        FileUtils.mkdir_p(File.join(root, "spec/requests"))
+        { "(/:locale)/posts" => "/en/posts", "/posts" => "/posts.json", "(/:locale)/things" => "/en/things.json",
+          "/photos(/:id)" => "/photos/5", "/posts.:format" => "/posts.json" }.each do |route, sent|
+          File.write(File.join(root, test), "RSpec.describe \"listing\", type: :request do\n  it \"works\" do\n    get \"#{sent}\"\n  end\nend\n")
+          table = [ { verb: "GET", path: route, controller: "things", action: "index", name: "things" } ]
+
+          expect(described_class::Suite.new(root, [ test ]).tested?(:controller, "things", "ThingsController", routes: table)).to be(true), "#{sent} for #{route}"
+          expect(described_class::Suite.new(root, [ test ]).tested?(:controller, "others", "OthersController", routes: table)).to be(false)
+        end
+      end
+    end
+
+    # photos_path for get "photos(/:year(/:month))", as: :photos builds "/photos".
+    it "credits a request sent through the helper of a route with nested optional groups" do
+      Dir.mktmpdir do |root|
+        test = "spec/requests/gallery_spec.rb"
+        FileUtils.mkdir_p(File.join(root, "spec/requests"))
+        File.write(File.join(root, test), "RSpec.describe \"photos\", type: :request do\n  it \"lists\" do\n    get photos_path\n  end\nend\n")
+        table = [ { verb: "GET", path: "/photos(/:year(/:month))", controller: "photos", action: "index", name: "photos" } ]
+
+        expect(described_class::Suite.new(root, [ test ]).tested?(:controller, "photos", "PhotosController", routes: table)).to be(true)
       end
     end
 

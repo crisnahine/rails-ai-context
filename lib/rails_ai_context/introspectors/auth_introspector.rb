@@ -173,19 +173,19 @@ module RailsAiContext
       def detect_authorization
         authz = {}
 
-        policies_dir = File.join(root, "app/policies")
-        if Dir.exist?(policies_dir)
-          # Each file's own class by its full name, so admin/collection_policy.rb stays apart from
-          # collection_policy.rb; a file whose constant is a module is a mixin, whatever it nests.
-          policies = SourceScan.each(root, kind: "app/policies").filter_map do |record|
-            declarations = DeclaredConstant.declarations(record.source, path_name: record.path_name)
-            DeclaredConstant.declaration_for(declarations, record.path_name)&.name
-          end.sort
+        # Each file's own class by its full name, so admin/collection_policy.rb stays apart from
+        # collection_policy.rb; a file whose constant is a module is a mixin, whatever it nests.
+        # The scan reads packs and engines too, so an app with no app/policies of its own still counts.
+        policies = SourceScan.each(root, kind: "app/policies").filter_map do |record|
+          declarations = DeclaredConstant.declarations(record.source, path_name: record.path_name)
+          DeclaredConstant.declaration_for(declarations, record.path_name)&.name
+        end.sort
+        if policies.any?
           key = if gem_present?("pundit") then :pundit
           elsif gem_present?("action_policy") then :action_policy
           else :policies
           end
-          authz[key] = policies if policies.any?
+          authz[key] = policies
         end
 
         if file_exists?("app/models/ability.rb")
@@ -204,10 +204,13 @@ module RailsAiContext
         end
 
         # CSP
-        csp_init = File.join(root, "config/initializers/content_security_policy.rb")
-        security[:csp] = true if File.exist?(csp_init)
+        security[:csp] = true if csp_configured?
 
         security
+      end
+
+      def csp_configured?
+        SecurityIntrospector.policy_sources(root, :content_security_policy).any?
       end
 
       # Keyed by the declared name: `app/models/admin/user.rb` is
@@ -236,7 +239,7 @@ module RailsAiContext
       def concern_devise_modules(model_name, record)
         return [] unless record
 
-        found = ClassDeclarations.for(model_name, lookup: ->(_name) { }, keys: %i[devise], listeners: DEVISE_LISTENERS, root: root.to_s,
+        found = ClassDeclarations.for(model_name, keys: %i[devise], listeners: DEVISE_LISTENERS, root: root.to_s, bases: [],
                                                   prefer: "model", source: record.source, file: record.path, cache: (@devise_walks ||= {}))
         Array(found.declarations[:devise]).select { |hit| hit[:from_concern] && !hit[:condition] }.flat_map { |hit| hit[:args].map(&:to_s) }
       end
@@ -315,16 +318,13 @@ module RailsAiContext
           end
         end
 
-        # Also check model files for devise omniauth_providers option
-        models_dir = File.join(app.root, "app", "models")
-        if Dir.exist?(models_dir)
-          FileWalk.glob(models_dir, "**/*.rb", root: app.root.to_s).each do |path|
-            ast = SourceIntrospector.walk(path, { devise: -> { Listeners::GenericMacroListener.new(:devise) } })
-            ast[:devise].each do |hit|
-              op_val = hit[:options][:omniauth_providers]
-              next unless op_val.is_a?(Array)
-              op_val.each { |p| providers << p.to_s }
-            end
+        # Also check model files for devise omniauth_providers option, in packs and engines too
+        SourceScan.each(root, kind: "app/models", skip_concerns: false).each do |record|
+          ast = SourceIntrospector.walk_source(record.source, { devise: -> { Listeners::GenericMacroListener.new(:devise) } })
+          ast[:devise].each do |hit|
+            op_val = hit[:options][:omniauth_providers]
+            next unless op_val.is_a?(Array)
+            op_val.each { |p| providers << p.to_s }
           end
         end
 

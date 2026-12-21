@@ -696,10 +696,10 @@ module RailsAiContext
         [ data.merge(callbacks: callbacks, scopes: scopes), macros ]
       end
 
-      # The app-relative files a walked record can come from: its concern's, or a class's on the chain; nil when unknown.
+      # The app-relative files a walked record can come from: its concern's, or a class's on the chain or a base body's; nil when unknown.
       def record_files(found)
         root = app.root.to_s
-        classes = found.chain.filter_map { |link| link.file && PortablePath.relativize(link.file, root) }
+        classes = [ *found.chain.filter_map(&:file), *found.base_files ].map { |file| PortablePath.relativize(file, root) }
         lambda do |record|
           next classes unless record[:from_concern]
 
@@ -837,22 +837,20 @@ module RailsAiContext
       end
 
       # A macro's validators as the app's locked Rails registers them; with no
-      # version locked, the current ones, and the label says so.
+      # version locked, the ones the newest Rails registers, and the label
+      # says which Rails it assumes.
       def for_rails_version(added)
         version = rails_version
         added.filter_map do |v|
-          since = v[:since_rails]
-          next nil if since && version && Gem::Version.new(version) < Gem::Version.new(since)
+          ranges = v[:rails]
+          next v unless ranges
 
-          v = v.except(:since_rails)
-          next v.merge(added_by: "#{v[:added_by]}, assuming Rails #{since}+ as Gemfile.lock names no Rails version") if since && version.nil?
-
-          before = v[:before_rails]
-          next v unless before || (version.nil? && v[:added_by] == "has_secure_password")
-          next nil if before && (version.nil? || Gem::Version.new(version) >= Gem::Version.new(before))
-
-          v = v.except(:before_rails)
-          version ? v : v.merge(added_by: "#{v[:added_by]}, assuming Rails 7.1+ as Gemfile.lock names no Rails version")
+          v = v.except(:rails)
+          if version
+            v if ranges.any? { |from, to| (from.nil? || RailsVersion.at_least?(version, from)) && (to.nil? || !RailsVersion.at_least?(version, to)) }
+          elsif (newest = ranges.find { |_, to| to.nil? })
+            v.merge(added_by: "#{v[:added_by]}, assuming Rails #{newest.first}+ as Gemfile.lock names no Rails version")
+          end
         end
       end
 
@@ -1046,7 +1044,7 @@ module RailsAiContext
         { associations: [], validations: [], scopes: [], enums: [], callbacks: [], macros: [], methods: [] }
       end
 
-      # ── Reflection-based extraction (unchanged) ─────────────────────
+      # ── Reflection, merged with the source walk's declarations ─────
 
       def extract_associations(model, source_data = empty_source_data)
         declared = Array(source_data[:associations]).group_by { |a| [ a[:type].to_s, a[:name].to_s ] }
@@ -1173,7 +1171,7 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, nil, label: "extract_sti_info")
       end
 
-      # ── AST-based extraction (replaces all regex parsing) ──────────
+      # ── Extraction from the source walk (Prism AST) ────────────────
 
       def extract_class_methods_from_ast(model, source_data)
         # Scope names to exclude from class methods (they appear in :scopes already)
@@ -1235,20 +1233,11 @@ module RailsAiContext
         source_methods + (all_methods - source_methods)
       end
 
-      # Maps macro names to their target key in the output hash.
-      # Each entry collects m[:attribute] into an array under that key.
-      ATTRIBUTE_MACRO_MAP = {
-        encrypts: :encrypts,
-        normalizes: :normalizes,
-        has_one_attached: :has_one_attached,
-        has_many_attached: :has_many_attached,
-        has_rich_text: :has_rich_text,
-        generates_token_for: :generates_token_for,
-        serialize: :serialize,
-        has_secure_token: :has_secure_token,
-        attr_readonly: :attr_readonly,
-        query_constraints: :query_constraints
-      }.freeze
+      # Macros whose attributes collect into an array under the macro's own name.
+      ATTRIBUTE_MACROS = %i[
+        encrypts normalizes has_one_attached has_many_attached has_rich_text
+        generates_token_for serialize has_secure_token attr_readonly query_constraints
+      ].to_set.freeze
 
       def extract_macros_from_ast(source_data, source_path = nil)
         macros = {}
@@ -1258,8 +1247,8 @@ module RailsAiContext
           if macro == :has_secure_password
             macros[:has_secure_password] = true
             (macros[:secure_passwords] ||= []) << { attribute: m[:attribute], options: m[:written] || {} }
-          elsif (key = ATTRIBUTE_MACRO_MAP[macro])
-            (macros[key] ||= []) << m[:attribute]
+          elsif ATTRIBUTE_MACROS.include?(macro)
+            (macros[macro] ||= []) << m[:attribute]
             (macros[:serialize_options] ||= {})[m[:attribute]] = m[:written] if macro == :serialize && m[:written]&.any?
           elsif Listeners::MacrosListener::STORE_MACROS.include?(macro)
             add_store_accessors(macros, m)
@@ -1477,7 +1466,7 @@ module RailsAiContext
         sign_in_after_reset_password= sign_in_after_change_password=
         reconfirmable= extend_remember_period= pepper=
         stretches= allow_unconfirmed_access_for=
-        confirm_within= remember_for= unlock_in=
+        confirm_within= unlock_in=
         lock_strategy= unlock_strategy= maximum_attempts=
         paranoid= last_attempt_warning=
       ].to_set.freeze
@@ -1704,10 +1693,10 @@ module RailsAiContext
       LISTENERS = SourceIntrospector::LISTENER_MAP.merge(callbacks: -> { Listeners::CallbacksListener.new(library_chains: true) }).freeze
 
       # The class's declarations through its concerns and its bases, as ClassDeclarations walks them,
-      # merged the way a model reads them: [data, unread concerns, unread bases, hidden concerns, own body, unread class-body calls].
+      # merged the way a model reads them: [data, unread concerns, unread bases, hidden concerns, own body, unread class-body calls, the walk itself].
       # `chains` are the callback chains the booted model holds; nil keeps only the callbacks the source shows a chain for.
       def class_declarations(class_name, file, bases, read:, commits_in_order:, chains: nil)
-        found = ClassDeclarations.for(class_name, lookup: ->(_name) { }, keys: [ *WALKED_KEYS, :expanded ], listeners: LISTENERS, root: app.root.to_s,
+        found = ClassDeclarations.for(class_name, keys: [ *WALKED_KEYS, :expanded ], listeners: LISTENERS, root: app.root.to_s,
                                                   prefer: "model", file: file, bases: Array(bases), read: read,
                                                   text: ->(path) { model_source(path) }, cache: @source_cache)
         own = found.chain.first.own
@@ -1811,9 +1800,11 @@ module RailsAiContext
       # both tiers walk the chain the way they walk the concerns.
       def merged_declarations(own, found)
         declared = found.declarations
-        depth = found.chain.each_with_index.to_h { |link, index| [ link.name, index ] }
+        depth = found.chain.each_with_index.to_h { |link, index| [ link.name, index ] }.merge(nil => 0)
+        # A base body outside the chain (ActiveRecord::Base reopened) is the farthest.
+        depth.default = found.chain.size
         # The nearest class first, each class's own body before its concerns.
-        nearest = ->(entries) { Array(entries).each_with_index.sort_by { |e, i| [ depth[e[:declared_in]].to_i, e[:from_concern] ? 1 : 0, i ] }.map(&:first) }
+        nearest = ->(entries) { Array(entries).each_with_index.sort_by { |e, i| [ depth[e[:declared_in]], e[:from_concern] ? 1 : 0, i ] }.map(&:first) }
         bare = ->(entries) { Array(entries).map { |e| e.is_a?(Hash) ? e.except(:declared_in) : e } }
         defaults, named = Array(declared[:scopes]).partition { |s| s[:default] }
         data = own.merge(
@@ -1845,24 +1836,14 @@ module RailsAiContext
         return nil unless readable_source?(path)
 
         @source_cache[path] ||= source_walk(path)
-      rescue StandardError
-        nil
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, nil, label: "STI base #{path}")
       end
 
       # The size the whole introspector agrees a file is worth reading. Both
       # tiers ask this before the first walk, so a second walk over the same
       # file has to ask it too or the two disagree.
-      # Asked for a base file once per model that inherits it, so a run asks
-      # the filesystem once.
-      def readable_source?(path)
-        return false unless path
-
-        RunCache.fetch([ :readable_source, path.to_s ]) do
-          File.exist?(path) && File.size(path) <= RailsAiContext.configuration.max_file_size
-        rescue SystemCallError
-          false
-        end
-      end
+      def readable_source?(path) = ClassDeclarations.readable_source?(path)
 
       SYMBOL_TARGET = /\A[a-z_]\w*[?!]?\z/
 
@@ -2012,7 +1993,7 @@ module RailsAiContext
       end
 
       # The file's source, or nil when it is unreadable or over the size cap.
-      # ponytail: keeps every model file's text for the instance's life; re-read if memory matters.
+      # shortcut: keeps every model file's text for the instance's life; re-read if memory matters.
       def model_source(path)
         return @model_sources[path] if @model_sources.key?(path)
 
@@ -2055,7 +2036,7 @@ module RailsAiContext
         macros = Array(from_concerns[:mongoid]) + beside.call(:mongoid)
         own = { associations: beside.call(:associations), validations: beside.call(:validations), scopes: beside.call(:scopes) }
         parent_name, inherited = parent
-        settled = ClassDeclarations.for(class_name, lookup: ->(_name) { }, keys: %i[callbacks expanded], listeners: MONGOID_LISTENERS, root: app.root.to_s,
+        settled = ClassDeclarations.for(class_name, keys: %i[callbacks expanded], listeners: MONGOID_LISTENERS, root: app.root.to_s,
                                                     file: path, bases: [], read: ->(_file, _source, _name) { data.merge(mixins: [], declared_classes: classes) })
                                    .declarations[:callbacks]
         # A parent's callbacks join the chain as a base's do, ahead of the subclass's.

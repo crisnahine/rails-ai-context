@@ -17,6 +17,11 @@ RSpec.describe RailsAiContext::Introspectors::ConventionIntrospector do
       expect(result[:patterns]).to be_an(Array)
     end
 
+    it "names view components once, under architecture only" do
+      expect(result[:architecture]).to include("view_components")
+      expect(result[:patterns]).not_to include("view_components", "phlex")
+    end
+
     it "returns directory_structure as a hash" do
       expect(result[:directory_structure]).to be_a(Hash)
     end
@@ -88,6 +93,34 @@ RSpec.describe RailsAiContext::Introspectors::ConventionIntrospector do
 
       it "detects dry_rb in architecture" do
         expect(result[:architecture]).to include("dry_rb")
+      end
+    end
+
+    context "with only Dockerfile.dev and compose.yaml" do
+      let(:files) { %w[Dockerfile.dev compose.yaml].map { |name| File.join(Rails.root, name) } }
+
+      before { files.each { |path| File.write(path, path.end_with?(".yaml") ? "services: {}\n" : "FROM ruby:3.3\n") } }
+
+      after { FileUtils.rm_f(files) }
+
+      it "detects docker and lists both files" do
+        expect(result[:architecture]).to include("docker")
+        expect(result[:config_files]).to include("Dockerfile.dev", "compose.yaml")
+      end
+    end
+
+    context "with policies only in a pack" do
+      let(:pack_dir) { File.join(Rails.root, "packs/billing/app/policies") }
+
+      before do
+        FileUtils.mkdir_p(pack_dir)
+        File.write(File.join(pack_dir, "invoice_policy.rb"), "class InvoicePolicy; end\n")
+      end
+
+      after { FileUtils.rm_rf(File.join(Rails.root, "packs")) }
+
+      it "detects policies" do
+        expect(result[:architecture]).to include("policies")
       end
     end
 
@@ -186,6 +219,29 @@ RSpec.describe RailsAiContext::Introspectors::ConventionIntrospector do
       after { FileUtils.rm_f(controller_path) }
 
       it "detects async_queries pattern" do
+        expect(result[:patterns]).to include("async_queries")
+      end
+    end
+
+    context "with only async_pick and async_find_by_sql in a controller" do
+      let(:controller_dir) { File.join(Rails.root, "app/controllers") }
+      let(:controller_path) { File.join(controller_dir, "async_pick_demo_controller.rb") }
+
+      before do
+        FileUtils.mkdir_p(controller_dir)
+        File.write(controller_path, <<~RUBY)
+          class AsyncPickDemoController < ApplicationController
+            def index
+              @first_id = User.async_pick(:id)
+              @rows = User.async_find_by_sql("SELECT 1")
+            end
+          end
+        RUBY
+      end
+
+      after { FileUtils.rm_f(controller_path) }
+
+      it "detects async_queries pattern from Active Record's other async methods" do
         expect(result[:patterns]).to include("async_queries")
       end
     end
@@ -314,6 +370,16 @@ RSpec.describe RailsAiContext::Introspectors::ConventionIntrospector do
         expect(patterns).to include("sti")
       end
 
+      it "detects sti on the table a parent assigns itself" do
+        patterns = patterns_for(
+          models: { "vehicle.rb" => "class Vehicle < ApplicationRecord\n  self.table_name = \"fleet\"\nend\n",
+                    "car.rb" => "class Car < Vehicle\nend\n" },
+          schema: %(create_table "fleet" do |t|\n  t.string "type"\nend\n)
+        )
+
+        expect(patterns).to include("sti")
+      end
+
       it "detects sti from a model that sets its own inheritance column" do
         patterns = patterns_for(
           models: { "vehicle.rb" => "class Vehicle < ApplicationRecord\n  self.inheritance_column = \"kind\"\nend\n" }
@@ -342,6 +408,26 @@ RSpec.describe RailsAiContext::Introspectors::ConventionIntrospector do
         )
 
         expect(patterns).not_to include("sti")
+      end
+
+      it "detects STI under a namespaced parent" do
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "app", "models", "admin"))
+          FileUtils.mkdir_p(File.join(dir, "db"))
+          File.write(File.join(dir, "app", "models", "admin", "report.rb"),
+                     "class Admin::Report < ApplicationRecord\nend\n")
+          File.write(File.join(dir, "app", "models", "admin", "weekly_report.rb"),
+                     "class Admin::WeeklyReport < Admin::Report\nend\n")
+          File.write(File.join(dir, "db", "schema.rb"), <<~RUBY)
+            create_table "reports" do |t|
+              t.string "type"
+            end
+          RUBY
+
+          app = double("app", root: Pathname.new(dir), config: double(api_only: false))
+          patterns = described_class.new(app).call[:patterns]
+          expect(patterns).to include("sti")
+        end
       end
     end
 
@@ -402,6 +488,19 @@ RSpec.describe RailsAiContext::Introspectors::ConventionIntrospector do
             dry-monads-extras (1.0.0)
       LOCK
       expect(introspect(lock).send(:gem_present?, "dry-monads")).to be(false)
+    end
+  end
+
+  describe "error monitoring" do
+    it "tags every gem get_config names as an error monitor, appsignal and sentry-rails too" do
+      %w[appsignal sentry-rails].each do |gem|
+        Dir.mktmpdir do |dir|
+          File.write(File.join(dir, "Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    #{gem} (1.0.0)\n")
+          app = double("app", root: dir, config: double("config", api_only: false))
+          expect(described_class.new(app).send(:detect_architecture)).to include("error_monitoring")
+          expect(RailsAiContext::Introspectors::ConfigIntrospector.new(app).send(:detect_error_monitoring)).not_to be_nil
+        end
+      end
     end
   end
 
@@ -469,33 +568,12 @@ end
         expect(structure["app/javascript/controllers"]).to eq(1)
       end
     end
-
-    it "detects STI under a namespaced parent" do
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "app", "models", "admin"))
-        FileUtils.mkdir_p(File.join(dir, "db"))
-        File.write(File.join(dir, "app", "models", "admin", "report.rb"),
-                   "class Admin::Report < ApplicationRecord\nend\n")
-        File.write(File.join(dir, "app", "models", "admin", "weekly_report.rb"),
-                   "class Admin::WeeklyReport < Admin::Report\nend\n")
-        File.write(File.join(dir, "db", "schema.rb"), <<~RUBY)
-          create_table "reports" do |t|
-            t.string "type"
-          end
-        RUBY
-
-        app = double("app", root: Pathname.new(dir), config: double(api_only: false))
-        patterns = described_class.new(app).call[:patterns]
-        expect(patterns).to include("sti")
-      end
-    end
   end
 
-  describe "stimulus in a non-default javascript root" do
+  describe "architecture read from one app file" do
     def architecture_for(path, source)
       Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-        File.write(File.join(dir, path), source)
+        write_file(dir, path, source)
         app = double("app", root: Pathname.new(dir), config: double(api_only: false))
         described_class.new(app).call[:architecture]
       end

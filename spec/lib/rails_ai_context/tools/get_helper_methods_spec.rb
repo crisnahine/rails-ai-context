@@ -28,7 +28,14 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
       text = result.content.first[:text]
       expect(text).to include("ApplicationHelper")
       expect(text).to include("page_title")
-      expect(text).to include("post_excerpt")
+      expect(text).to include("- `post_excerpt(post, length: 100)`")
+    end
+
+    it "starts detail:full with the detail:standard listing" do
+      standard = described_class.call(detail: "standard").content.first[:text]
+      full = described_class.call(detail: "full").content.first[:text]
+
+      expect(full).to start_with(standard)
     end
 
     context "at detail:full in an app whose Gemfile names helper gems its views call" do
@@ -103,9 +110,13 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
         expect(full_text).to include("- **Devise:** names follow each `devise_for` scope: `current_<scope>`, `<scope>_signed_in?`, " \
                                      "`<scope>_session`; no `devise_for` scope was read here\n")
         expect(full_text).not_to include("current_member", "current_user")
+      end
 
+      it "names Devise's helpers under the as an enclosing scope gives the mapping" do
+        lock("devise" => "4.9.4")
         File.write(File.join(@root, "config/routes.rb"), "Rails.application.routes.draw do\n  namespace :admin do\n    devise_for :users\n  end\nend\n")
-        expect(full_text).to include("no `devise_for` scope was read here")
+
+        expect(full_text).to include("- **Devise:** `current_admin_user`, `admin_user_signed_in?`, `admin_user_session`\n")
       end
 
       it "reads the name an `as:` or `singular:` option gives the Devise mapping" do
@@ -123,6 +134,16 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
 
         lock("pagy" => "9.3.4")
         expect(full_text).to include("- **Pagy:** `pagy_nav`, `pagy_info`")
+      end
+
+      it "names Webpacker's image_pack_path only for a version that ships it, on one line either way" do
+        lock("webpacker" => "5.4.4")
+        expect(full_text).to include("- **Webpacker:** `asset_pack_path`, `asset_pack_url`\n")
+        expect(full_text).not_to include("image_pack_path")
+
+        lock("webpacker" => "6.0.0.rc.6")
+        expect(full_text.scan("**Webpacker:**").size).to eq(1)
+        expect(full_text).to include("- **Webpacker:** `asset_pack_path`, `asset_pack_url`, `image_pack_path`, `image_pack_url`\n")
       end
 
       it "names nothing for a gem the lockfile does not hold" do
@@ -237,6 +258,47 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
         end
 
         expect(text).to include("`title` used in: application/_heading.html.haml, application/_heading_erb.html.erb, application/_plain.html.erb")
+      end
+    end
+
+    # Ruby reads `item` after `do |item|` and `status` after `status = 1` as locals, so neither call reaches the helper.
+    context "when a template binds a local named like a helper" do
+      it "counts a reference only where the bare name is not yet the local" do
+        Dir.mktmpdir("helper-template-locals") do |root|
+          FileUtils.mkdir_p(File.join(root, "app/views/items"))
+          FileUtils.mkdir_p(File.join(root, "app/helpers"))
+          File.write(File.join(root, "app/helpers/items_helper.rb"), "module ItemsHelper\n  def item = nil\n  def status = nil\nend\n")
+          File.write(File.join(root, "app/views/items/index.html.erb"), "<% @items.each do |item| %><%= item.name %><% end %>\n")
+          File.write(File.join(root, "app/views/items/show.html.erb"), "<% status = 1 %><%= status %>\n")
+          File.write(File.join(root, "app/views/items/edit.html.erb"), "<%= status %><% status = 1 %><%= item(1) %><% [1].each { |item| item } %>\n")
+          allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(root))
+          allow(described_class).to receive(:cached_context).and_return({})
+
+          text = described_class.call(helper: "ItemsHelper", detail: "full").content.first[:text]
+
+          expect(text.lines.map(&:chomp)).to include("- `item` used in: items/edit.html.erb", "- `status` used in: items/edit.html.erb")
+        end
+      end
+
+      # A local bound inside a block ends with it, a parameter default calls the method, `x += 1` reads a
+      # local, and `title "x"` with arguments is a call whatever locals exist.
+      it "reads locals as Ruby scopes them" do
+        Dir.mktmpdir("helper-template-scopes") do |root|
+          FileUtils.mkdir_p(File.join(root, "app/views/items"))
+          FileUtils.mkdir_p(File.join(root, "app/helpers"))
+          File.write(File.join(root, "app/helpers/items_helper.rb"), "module ItemsHelper\n  def status = nil\n  def title(*) = nil\n  def count = nil\n  def item = nil\nend\n")
+          File.write(File.join(root, "app/views/items/index.html.erb"), "<% @items.each do |i| %><% status = i.status %><%= status %><% end %>\n<p><%= status %></p>\n")
+          File.write(File.join(root, "app/views/items/show.html.erb"), "<% [1].each do |a, b = title| %><%= a %><% end %><% count += 1 %>\n")
+          File.write(File.join(root, "app/views/items/edit.html.erb"), "<% title = 1 %><%= title \"Edit\" %>\n")
+          File.write(File.join(root, "app/views/items/new.html.haml"), "- count = 1\n%p= count\n- @items.each do |item|\n  %p= item.name\n")
+          allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(root))
+          allow(described_class).to receive(:cached_context).and_return({})
+
+          lines = described_class.call(helper: "ItemsHelper", detail: "full").content.first[:text].lines.map(&:chomp)
+
+          expect(lines).to include("- `status` used in: items/index.html.erb", "- `title` used in: items/edit.html.erb, items/show.html.erb")
+          expect(lines.grep(/`(?:count|item)` used in/)).to be_empty
+        end
       end
     end
 
@@ -471,8 +533,7 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
     it "includes method parameter signatures" do
       result = described_class.call(helper: "PostsHelper")
       text = result.content.first[:text]
-      # PostsHelper has post_excerpt(post, length: 100)
-      expect(text).to include("post_excerpt")
+      expect(text).to include("- `post_excerpt(post, length: 100)`")
     end
 
     context "with a def inside a heredoc" do
@@ -564,6 +625,49 @@ RSpec.describe RailsAiContext::Tools::GetHelperMethods do
 
           text = described_class.call.content.first[:text]
           expect(text).to include("No helper files found in app/helpers/, packs/*/app/helpers/ or engines/*/app/helpers/.")
+        end
+      end
+
+      it "names a configured extra_app_paths directory among the places searched" do
+        Dir.mktmpdir do |root|
+          FileUtils.mkdir_p(File.join(root, "custom", "app", "helpers"))
+          allow(RailsAiContext.configuration).to receive(:extra_app_paths).and_return([ "custom/app" ])
+          allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
+
+          text = described_class.call.content.first[:text]
+          expect(text).to include("No helper files found in")
+          expect(text).to include("custom/app/helpers/")
+        end
+      end
+
+      it "lists helper_method declarations when the app has no helpers directory" do
+        Dir.mktmpdir do |root|
+          FileUtils.mkdir_p(File.join(root, "app", "controllers"))
+          File.write(File.join(root, "app", "controllers", "application_controller.rb"),
+                     "class ApplicationController < ActionController::Base\n  helper_method :current_user\n  def current_user; end\nend\n")
+          allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
+
+          text = described_class.call.content.first[:text]
+          expect(text).not_to include("No helpers directory found")
+          expect(text).to include("## Declared in controllers with helper_method (1)")
+          expect(text).to include("`current_user` (ApplicationController")
+
+          FileUtils.mkdir_p(File.join(root, "app", "helpers"))
+          expect(described_class.call.content.first[:text]).to include("`current_user` (ApplicationController")
+        end
+      end
+
+      it "reads the controllers once per call, with or without a helpers directory" do
+        Dir.mktmpdir do |root|
+          FileUtils.mkdir_p(File.join(root, "app", "controllers"))
+          File.write(File.join(root, "app", "controllers", "application_controller.rb"),
+                     "class ApplicationController < ActionController::Base\n  helper_method :current_user\n  def current_user; end\nend\n")
+          allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
+          expect(described_class).to receive(:controller_helper_methods).twice.and_call_original
+
+          described_class.call
+          FileUtils.mkdir_p(File.join(root, "app", "helpers"))
+          expect(described_class.call.content.first[:text]).to include("`current_user` (ApplicationController")
         end
       end
     end

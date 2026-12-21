@@ -102,6 +102,11 @@ RSpec.describe "BaseTool shared caches under concurrency" do
     after { base.session_reset! }
 
     it "counts repeat calls rather than duplicating them" do
+      # A pause where touch_session takes the bucket out lets the threads
+      # overlap, which they never do on their own under the GVL.
+      queries = base::SESSION_CONTEXT[:queries]
+      allow(queries).to receive(:delete).and_wrap_original { |original, *args| original.call(*args).tap { sleep 0.001 } }
+
       10.times.map { Thread.new { base.session_record("rails_get_schema", { table: "users" }) } }.each(&:join)
 
       entries = base.session_queries
@@ -152,6 +157,96 @@ RSpec.describe "BaseTool shared caches under concurrency" do
 
       expect(base.session_queries.map { |q| q[:tool] }).to eq([ "rails_get_schema" ])
     end
+
+    # The header is client-controlled and its value becomes a hash key that
+    # nothing evicts, in a process that stays up. Reading alone used to
+    # grow the record, because the default block writes on lookup.
+    it "does not grow a bucket for a session that only read" do
+      base.session_reset!
+
+      50.times { |i| base.with_session("reader-#{i}") { base.session_queries } }
+
+      expect(base::SESSION_CONTEXT[:queries].size).to eq(0)
+    end
+
+    it "keeps the number of remembered sessions bounded" do
+      base.session_reset!
+
+      (base::MAX_SESSIONS + 25).times do |i|
+        base.with_session("client-#{i}") { base.session_record("rails_get_schema", { n: i }) }
+      end
+
+      expect(base::SESSION_CONTEXT[:queries].size).to be <= base::MAX_SESSIONS
+    end
+
+    # Evicting by creation order drops the long-running conversation and
+    # keeps a hundred idle newcomers - backwards, on the transport where
+    # one session stays open for hours.
+    it "keeps a session that is still being used" do
+      base.session_reset!
+
+      base.with_session("busy") { base.session_record("rails_get_schema", { n: 0 }) }
+      99.times { |i| base.with_session("idle-#{i}") { base.session_record("rails_get_schema", { n: i }) } }
+      base.with_session("busy") { base.session_record("rails_get_routes", {}) }
+
+      base.with_session("newcomer") { base.session_record("rails_get_schema", {}) }
+
+      expect(base.with_session("busy") { base.session_queries }).not_to be_empty
+      expect(base.with_session("idle-0") { base.session_queries }).to be_empty
+    end
+
+    it "keeps the most recent sessions when it evicts" do
+      base.session_reset!
+
+      (base::MAX_SESSIONS + 5).times do |i|
+        base.with_session("client-#{i}") { base.session_record("rails_get_schema", { n: i }) }
+      end
+
+      newest = "client-#{base::MAX_SESSIONS + 4}"
+      expect(base.with_session(newest) { base.session_queries }).not_to be_empty
+      expect(base.with_session("client-0") { base.session_queries }).to be_empty
+    end
+  end
+
+  # All three HTTP entry points read the same header out of the same Rack
+  # env; the engine controller reaches it through request.env rather than
+  # spelling the Rails header name a third time.
+  describe "reading the session from a request" do
+    it "takes the client's session id" do
+      expect(base.session_from("HTTP_MCP_SESSION_ID" => "abc")).to eq("abc")
+    end
+
+    it "falls back to the shared bucket when the client sent none" do
+      expect(base.session_from({})).to eq(base::DEFAULT_SESSION)
+    end
+
+    it "treats a blank header as no session" do
+      expect(base.session_from("HTTP_MCP_SESSION_ID" => "")).to eq(base::DEFAULT_SESSION)
+    end
+
+    it "scopes a block to the request's session in one call" do
+      seen = nil
+      base.with_session_for("HTTP_MCP_SESSION_ID" => "abc") { seen = base.current_session }
+
+      expect(seen).to eq("abc")
+      expect(base.current_session).to eq(base::DEFAULT_SESSION)
+    end
+
+    it "restores the previous session even when the block raises" do
+      expect {
+        base.with_session_for("HTTP_MCP_SESSION_ID" => "abc") { raise "boom" }
+      }.to raise_error("boom")
+
+      expect(base.current_session).to eq(base::DEFAULT_SESSION)
+    end
+
+    it "returns what the block returned" do
+      expect(base.with_session_for({}) { :answer }).to eq(:answer)
+    end
+
+    it "caps a session id long enough to be a payload" do
+      expect(base.session_from("HTTP_MCP_SESSION_ID" => "z" * 5_000).length).to be <= 200
+    end
   end
 
   # Both HTTP transports run in one process against these caches, so drive
@@ -171,96 +266,6 @@ RSpec.describe "BaseTool shared caches under concurrency" do
         "HTTP_ACCEPT" => "application/json, text/event-stream",
         "HTTP_MCP_SESSION_ID" => session_id
       ))
-    end
-
-    # All three HTTP entry points read the same header out of the same Rack
-    # env; the engine controller reaches it through request.env rather than
-    # spelling the Rails header name a third time.
-    describe "reading the session from a request" do
-      it "takes the client's session id" do
-        expect(base.session_from("HTTP_MCP_SESSION_ID" => "abc")).to eq("abc")
-      end
-
-      it "falls back to the shared bucket when the client sent none" do
-        expect(base.session_from({})).to eq(base::DEFAULT_SESSION)
-      end
-
-      it "treats a blank header as no session" do
-        expect(base.session_from("HTTP_MCP_SESSION_ID" => "")).to eq(base::DEFAULT_SESSION)
-      end
-
-      it "scopes a block to the request's session in one call" do
-        seen = nil
-        base.with_session_for("HTTP_MCP_SESSION_ID" => "abc") { seen = base.current_session }
-
-        expect(seen).to eq("abc")
-        expect(base.current_session).to eq(base::DEFAULT_SESSION)
-      end
-
-      it "restores the previous session even when the block raises" do
-        expect {
-          base.with_session_for("HTTP_MCP_SESSION_ID" => "abc") { raise "boom" }
-        }.to raise_error("boom")
-
-        expect(base.current_session).to eq(base::DEFAULT_SESSION)
-      end
-
-      it "returns what the block returned" do
-        expect(base.with_session_for({}) { :answer }).to eq(:answer)
-      end
-
-      # The header is client-controlled and its value becomes a hash key that
-      # nothing evicts, in a process that stays up. Reading alone used to
-      # grow the record, because the default block writes on lookup.
-      it "does not grow a bucket for a session that only read" do
-        base.session_reset!
-
-        50.times { |i| base.with_session("reader-#{i}") { base.session_queries } }
-
-        expect(base::SESSION_CONTEXT[:queries].size).to eq(0)
-      end
-
-      it "keeps the number of remembered sessions bounded" do
-        base.session_reset!
-
-        (base::MAX_SESSIONS + 25).times do |i|
-          base.with_session("client-#{i}") { base.session_record("rails_get_schema", { n: i }) }
-        end
-
-        expect(base::SESSION_CONTEXT[:queries].size).to be <= base::MAX_SESSIONS
-      end
-
-      # Evicting by creation order drops the long-running conversation and
-      # keeps a hundred idle newcomers - backwards, on the transport where
-      # one session stays open for hours.
-      it "keeps a session that is still being used" do
-        base.session_reset!
-
-        base.with_session("busy") { base.session_record("rails_get_schema", { n: 0 }) }
-        99.times { |i| base.with_session("idle-#{i}") { base.session_record("rails_get_schema", { n: i }) } }
-        base.with_session("busy") { base.session_record("rails_get_routes", {}) }
-
-        base.with_session("newcomer") { base.session_record("rails_get_schema", {}) }
-
-        expect(base.with_session("busy") { base.session_queries }).not_to be_empty
-        expect(base.with_session("idle-0") { base.session_queries }).to be_empty
-      end
-
-      it "keeps the most recent sessions when it evicts" do
-        base.session_reset!
-
-        (base::MAX_SESSIONS + 5).times do |i|
-          base.with_session("client-#{i}") { base.session_record("rails_get_schema", { n: i }) }
-        end
-
-        newest = "client-#{base::MAX_SESSIONS + 4}"
-        expect(base.with_session(newest) { base.session_queries }).not_to be_empty
-        expect(base.with_session("client-0") { base.session_queries }).to be_empty
-      end
-
-      it "caps a session id long enough to be a payload" do
-        expect(base.session_from("HTTP_MCP_SESSION_ID" => "z" * 5_000).length).to be <= 200
-      end
     end
 
     # The standalone `rails-ai-context serve --transport http` app is the

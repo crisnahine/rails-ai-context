@@ -6,8 +6,8 @@ module RailsAiContext
   module BaseMixins
     # `path` is nil when the declaring file is not the app's (a gem's module).
     Mixin = Struct.new(:name, :path, :macro)
-    # A base body's statements, the base it runs in, and its file's place in load order (sorted, as Rails loads initializers).
-    Body = Struct.new(:statements, :target, :order)
+    # A base body's statements, the base it runs in, its file's place in load order (sorted, as Rails loads initializers), and the file.
+    Body = Struct.new(:statements, :target, :order, :file)
 
     TARGETS = %w[ActiveRecord::Base ApplicationRecord].freeze
     HOOK = :active_record
@@ -23,14 +23,14 @@ module RailsAiContext
       RunCache.fetch([ :base_mixins, root ]) { discover(root) }
     end
 
-    # Each model base body the app writes outside app/models, where a `def self.x` or
-    # `class << self` defines a class method every model under that base has.
+    # Each model base body the app writes outside app/models: its macros declare for every model under
+    # that base, and a `def self.x` or `class << self` defines a class method they all have.
     # @return [Array<Body>]
     def bodies(root)
       root = File.expand_path(root.to_s)
       RunCache.fetch([ :base_bodies, root ]) do
-        marked(root).each_with_index.flat_map do |(_, tree), order|
-          base_bodies(tree).map { |statements, target, _| Body.new(statements, target, order) }
+        marked(root).each_with_index.flat_map do |(file, tree), order|
+          base_bodies(tree).map { |statements, target, _| Body.new(statements, target, order, file) }
         end
       end
     rescue StandardError => e
@@ -80,7 +80,7 @@ module RailsAiContext
         next hook_mixins(node) if hook?(node)
 
         target?(node.receiver) ? mixin_calls(node) : []
-      end + base_bodies(tree).reject(&:last).flat_map(&:first).flat_map { |call| call.is_a?(Prism::CallNode) && call.receiver.nil? ? mixin_calls(call) : [] }
+      end + base_bodies(tree).reject(&:last).flat_map { |statements, *| body_mixins(statements) }
     end
 
     # [statements, base, hook?] for each body a base runs as self: `class ActiveRecord::Base` reopened
@@ -101,11 +101,30 @@ module RailsAiContext
 
     # Inside `on_load(:active_record) { ... }` the block runs in the base.
     def hook_mixins(node)
-      Introspectors::AstWalk.each(node.block).flat_map do |call|
-        call.is_a?(Prism::CallNode) && call.receiver.nil? ? mixin_calls(call) : []
-      end
+      body_mixins([ node.block.body ])
     end
     private_class_method :hook_mixins
+
+    SELF_EVALS = %i[class_eval class_exec instance_eval instance_exec].freeze
+
+    # The mixin calls a base body runs as self: its statements, the branches of an
+    # if, unless, case, begin or rescue modifier among them, and a block it evals
+    # on itself. A nested class, module, def or another receiver's block runs somewhere else.
+    def body_mixins(nodes)
+      nodes.flat_map do |node|
+        case node
+        when Prism::CallNode
+          next [] unless node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)
+
+          SELF_EVALS.include?(node.name) && node.block.is_a?(Prism::BlockNode) ? body_mixins([ node.block.body ]) : mixin_calls(node)
+        when Prism::StatementsNode, Prism::IfNode, Prism::UnlessNode, Prism::ElseNode, Prism::CaseNode, Prism::WhenNode,
+             Prism::BeginNode, Prism::RescueNode, Prism::EnsureNode, Prism::ParenthesesNode, Prism::RescueModifierNode
+          body_mixins(node.compact_child_nodes)
+        else []
+        end
+      end
+    end
+    private_class_method :body_mixins
 
     # `include X` and `send(:include, X)`, as [macro, constant] pairs.
     def mixin_calls(node)

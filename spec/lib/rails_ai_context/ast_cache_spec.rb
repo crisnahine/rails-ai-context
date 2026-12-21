@@ -38,13 +38,6 @@ RSpec.describe RailsAiContext::AstCache do
     end
   end
 
-  describe ".parse_string" do
-    it "parses source without caching" do
-      result = described_class.parse_string("x = 1")
-      expect(result).to be_a(Prism::ParseResult)
-    end
-  end
-
   describe ".clear" do
     it "empties the entire cache" do
       described_class.parse(tmpfile.path)
@@ -68,8 +61,6 @@ RSpec.describe RailsAiContext::AstCache do
   end
 
   describe ".parse_string" do
-    before { described_class.clear }
-
     it "parses a source string once and serves the rest from the cache" do
       source = "class CachedProbe\n  def index; end\nend\n"
 
@@ -220,10 +211,12 @@ RSpec.describe RailsAiContext::AstCache do
 
     it "parses with the newest grammar when given no Ruby, whatever Ruby runs it" do
       expect(described_class.parse_uncached(source).success?).to be false
-      path = File.join(Dir.mktmpdir, "grid.rb")
-      File.write(path, source)
-      expect(described_class.parse_success?(path)).to be false
-      expect(described_class.parse_success?(path, ruby: "3.3.0")).to be true
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "grid.rb")
+        File.write(path, source)
+        expect(described_class.parse_success?(path)).to be false
+        expect(described_class.parse_success?(path, ruby: "3.3.0")).to be true
+      end
     end
 
     it "reads a malformed version as no version" do
@@ -233,12 +226,14 @@ RSpec.describe RailsAiContext::AstCache do
     end
 
     it "keeps one parse per grammar for a file" do
-      path = File.join(Dir.mktmpdir, "grid.rb")
-      File.write(path, source)
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "grid.rb")
+        File.write(path, source)
 
-      expect(described_class.parse(path, ruby: "3.3.0").success?).to be true
-      expect(described_class.parse(path).success?).to be false
-      expect(described_class.parse(path, ruby: "3.3.0").success?).to be true
+        expect(described_class.parse(path, ruby: "3.3.0").success?).to be true
+        expect(described_class.parse(path).success?).to be false
+        expect(described_class.parse(path, ruby: "3.3.0").success?).to be true
+      end
     end
   end
 

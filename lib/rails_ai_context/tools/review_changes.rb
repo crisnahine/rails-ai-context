@@ -8,7 +8,8 @@ module RailsAiContext
     class ReviewChanges < BaseTool
       tool_name "rails_review_changes"
       description "PR/commit review context: shows changed files with relevant schema/model/route context per file, " \
-        "detects warnings (missing indexes, removed validations, removed class macros, changed associations, new routes without tests). " \
+        "detects warnings (missing or disabled indexes on new key columns, removed validations, removed class macros " \
+        "such as a dropped association, changed controllers without test changes). " \
         "Use when: reviewing changes before merging, understanding what a commit changed and its impact. " \
         "Key params: ref (default 'HEAD' for uncommitted, or 'main', 'HEAD~3', commit SHA)."
 
@@ -72,11 +73,22 @@ module RailsAiContext
 
         root = rails_app.root.to_s
 
-        # Verify git is available. Child stderr goes to File::NULL so git's own
-        # "fatal: not a git repository" noise never reaches the server terminal;
-        # the friendly message below is the only thing the caller sees.
-        _, status = Open3.capture2(*GIT, "rev-parse", "--git-dir", chdir: root, err: File::NULL)
+        # Verify git is available. Child stderr is captured, not inherited, so
+        # git's own "fatal: not a git repository" never reaches the server
+        # terminal; the friendly message below is what the caller sees.
+        begin
+          _, git_error, status = Open3.capture3(*GIT, "rev-parse", "--git-dir", chdir: root)
+        rescue Errno::ENOENT
+          # No git binary on the server's PATH: spawn raises before git runs.
+          return error_response("git is not installed or not on the PATH of the process running this server. " \
+                                "`rails_review_changes` reads the changes with git: install it, or start the server where `git` runs.")
+        end
         unless status.success?
+          # Git refuses a repository it found for other reasons (an owner it does not trust, a
+          # broken .git); its own message names the cause and the fix, so it is passed on.
+          unless git_error.strip.empty? || git_error.match?(/not a git repository/i)
+            return error_response("git could not read the repository at this app's root:\n\n```\n#{git_error.strip}\n```")
+          end
           return text_response("Not a git repository. `rails_review_changes` requires a git repository.\n\n**To initialize:** `git init && git add -A && git commit -m 'Initial commit'`")
         end
 
@@ -376,7 +388,7 @@ module RailsAiContext
           option = args.grep(Prism::KeywordHashNode).flat_map(&:elements).find do |assoc|
             assoc.is_a?(Prism::AssocNode) && assoc.key.is_a?(Prism::SymbolNode) && assoc.key.unescaped == "table_name"
           end
-          return tables.sort.join("\0").gsub(/^(.*[_.])(.+)\0\1(.+)/, '\1\2_\3').tr("\0", "_") unless option
+          return Introspectors::HabtmJoinTables.join_table_name(*tables) unless option
 
           option.value.unescaped if option.value.is_a?(Prism::SymbolNode) || option.value.is_a?(Prism::StringNode)
         end
@@ -463,8 +475,11 @@ module RailsAiContext
             next unless File.exist?(full_path) && !RailsAiContext::PathResolver.linked_out?(full_path, root)
             source = RailsAiContext::SafeFile.read(full_path) or next
 
-            calls = Introspectors::SourceIntrospector.walk_dispatch(RailsAiContext::AstCache.parse_string(source),
-                                                                     { migration: Introspectors::Listeners::MigrationDslListener })[:migration]
+            # A create_table or change_table block's `t.` calls run on its table as the top-level statements do.
+            found = Introspectors::SourceIntrospector.walk_dispatch(RailsAiContext::AstCache.parse_string(source),
+                                                                    { migration: Introspectors::Listeners::MigrationDslListener,
+                                                                      block: Introspectors::Listeners::MigrationBlockListener })
+            calls = found[:migration] + found[:block]
             indexes = calls.select { |call| call[:action] == :add_index }
 
             # A key column is indexed by an index on its own table that leads with it, or with

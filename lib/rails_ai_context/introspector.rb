@@ -28,7 +28,27 @@ module RailsAiContext
       RailsAiContext.log_warn "[rails-ai-context] app databases listing failed: #{e.message}"
       failed = { error: e.message }.tap { |data| portable_errors!(data) }
       warnings = (context[:_warnings] ||= [])
-      warnings << { introspector: "multi_database", error: failed[:error] } if warnings.none? { |w| w[:introspector] == "multi_database" }
+      warnings << { introspector: "multi_database", error: failed[:error] } unless section_failed?(warnings, "multi_database")
+    end
+
+    # A collector warning says the section is partial; only a section warning says it is gone.
+    private def section_failed?(warnings, name)
+      warnings.any? { |warning| warning[:introspector] == name && !warning[:collector] }
+    end
+
+    # A label can name a file or a constant, so one broken pattern can fail once per file; past the cap
+    # the rest are counted rather than listed.
+    MAX_COLLECTOR_WARNINGS = 5
+
+    private def collector_warnings(name, failures)
+      failures = failures.uniq { |failure| failure[:collector] }
+      warnings = failures.first(MAX_COLLECTOR_WARNINGS).map do |failure|
+        { introspector: name.to_s, collector: PortablePath.portable_text(failure[:collector], app.root),
+          error: PortablePath.portable_text(failure[:error], app.root) }
+      end
+      rest = failures.size - MAX_COLLECTOR_WARNINGS
+      warnings << { introspector: name.to_s, collector: CountPhrase.call(rest, "more collector"), error: "run with DEBUG=1 to see each", count: rest } if rest.positive?
+      warnings
     end
 
     private def log_failure(what, error)
@@ -47,12 +67,14 @@ module RailsAiContext
         generator: "rails-ai-context v#{RailsAiContext::VERSION}"
       }
 
+      collected = Hash.new { |hash, key| hash[key] = [] }
       config.introspectors.each do |name|
         introspector = resolve_introspector(name)
         # The sections already answered, for one that reads another's answer
         # rather than working it out a second way.
         introspector.context = context if introspector.respond_to?(:context=)
-        context[name] = run_introspector(introspector)
+        context[name], failures = RailsAiContext.collecting_failures { run_introspector(introspector) }
+        collected[name].concat(failures)
       rescue StandardError, ScriptError => e
         # ScriptError included: a syntax-broken app file surfacing through
         # eager loading must cost one section, not the whole process (the
@@ -64,24 +86,29 @@ module RailsAiContext
       begin
         # On a copy, so a pass that fails part way leaves the section as the introspector wrote it.
         applied = context[:controllers].deep_dup
-        Introspectors::ControllerIntrospector.apply_routes(applied, context[:routes], app.root)
+        _, failures = RailsAiContext.collecting_failures do
+          Introspectors::ControllerIntrospector.apply_routes(applied, context[:routes], app.root)
+        end
         context[:controllers] = applied unless applied.nil?
+        collected[:controllers].concat(failures)
       rescue StandardError => e
         log_failure("controllers route actions", e)
         routes_failed = { introspector: "controllers", error: e.message }.tap { |data| portable_errors!(data) }
       end
 
-      # Collect warnings for introspectors that failed, so serializers can
-      # render them and AI clients know which sections are missing.
+      # Collect warnings for introspectors that failed, and for the parts of a
+      # section that did not, so every surface can say what is missing.
       warnings = []
       config.introspectors.each do |name|
         data = context[name]
         portable_errors!(data)
         if data.is_a?(Hash) && data[:error]
           warnings << { introspector: name.to_s, error: data[:error] }
+        else
+          warnings.concat(collector_warnings(name, collected[name]))
         end
       end
-      warnings << routes_failed if routes_failed && warnings.none? { |warning| warning[:introspector] == "controllers" }
+      warnings << routes_failed if routes_failed && !section_failed?(warnings, "controllers")
       context[:_warnings] = warnings if warnings.any?
 
       fill_multi_database(context) unless Payload.section(context, :multi_database)
@@ -90,9 +117,9 @@ module RailsAiContext
       context
     end
 
-    # Single source of truth: symbol → introspector class.
-    # Used by both the dispatcher below AND the Configuration presets validation,
-    # so adding/renaming introspectors only requires one edit.
+    # Symbol → introspector class, for the dispatcher below. Configuration::PRESETS
+    # names the same keys by hand: a new introspector goes in both, and the drift
+    # guard in introspector_spec.rb fails when :full leaves a mapped one out.
     INTROSPECTOR_MAP = {
       schema: Introspectors::SchemaIntrospector,
       models: Introspectors::ModelIntrospector,
@@ -207,7 +234,7 @@ module RailsAiContext
     def portable_errors!(data)
       case data
       when Hash
-        data[:error] = PortablePath.relativize_text(data[:error], app.root) if data[:error].is_a?(String) && !data.frozen?
+        data[:error] = PortablePath.portable_text(data[:error], app.root) if data[:error].is_a?(String) && !data.frozen?
         data.each_value { |value| portable_errors!(value) }
       when Array
         data.each { |value| portable_errors!(value) }

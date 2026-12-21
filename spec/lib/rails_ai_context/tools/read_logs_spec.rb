@@ -34,7 +34,6 @@ RSpec.describe RailsAiContext::Tools::ReadLogs do
 
   after do
     FileUtils.rm_f(File.join(log_dir, "json.log"))
-    FileUtils.rm_f(File.join(log_dir, "empty.log"))
   end
 
   describe ".call" do
@@ -243,14 +242,6 @@ RSpec.describe RailsAiContext::Tools::ReadLogs do
       expect(text).to include("Showing last 3 lines")
     end
 
-    it "caps lines at 500" do
-      result = described_class.call(lines: 9999)
-      text = result.content.first[:text]
-      # Should not exceed MAX_LINES; the log only has 8 lines so it shows 8
-      expect(text).to include("Showing last")
-      expect(result).to be_a(MCP::Tool::Response)
-    end
-
     it "redacts password values" do
       result = described_class.call
       text = result.content.first[:text]
@@ -367,6 +358,19 @@ RSpec.describe RailsAiContext::Tools::ReadLogs do
       expect(text).not_to include("Started GET")
     end
 
+    it "ranks a JSON log's trace and warning levels below ERROR" do
+      File.write(File.join(log_dir, "json.log"), <<~LOG)
+        {"level":"trace","message":"tick"}
+        {"level":"warning","message":"slow"}
+        {"level":"error","message":"kaboom"}
+      LOG
+      text = described_class.call(file: "json", level: "ERROR").content.first[:text]
+      expect(text).to include("kaboom")
+      expect(text).not_to include("tick")
+      expect(text).not_to include("slow")
+      expect(described_class.call(file: "json", level: "WARN").content.first[:text]).to include("slow")
+    end
+
     context "when the log is written by Rails' default formatter, which writes no severity" do
       before do
         File.write(File.join(log_dir, "test.log"), <<~LOG)
@@ -479,11 +483,6 @@ RSpec.describe RailsAiContext::Tools::ReadLogs do
       expect(text).to include("test.log")
     end
 
-    it "returns MCP::Tool::Response" do
-      result = described_class.call
-      expect(result).to be_a(MCP::Tool::Response)
-    end
-
     it "redacts cookie values" do
       File.write(File.join(log_dir, "test.log"), "I, [2026-03-29T10:00:00 #1] INFO -- : cookie: abc123secret_session_data\n")
       result = described_class.call
@@ -500,41 +499,29 @@ RSpec.describe RailsAiContext::Tools::ReadLogs do
       expect(text).not_to include("abc123secret")
     end
 
-    it "redacts Stripe secret keys" do
-      File.write(File.join(log_dir, "test.log"), "I, [2026-03-29T10:00:00 #1] INFO -- : Charge failed key=sk_live_1234567890abcdefghij\n")
-      result = described_class.call
-      text = result.content.first[:text]
-      expect(text).to include("[FILTERED]")
-      expect(text).not_to include("sk_live_1234567890abcdefghij")
+    # A vendor token is a credential wherever it sits, with no secret-named key
+    # beside it, so each line holds the token bare: only its format can catch it.
+    # The prefixes are split so the source holds no token-shaped literal.
+    {
+      "Stripe secret keys" => [ "Charge failed for", "#{%w[sk_ live_].join}#{'b1' * 12}" ],
+      "Slack tokens" => [ "Posting to Slack with", "#{%w[xo xb-].join}#{'1' * 12}-#{'a' * 10}" ],
+      "GitHub personal access tokens" => [ "Cloning with", "#{%w[gh p_].join}#{'a1' * 18}" ],
+      "SendGrid API keys" => [ "Mail sent with", "#{%w[S G.].join}#{'a' * 22}.#{'b1' * 11}" ]
+    }.each do |vendor, (message, token)|
+      it "redacts #{vendor}" do
+        File.write(File.join(log_dir, "test.log"), "I, [2026-03-29T10:00:00 #1] INFO -- : #{message} #{token} ok\n")
+        text = described_class.call.content.first[:text]
+        expect(text).to include("#{message} [FILTERED] ok")
+        expect(text).not_to include(token)
+      end
     end
 
-    it "redacts Slack tokens" do
-      File.write(File.join(log_dir, "test.log"), "I, [2026-03-29T10:00:00 #1] INFO -- : slack_token=xoxb-1234567890-abcdefghij\n")
-      result = described_class.call
-      text = result.content.first[:text]
-      expect(text).to include("[FILTERED]")
-      expect(text).not_to include("xoxb-1234567890-abcdefghij")
-    end
-
-    it "redacts GitHub personal access tokens" do
-      File.write(File.join(log_dir, "test.log"), "I, [2026-03-29T10:00:00 #1] INFO -- : token=ghp_1234567890abcdefghijklmnopqrstuvwxyz\n")
-      result = described_class.call
-      text = result.content.first[:text]
-      expect(text).not_to include("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
-    end
-
-    it "redacts SendGrid API keys" do
-      File.write(File.join(log_dir, "test.log"), "I, [2026-03-29T10:00:00 #1] INFO -- : key=SG.abcdefghijklmnopqrstuv.wxyz1234567890abcdef\n")
-      result = described_class.call
-      text = result.content.first[:text]
-      expect(text).not_to include("SG.abcdefghijklmnopqrstuv.wxyz1234567890abcdef")
-    end
-
+    # File.exist? raises on a name holding a null byte; the byte is dropped, so
+    # the name reads as test.secret and the answer is that no such log exists.
     it "sanitizes null bytes in file parameter" do
-      result = described_class.call(file: "test\0.secret")
-      text = result.content.first[:text]
-      # Should not crash; either finds a file or reports not found
-      expect(result).to be_a(MCP::Tool::Response)
+      text = described_class.call(file: "test\0.secret").content.first[:text]
+      expect(text).to include("not found")
+      expect(text).to include("Available log files:")
     end
   end
 end

@@ -89,7 +89,6 @@ module RailsAiContext
       INLINE_NAME = /["']?\b(?i:name|key|parameterkey|variable|var|env|envname)["']?[ \t]*:[ \t]*["']?(?<n>#{NAME})["']?(?=[,}\s]|\z)/
       KEY_VALUE = /["']?(?<k>[A-Za-z_][\w.-]*)["']?[ \t]*:[ \t]*+/
       KEY_VALUE_LINE = /\A[ \t]*(?:-[ \t]+)?["']?(?<k>[A-Za-z_][\w.-]*)["']?[ \t]*:[ \t]*+(?=\S)/
-      VALUE_LINE_HEAD = /\A[ \t]*(?:-[ \t]+)?["']?value["']?[ \t]*:[ \t]*/
 
       RUBY_FILE = /\.(?:rb|rake|ru|gemspec|erb)\z|(?:\A|\/)(?:Gemfile|Rakefile|Capfile|Guardfile|Vagrantfile)\z/
       DOTENV_FILE = %r{(?:\A|/)(?:\.env(?:\.[\w.-]+)?|[\w.-]+\.env)\z}
@@ -105,7 +104,9 @@ module RailsAiContext
       KEEP_KEYS = %w[name key parameterkey variable var env envname description desc comment note help label title type required options expand regex scope protected masked hidden raw environment_scope id source valuefrom value_from from].freeze
 
       Part = Struct.new(:open, :body, :close, :closed, :stop, :start)
-      Context = Struct.new(:host, :spacey, :lenient, :ruby, :scanner, :kind, :state)
+      Context = Struct.new(:host, :spacey, :lenient, :scanner, :kind, :state) do
+        def ruby = kind.ruby
+      end
       Kind = Struct.new(:yaml, :dotenv, :cmd, :ruby, :json, :toml, :js, :example, :prose)
       # What one line keeps between its names: the open quote, and tables built once.
       Quotes = Struct.new(:open, :at, :edge, :matches, :headers, :erb_none)
@@ -186,7 +187,7 @@ module RailsAiContext
             host = nil if host && text.getbyte(pos) == host.ord
             context = context_for(text, found, host, kind, scanner, quotes)
             start = value_start(text, pos, context, kind)
-            tail = [ pos, false, pos ] if active?(found)
+            tail = [ pos, false ] if active?(found)
             unless start
               carry = empty_value_carry(text, pos, found, kind) || carry
               next
@@ -198,7 +199,7 @@ module RailsAiContext
             carry = word[:carry]
             next unless word[:stop]
 
-            tail = [ start, true, word[:stop] ] if active?(found)
+            tail = [ start, true ] if active?(found)
             if word[:replacement]
               edits << [ start, word[:stop], word[:replacement] ]
             elsif !text.byteslice(start...word[:stop]).match?(/bundle|BUNDLE_|Bundler/)
@@ -240,7 +241,7 @@ module RailsAiContext
           text = line.b
           at = line[0, pos].bytesize
           kind = kind_of(path)
-          context = Context.new(nil, kind.yaml, false, kind.ruby, StringScanner.new(text), kind, Quotes.new)
+          context = Context.new(nil, kind.yaml, false, StringScanner.new(text), kind, Quotes.new)
           at = value_start(text, at, context, kind)
           return [ line, nil ] unless at
 
@@ -269,7 +270,7 @@ module RailsAiContext
             at = key.end(0)
             next if KEEP_KEYS.include?(key[:k].downcase) || key[:k].start_with?("BUNDLE_") || text.getbyte(at).nil?
 
-            context = Context.new(nil, kind.yaml, false, kind.ruby, scanner, kind, state)
+            context = Context.new(nil, kind.yaml, false, scanner, kind, state)
             start = value_start(text, at, context, kind)
             word = start && read_value(text, start, context, 0, ":", placeholder, code: kind.ruby)
             next unless word&.dig(:replacement)
@@ -349,8 +350,8 @@ module RailsAiContext
         def statement_carry(text, tail, kind)
           return nil unless tail
 
-          from, value, stop = tail
-          return nil unless open_after(text, from, value, stop, kind)
+          from, value = tail
+          return nil unless open_after(text, from, value, kind)
 
           code = text.byteslice(from..).to_s.sub(/[ \t]+#.*\z/, "")
           [ :stmt, [ bracket_delta(code), kind.ruby, kind.ruby ? block_delta(code) : 0 ], CARRY_LINES ]
@@ -409,7 +410,7 @@ module RailsAiContext
             (kind.yaml || !kind.ruby) && op == ":" && before?(scanner, named, YAML_KEY_PREFIX) ||
             kind.yaml && assign && before?(scanner, named, YAML_ITEM_PREFIX) ||
             kind.cmd && assign && before?(scanner, named, CMD_PREFIX)))
-          Context.new(host, !!spacey, before?(scanner, nil, DOCKER_PREFIX), kind.ruby, scanner, kind, state)
+          Context.new(host, !!spacey, before?(scanner, nil, DOCKER_PREFIX), scanner, kind, state)
         end
 
         # Whether `pattern` matches the line from its start up to `stop` exactly (any length when nil), so a long
@@ -493,7 +494,7 @@ module RailsAiContext
           scanner.skip(context.host ? /#{Regexp.escape(context.host)}/ : /(?!)/)
           scanner.skip(/[ \t]*(?:%[ \t]*)?/)
           at = scanner.pos
-          argument = read_operand(text, at, Context.new(nil, false, false, context.ruby, scanner, context.kind, context.state), false)
+          argument = read_operand(text, at, Context.new(nil, false, false, scanner, context.kind, context.state), false)
           return unless argument
 
           operands[:pieces] << [ :sep, text.byteslice(operands[:stop]...at) ]
@@ -620,7 +621,7 @@ module RailsAiContext
             operators ||= context.ruby || operand[:code]
             break unless code && operators
 
-            joined = join_after(text, stop, context.scanner, ternary)
+            joined = join_after(stop, context.scanner, ternary)
             break unless joined
 
             pending = [ :sep, text.byteslice(stop...joined[0]) ]
@@ -634,7 +635,7 @@ module RailsAiContext
         end
 
         # [position after the operator, whether a ternary is open], or nil.
-        def join_after(text, stop, scanner, ternary)
+        def join_after(stop, scanner, ternary)
           scanner.pos = stop
           if (length = scanner.skip(OPERAND_JOIN))
             joined = scanner.string.byteslice(stop, length)
@@ -712,7 +713,7 @@ module RailsAiContext
 
               depth -= 1
               i += 1
-              i += block_gap(text, i, scanner) if depth.zero? && fetch
+              i += block_gap(i, scanner) if depth.zero? && fetch
             when 34, 39
               break if depth.zero? && i == at
 
@@ -720,7 +721,7 @@ module RailsAiContext
             when 92 then i += 2
             when 32, 9
               if depth.zero?
-                gap = expression_gap(text, i, scanner)
+                gap = expression_gap(i, scanner)
                 break unless gap
 
                 i += gap
@@ -742,7 +743,7 @@ module RailsAiContext
 
         # The white space inside a Ruby expression that goes on, or nil where the value ends: at a comment, a
         # separator, a closer or a modifier.
-        def expression_gap(text, at, scanner)
+        def expression_gap(at, scanner)
           scanner.pos = at
           gap = scanner.skip(/[ \t]++/)
           return nil if scanner.eos? || scanner.match?(EXPRESSION_END)
@@ -750,7 +751,7 @@ module RailsAiContext
           gap
         end
 
-        def block_gap(text, at, scanner)
+        def block_gap(at, scanner)
           scanner.pos = at
           scanner.skip(/[ \t]*(?=\{)/) || 0
         end
@@ -1190,16 +1191,11 @@ module RailsAiContext
 
           scanner = context.scanner
           scanner.pos = stop
-          joined = scanner.skip(JOIN_PLUS) || (context.ruby && matched_skip(scanner, stop, JOIN_SPACE))
+          joined = scanner.skip(JOIN_PLUS) || (context.ruby && matched(scanner, stop, JOIN_SPACE))
           return stop + joined if joined
           return nil if text.byteslice(stop, 1).match?(ENDS_AFTER_QUOTE) || matched(context.scanner, stop, MODIFIER)
 
           stop
-        end
-
-        def matched_skip(scanner, at, pattern)
-          scanner.pos = at
-          scanner.skip(pattern)
         end
 
         def quote_start?(text, at, context)

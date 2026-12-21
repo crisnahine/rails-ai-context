@@ -5,6 +5,20 @@ require "tmpdir"
 require "fileutils"
 
 RSpec.describe RailsAiContext::Tools::GetControllers do
+  # Writes the files into a temp app and answers from what the controller
+  # introspector reads there, so no example hand-writes the cached entry.
+  def answer_for(files, **args)
+    Dir.mktmpdir do |root|
+      write_files(root, files)
+      app = RailsAiContext::StaticApp.new(root)
+      allow(described_class).to receive(:rails_app).and_return(app)
+      allow(described_class).to receive(:cached_context).and_return(
+        controllers: RailsAiContext::Introspectors::ControllerIntrospector.new(app).send(:static_call)
+      )
+      described_class.call(**args).content.first[:text]
+    end
+  end
+
   # A controller left unloaded because its file does not compile was listed
   # with its actions and answered with its filters, where
   # rails_get_model_details names a broken model's error.
@@ -31,6 +45,53 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
       expect(listing).to match(%r{^- \*\*BrokenWidgetsController\*\* - \[UNAVAILABLE: app/controllers/broken_widgets_controller\.rb:\d+: syntax error, })
       expect(answer).to match(%r{\AError inspecting BrokenWidgetsController: app/controllers/broken_widgets_controller\.rb:\d+: syntax error, })
+    end
+
+    it "answers the controller it could not inspect as an error, so the CLI exits 1" do
+      expect(described_class.call(controller: "BrokenWidgetsController").error?).to be(true)
+    end
+  end
+
+  # An action's answer hinted every model the controller file names, so
+  # index carried Comment, which only destroy touches.
+  describe "schema hints in an action's answer" do
+    let(:file) { Rails.root.join("app", "controllers", "hint_scope_controller.rb") }
+
+    around do |example|
+      File.write(file, <<~RUBY)
+        class HintScopeController < ApplicationController
+          def index
+            @posts = Post.all
+          end
+
+          def destroy
+            Comment.where(post_id: params[:id]).delete_all
+          end
+        end
+      RUBY
+      example.run
+    ensure
+      FileUtils.rm_f(file)
+    end
+
+    before do
+      described_class.reset_cache!
+      table = ->(name) { { columns: [ { name: "id", type: "integer", null: false } ], primary_key: "id" } }
+      allow(described_class).to receive(:cached_context).and_return(
+        controllers: RailsAiContext::Introspectors::ControllerIntrospector.new(Rails.application).call,
+        models: { "Post" => { table_name: "posts" }, "Comment" => { table_name: "comments" } },
+        schema: { tables: { "posts" => table.call("posts"), "comments" => table.call("comments") } }
+      )
+    end
+
+    it "names only the models the action reaches" do
+      index = described_class.call(controller: "HintScopeController", action: "index").content.first[:text]
+      destroy = described_class.call(controller: "HintScopeController", action: "destroy").content.first[:text]
+
+      expect(index).to include("### Post")
+      expect(index).not_to include("### Comment")
+      expect(destroy).to include("### Comment")
+      expect(destroy).not_to include("### Post")
     end
   end
 
@@ -276,11 +337,20 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
       expect(text).to include("Available:")
     end
 
+    it "leaves an excluded controller out of the suggestions" do
+      allow(RailsAiContext.configuration).to receive(:excluded_controllers).and_return([ "CommentsController" ])
+
+      text = described_class.call(controller: "NonexistentController").content.first[:text]
+
+      expect(text).to include("PostsController", "UsersController")
+      expect(text).not_to include("CommentsController")
+    end
+
     it "suggests a close match via fuzzy matching" do
-      result = described_class.call(controller: "Posts")
+      result = described_class.call(controller: "PostController")
       text = result.content.first[:text]
-      # Should match PostsController via flexible lookup
-      expect(text).to include("# PostsController")
+      expect(text).to include("Controller 'PostController' not found.")
+      expect(text).to include("Did you mean 'PostsController'?")
     end
 
     it "provides a recovery tool hint" do
@@ -498,18 +568,6 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
       end
     end
 
-    # A base controller with no public actions rendered as a name, a dash and
-    # nothing, which reads as a truncated line rather than an answer.
-    it "says so when a controller has no public actions" do
-      stub_controllers({
-        "Admin::BaseController" => { actions: [], filters: [], strong_params: [], parent_class: "ApplicationController" }
-      })
-
-      text = described_class.call(detail: "standard").content.first[:text]
-
-      expect(text).to include("- **Admin::BaseController** - (no public actions)")
-    end
-
     # A file the walk could not read is not a controller with nothing in it,
     # and the single-controller answer already says so.
     it "says a controller could not be read in every listing detail" do
@@ -687,6 +745,61 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
       expect(text).to include("- Strong params: filter_params")
     end
 
+    # The group key left out rescue_from and rate limits and the group block
+    # printed neither, so one member's own vanished from the full listing.
+    it "keeps a member's own rate limit and rescue_from out of a sibling group" do
+      entry = {
+        actions: %w[index],
+        filters: [],
+        strong_params: [ { name: "filter_params", permits: %w[origin] } ],
+        parent_class: "Admin::BaseController"
+      }
+      stub_controllers({
+        "Admin::OneController" => entry.merge(rate_limits: [ { text: "to: 10, within: 1.minute" } ],
+                                              rescue_from: [ { exception: "Foo::Error", handler: "nope" } ]),
+        "Admin::TwoController" => entry.dup,
+        "Admin::ThreeController" => entry.dup,
+        "Admin::FourController" => entry.dup
+      })
+
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).to include("- Members: Admin::FourController, Admin::ThreeController, Admin::TwoController")
+      expect(text).to include("## Admin::OneController")
+      expect(text).to include("- Rate limit: to: 10, within: 1.minute")
+      expect(text).to include("- Rescue from: Foo::Error -> nope")
+    end
+
+    it "prints the rate limit and rescue_from a whole sibling group shares" do
+      entry = {
+        actions: %w[index], filters: [], strong_params: [], parent_class: "Admin::BaseController",
+        rate_limits: [ { text: "to: 5, within: 1.minute" } ], rescue_from: [ { exception: "Foo::Error", handler: "nope" } ]
+      }
+      stub_controllers({
+        "Admin::OneController" => entry.dup,
+        "Admin::TwoController" => entry.dup,
+        "Admin::ThreeController" => entry.dup
+      })
+
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).to include("## Admin::* (3 controllers)")
+      expect(text).to include("- Rate limit: to: 5, within: 1.minute")
+      expect(text).to include("- Rescue from: Foo::Error -> nope")
+    end
+
+    # The group key is the controller's own name under ApplicationController,
+    # so look-alike children of it never fold into one block.
+    it "lists identical children of ApplicationController one by one" do
+      entry = { actions: %w[index], filters: [], strong_params: [], parent_class: "ApplicationController" }
+      stub_controllers({ "OneController" => entry.dup, "TwoController" => entry.dup, "ThreeController" => entry.dup })
+
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).not_to include("- Members:")
+      expect(text).to include("## OneController", "## ThreeController", "## TwoController")
+    end
+
     # The heading was built from the first member's own class name, so five
     # top-level controllers were filed under a namespace no controller is in.
     # A bare count is not the answer either: it names nothing, and a second
@@ -780,7 +893,7 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
       expect(text).to include("## Admin::PostsController")
       expect(text).to include("- Filters: ~~authenticate~~ _(skipped)_")
-      expect(text).not_to include("## Admin::* (Posts, Tags, Users)")
+      expect(text).not_to include("## Admin::* (3 controllers)")
     end
 
     # The static walk records the superclass as written, so two namespaces
@@ -909,6 +1022,27 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
       expect(text).to include("## Api::CController")
       expect(text).to include("- Filters: before require_user! (skipped unless: public_fetch_mode?)")
+      expect(text).not_to include("- Members: Api::AController, Api::BController, Api::CController")
+    end
+
+    # The group's filter line prints an active filter's if: too, so two
+    # siblings whose filters differ only in it must not share one line.
+    it "tells an active filter's condition apart in the group key" do
+      sibling = {
+        actions: %w[index], strong_params: [], parent_class: "Api::BaseController",
+        filters: [ { kind: "before", name: "x", if: "a?" } ]
+      }
+      stub_controllers({
+        "Api::BaseController" => { actions: [], strong_params: [], parent_class: "ApplicationController", filters: [] },
+        "Api::AController" => sibling.dup,
+        "Api::BController" => sibling.dup,
+        "Api::CController" => sibling.merge(filters: [ { kind: "before", name: "x", if: "b?" } ])
+      })
+
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).to include("## Api::CController")
+      expect(text).to include("- Filters: before x (if: b?)")
       expect(text).not_to include("- Members: Api::AController, Api::BController, Api::CController")
     end
 
@@ -1100,155 +1234,111 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
     end
   end
 
-  describe "an action calling a protected method" do
+  describe "an action calling a protected or private method" do
     it "inlines it under Private Methods Called" do
-      Dir.mktmpdir do |root|
-        FileUtils.mkdir_p(File.join(root, "app", "controllers"))
-        File.write(File.join(root, "app", "controllers", "widgets_controller.rb"), <<~RUBY)
-          class WidgetsController < ApplicationController
-            def show
-              load_widget
-            end
-
-            protected
-
-            def load_widget
-              @widget = Widget.find(params[:id])
-            end
+      text = answer_for({ "app/controllers/widgets_controller.rb" => <<~RUBY }, controller: "WidgetsController", action: "show")
+        class WidgetsController < ApplicationController
+          def show
+            load_widget
           end
-        RUBY
-        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
-        allow(described_class).to receive(:cached_context).and_return(
-          controllers: { controllers: { "WidgetsController" => {
-            actions: %w[show], filters: [], parent_class: "ApplicationController", file: "app/controllers/widgets_controller.rb"
-          } } }
-        )
 
-        text = described_class.call(controller: "WidgetsController", action: "show").content.first[:text]
+          protected
 
-        expect(text).to include("## Private Methods Called")
-        expect(text).to include("### load_widget")
-      end
+          def load_widget
+            @widget = Widget.find(params[:id])
+          end
+        end
+      RUBY
+
+      expect(text).to include("## Private Methods Called")
+      expect(text).to include("### load_widget")
     end
 
     it "inlines the body of a private method the action calls" do
-      Dir.mktmpdir do |root|
-        FileUtils.mkdir_p(File.join(root, "app/controllers"))
-        File.write(File.join(root, "app/controllers/widgets_controller.rb"), <<~RUBY)
-          class WidgetsController < ApplicationController
-            def show
-              load_widget
-            end
-
-            private
-
-            def load_widget
-              @widget = Widget.find(params[:id])
-            end
+      text = answer_for({ "app/controllers/widgets_controller.rb" => <<~RUBY }, controller: "WidgetsController", action: "show")
+        class WidgetsController < ApplicationController
+          def show
+            load_widget
           end
-        RUBY
-        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
-        allow(described_class).to receive(:cached_context).and_return(
-          controllers: { controllers: { "WidgetsController" => {
-            actions: %w[show], filters: [], parent_class: "ApplicationController",
-            file: "app/controllers/widgets_controller.rb"
-          } } }
-        )
 
-        text = described_class.call(controller: "WidgetsController", action: "show").content.first[:text]
+          private
 
-        expect(text).to include("## Private Methods Called")
-        expect(text).to include("### load_widget")
-        expect(text).to include("@widget = Widget.find(params[:id])")
-      end
+          def load_widget
+            @widget = Widget.find(params[:id])
+          end
+        end
+      RUBY
+
+      expect(text).to include("## Private Methods Called")
+      expect(text).to include("### load_widget")
+      expect(text).to include("@widget = Widget.find(params[:id])")
     end
 
     it "parses the action's source once, outside the shared parse cache" do
-      Dir.mktmpdir do |root|
-        FileUtils.mkdir_p(File.join(root, "app/controllers"))
-        File.write(File.join(root, "app/controllers/widgets_controller.rb"), <<~RUBY)
-          class WidgetsController < ApplicationController
-            def show
-              load_widget
-              SyncJob.perform_later(@widget)
-              redirect_to widgets_path
-            end
-
-            private
-
-            def load_widget
-              @widget = Widget.find(params[:id])
-            end
-          end
-        RUBY
-        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
-        allow(described_class).to receive(:cached_context).and_return(
-          controllers: { controllers: { "WidgetsController" => {
-            actions: %w[show], filters: [], parent_class: "ApplicationController",
-            file: "app/controllers/widgets_controller.rb"
-          } } }
-        )
-        snippet_parses = 0
-        allow(Prism).to receive(:parse).and_wrap_original do |original, source, *rest, **opts|
-          snippet_parses += 1 if source.start_with?("  def show")
-          original.call(source, *rest, **opts)
-        end
-        RailsAiContext::AstCache.clear
-
-        text = described_class.call(controller: "WidgetsController", action: "show").content.first[:text]
-
-        expect(text).to include("### load_widget", "redirect_to widgets_path", "SyncJob.perform_later")
-        expect(snippet_parses).to eq(1)
-        expect(RailsAiContext::AstCache::STORE.values.map { |r| r.source.source }).not_to include(a_string_starting_with("  def show"))
+      snippet_parses = 0
+      allow(Prism).to receive(:parse).and_wrap_original do |original, source, *rest, **opts|
+        snippet_parses += 1 if source.start_with?("  def show")
+        original.call(source, *rest, **opts)
       end
+      RailsAiContext::AstCache.clear
+
+      text = answer_for({ "app/controllers/widgets_controller.rb" => <<~RUBY }, controller: "WidgetsController", action: "show")
+        class WidgetsController < ApplicationController
+          def show
+            load_widget
+            SyncJob.perform_later(@widget)
+            redirect_to widgets_path
+          end
+
+          private
+
+          def load_widget
+            @widget = Widget.find(params[:id])
+          end
+        end
+      RUBY
+
+      expect(text).to include("### load_widget", "redirect_to widgets_path", "SyncJob.perform_later")
+      expect(snippet_parses).to eq(1)
+      expect(RailsAiContext::AstCache::STORE.values.map { |r| r.source.source }).not_to include(a_string_starting_with("  def show"))
     end
 
     it "inlines a private method passed as an argument or with a call chained after it" do
-      Dir.mktmpdir do |root|
-        FileUtils.mkdir_p(File.join(root, "app/controllers"))
-        File.write(File.join(root, "app/controllers/posts_controller.rb"), <<~RUBY)
-          class PostsController < ApplicationController
-            def index
-              @posts = paginate(scope)
-              @count = visible_posts.size
-              # archived_posts, once the archive ships
-            end
-
-            private
-
-            def scope
-              Post.where(published: true)
-            end
-
-            def paginate(rel)
-              rel.limit(20)
-            end
-
-            def visible_posts
-              Post.visible
-            end
-
-            def archived_posts
-              Post.archived
-            end
+      text = answer_for({ "app/controllers/posts_controller.rb" => <<~RUBY }, controller: "PostsController", action: "index")
+        class PostsController < ApplicationController
+          def index
+            @posts = paginate(scope)
+            @count = visible_posts.size
+            # archived_posts, once the archive ships
           end
-        RUBY
-        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
-        allow(described_class).to receive(:cached_context).and_return(
-          controllers: { controllers: { "PostsController" => {
-            actions: %w[index], filters: [], parent_class: "ApplicationController",
-            file: "app/controllers/posts_controller.rb"
-          } } }
-        )
 
-        text = described_class.call(controller: "PostsController", action: "index").content.first[:text]
-        called = text[/## Private Methods Called.*/m].scan(/^### (\w+)/).flatten
+          private
 
-        expect(called).to contain_exactly("paginate", "scope", "visible_posts")
-        expect(text).to include("Post.where(published: true)", "Post.visible")
-      end
+          def scope
+            Post.where(published: true)
+          end
+
+          def paginate(rel)
+            rel.limit(20)
+          end
+
+          def visible_posts
+            Post.visible
+          end
+
+          def archived_posts
+            Post.archived
+          end
+        end
+      RUBY
+      called = text[/## Private Methods Called.*/m].scan(/^### (\w+)/).flatten
+
+      expect(called).to contain_exactly("paginate", "scope", "visible_posts")
+      expect(text).to include("Post.where(published: true)", "Post.visible")
     end
+  end
 
+  describe "an inherited filter" do
     # An inherited filter names where it was declared, not whichever class
     # happens to be the direct parent.
     it "names the grandparent an inherited filter was declared on" do
@@ -1398,63 +1488,124 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
   describe "the render map's side effects" do
     it "lists no side effect named only in a comment or a string" do
+      text = answer_for({ "app/controllers/widgets_controller.rb" => <<~RUBY }, controller: "WidgetsController", action: "create")
+        class WidgetsController < ApplicationController
+          def create
+            # @post.save later
+            msg = "call x.destroy now"
+            @widget = Widget.new(name: msg)
+            @widget.save
+            redirect_to widgets_path
+          end
+        end
+      RUBY
+
+      expect(text[/## Side Effects\n(?:- .*\n?)*/].to_s.strip).to eq("## Side Effects\n- @widget.save")
+    end
+
+    it "reads a database write as the job and service tools do" do
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app/controllers"))
+        FileUtils.mkdir_p(File.join(root, "app/models"))
+        File.write(File.join(root, "app/models/widget.rb"), "class Widget < ApplicationRecord\nend\n")
         File.write(File.join(root, "app/controllers/widgets_controller.rb"), <<~RUBY)
           class WidgetsController < ApplicationController
-            def create
-              # @post.save later
-              msg = "call x.destroy now"
-              @widget = Widget.new(name: msg)
-              @widget.save
+            before_action :set_widget, only: :archive
+
+            def archive
+              Widget.where(stale: true).update_all(archived: true)
+              ActiveRecord::Base.connection.execute("DELETE FROM widgets WHERE stale")
+              session.update(widget_id: 1)
+              @widget.update(archived: true)
               redirect_to widgets_path
+            end
+
+            private
+
+            def set_widget
+              @widget = Widget.find(params[:id])
             end
           end
         RUBY
         allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
         allow(described_class).to receive(:cached_context).and_return(
           controllers: { controllers: { "WidgetsController" => {
-            actions: %w[create], filters: [], parent_class: "ApplicationController",
+            actions: %w[archive], filters: [], parent_class: "ApplicationController",
             file: "app/controllers/widgets_controller.rb"
           } } }
         )
 
-        text = described_class.call(controller: "WidgetsController", action: "create").content.first[:text]
+        text = described_class.call(controller: "WidgetsController", action: "archive").content.first[:text]
 
-        expect(text[/## Side Effects\n(?:- .*\n?)*/].to_s.strip).to eq("## Side Effects\n- @widget.save")
+        expect(text[/## Side Effects\n(?:- .*\n?)*/].to_s.strip.lines.map(&:strip)).to eq([
+          "## Side Effects", "- Widget.where(stale: true).update_all", "- ActiveRecord::Base.connection.execute", "- @widget.update"
+        ])
+      end
+    end
+
+    it "lists a write on a record this file cannot prove, and none on a Hash, params or the session" do
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "app/controllers"))
+        FileUtils.mkdir_p(File.join(root, "app/models"))
+        File.write(File.join(root, "app/models/post.rb"), "class Post < ApplicationRecord\nend\n")
+        File.write(File.join(root, "app/controllers/posts_controller.rb"), <<~RUBY)
+          class PostsController < ApplicationController
+            before_action :set_post, only: :update
+
+            def update
+              @post.update(post_params)
+              current_user.update(last_seen_at: Time.current)
+              @comment.update_attribute(:read, true)
+              params.delete(:token)
+              session.update(post_id: @post.id)
+              redirect_to @post
+            end
+
+            private
+
+            def set_post
+              @post = current_user.posts.find(params[:id])
+            end
+
+            def post_params
+              params.require(:post).permit(:title)
+            end
+          end
+        RUBY
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
+        allow(described_class).to receive(:cached_context).and_return(
+          controllers: { controllers: { "PostsController" => {
+            actions: %w[update], filters: [], parent_class: "ApplicationController",
+            file: "app/controllers/posts_controller.rb"
+          } } }
+        )
+
+        text = described_class.call(controller: "PostsController", action: "update").content.first[:text]
+
+        expect(text[/## Side Effects\n(?:- .*\n?)*/].to_s.strip.lines.map(&:strip)).to eq([
+          "## Side Effects", "- @post.update", "- current_user.update", "- @comment.update_attribute"
+        ])
       end
     end
 
     it "filters a secret in a side effect's receiver as the source listing does" do
       live_key = "sk_live_#{'b' * 24}"
-      Dir.mktmpdir do |root|
-        FileUtils.mkdir_p(File.join(root, "app/controllers"))
-        File.write(File.join(root, "app/controllers/widgets_controller.rb"), <<~RUBY)
-          class WidgetsController < ApplicationController
-            def create
-              Billing::Client.new(api_key: "#{live_key}", retries: 3).save
-              redirect_to widgets_path
-            end
+      text = answer_for({ "app/controllers/widgets_controller.rb" => <<~RUBY }, controller: "WidgetsController", action: "create")
+        class WidgetsController < ApplicationController
+          def create
+            Billing::Client.new(api_key: "#{live_key}", retries: 3).save
+            redirect_to widgets_path
           end
-        RUBY
-        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
-        allow(described_class).to receive(:cached_context).and_return(
-          controllers: { controllers: { "WidgetsController" => {
-            actions: %w[create], filters: [], parent_class: "ApplicationController",
-            file: "app/controllers/widgets_controller.rb"
-          } } }
-        )
+        end
+      RUBY
 
-        text = described_class.call(controller: "WidgetsController", action: "create").content.first[:text]
-
-        expect(text).not_to include(live_key)
-        expect(text[/## Side Effects\n(?:- .*\n?)*/]).to include("[FILTERED]")
-      end
+      expect(text).not_to include(live_key)
+      expect(text[/## Side Effects\n(?:- .*\n?)*/]).to include("[FILTERED]")
     end
   end
 
-  # ledger's index read `render json: accounts.map { |a| ... .as_json` and
-  # bazaar's create `redirect_to @product (notice: t(".created")`.
+  # Calls such as `render json: accounts.map { |a| ... .as_json` and
+  # `redirect_to @product (notice: t(".created")`.
   describe "the render map's calls" do
     before { allow(described_class).to receive(:cached_context).and_return({}) }
 
@@ -1474,7 +1625,7 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
       expect(map[:renders]).to eq([ "render json: accounts.map { |a| AccountSerializer.new(a).as_json }, status: :created" ])
     end
 
-    # bazaar's ReviewsController#create answers turbo_stream with
+    # A ReviewsController#create that answers turbo_stream with
     # `format.turbo_stream` alone, which renders create.turbo_stream.erb.
     it "names the template a format with no block renders" do
       code = "def create\n  respond_to do |format|\n    format.turbo_stream\n    format.html { redirect_to @product }\n  end\nend\n"
@@ -1484,9 +1635,25 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
     end
   end
 
-  # What bazaar's answers left unsaid: an action given without a controller
-  # was dropped, a bare name answered for a namespaced controller, a jbuilder
-  # template's format was missing, and ApplicationController was "not found".
+  describe "the render map's implicit format renders" do
+    before { allow(described_class).to receive(:cached_context).and_return({}) }
+
+    it "reads no format line from a local that is not the respond_to parameter" do
+      code = "def show\n  response = HTTPX.get(url)\n  @data = response.json\n  @title = doc.text\nend\n"
+
+      expect(described_class.send(:extract_render_map, code)[:renders]).to eq([])
+    end
+
+    it "reads a format line on a respond_to parameter of any name, quoted as written" do
+      { "do |wants|\n    wants.turbo_stream\n  end" => "wants", "{ _1.turbo_stream }" => "_1", "{ it.turbo_stream }" => "it" }.each do |block, name|
+        code = "def create\n  respond_to #{block}\nend\n"
+
+        expect(described_class.send(:extract_render_map, code)[:renders])
+          .to eq([ "render :create, formats: :turbo_stream (implicit, from `#{name}.turbo_stream`)" ])
+      end
+    end
+  end
+
   describe "what the answer says it did" do
     around do |example|
       Dir.mktmpdir do |root|
@@ -1540,21 +1707,6 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
   describe "strong params, read statically" do
     before { described_class.reset_cache! }
-
-    def answer_for(files, **args)
-      Dir.mktmpdir do |root|
-        files.each do |path, source|
-          FileUtils.mkdir_p(File.dirname(File.join(root, path)))
-          File.write(File.join(root, path), source)
-        end
-        app = RailsAiContext::StaticApp.new(root)
-        allow(described_class).to receive(:rails_app).and_return(app)
-        allow(described_class).to receive(:cached_context).and_return(
-          controllers: RailsAiContext::Introspectors::ControllerIntrospector.new(app).send(:static_call)
-        )
-        described_class.call(**args).content.first[:text]
-      end
-    end
 
     it "lists a method that permits on params, whatever its name, and marks permit!" do
       text = answer_for({ "app/controllers/apps_controller.rb" => <<~RUBY }, controller: "AppsController", detail: "full")
@@ -1870,10 +2022,7 @@ RSpec.describe RailsAiContext::Tools::GetControllers do
 
       it "is kept off a controller below it in the generated context files" do
         Dir.mktmpdir do |root|
-          files.each do |path, source|
-            FileUtils.mkdir_p(File.dirname(File.join(root, path)))
-            File.write(File.join(root, path), source)
-          end
+          write_files(root, files)
           payload = RailsAiContext::Introspectors::ControllerIntrospector.new(RailsAiContext::StaticApp.new(root)).send(:static_call)
           output = RailsAiContext::Serializers::MarkdownSerializer.new(controllers: payload).call
 

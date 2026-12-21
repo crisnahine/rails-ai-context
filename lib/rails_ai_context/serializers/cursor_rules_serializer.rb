@@ -11,14 +11,14 @@ module RailsAiContext
 
       include StackOverviewHelper
 
-      # Split rule files (.cursor/rules/*.mdc) are fully gem-owned, written
-      # as-is with no markers (the gem manages every file in that
-      # directory).
+      # These split rule files (.cursor/rules/*.mdc) are fully gem-owned,
+      # written as-is with no markers. The directory is shared with rules the
+      # user writes by hand, so the gem touches these names and nothing else.
       RULE_FILES = {
         "rails-project.mdc" => { renderer: :overview_rule, reason: :overview_reason, scope: :project_scope },
-        "rails-models.mdc" => { renderer: :render_models_rule, reason: "no models",
+        "rails-models.mdc" => { renderer: :models_listing, reason: "no models",
                                 scope: RuleScope.paths("app/models/**/*.rb", description: "ActiveRecord models") },
-        "rails-controllers.mdc" => { renderer: :render_controllers_rule, reason: "no controllers",
+        "rails-controllers.mdc" => { renderer: :controllers_listing, reason: "no controllers",
                                      scope: RuleScope.paths("app/controllers/**/*.rb", description: "Controllers") },
         "rails-mcp-tools.mdc" => { renderer: :guide_unless_rooted, reason: :overview_reason, scope: :tools_scope, kind: :root }
       }.freeze
@@ -47,43 +47,6 @@ module RailsAiContext
       # The guide stands in for the root file, so it loads in every session as the protocol must.
       def tools_scope
         RuleScope.always("Rails #{mode_label} tools guide - #{count_phrase(tool_count, "tool")} for schema, models, routes, controllers, search and testing")
-      end
-
-
-      # Auto-attached when working in app/models/
-      def render_models_rule
-        models = Payload.models(context)
-        return nil unless models.any?
-
-        lines = [
-          "# Models (#{models.size})",
-          ""
-        ]
-        lines.concat(SectionFacts.static_notice_lines(context))
-
-        lines << MODELS_READING
-        lines << ""
-
-        lines.concat(model_rows(:listing))
-
-        lines.join("\n")
-      end
-
-      # Auto-attached when working in app/controllers/
-      def render_controllers_rule
-        controllers = Payload.app_controllers(context)
-        return nil if controllers.empty?
-
-        lines = [
-          "# Controllers (#{controllers.size})",
-          ""
-        ]
-        lines.concat(SectionFacts.static_notice_lines(context))
-
-        lines.concat(render_compact_controllers_list(controllers))
-        lines.concat(tool_pointers([ "rails_get_controllers", 'controller:"Name"', "controller=Name", "for full detail." ]))
-
-        lines.join("\n")
       end
     end
   end

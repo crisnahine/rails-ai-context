@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+# The custom tool below subclasses MCP::Tool before any example has loaded a
+# tool, so running this file alone with some seeds leaves MCP undefined.
+require "mcp"
 
 # rails_get_config answers one config section per call, and the ten tools
 # that each answered one section leave tools/list.
@@ -42,16 +45,23 @@ RSpec.describe "rails_get_config sections" do
   end
 
   describe "tools/list" do
-    it "serves 35 tools, rails_get_config among them and none of the ten section tools" do
+    it "serves every registered tool, rails_get_config among them and none of the ten section tools" do
       names = RailsAiContext::Server.new(Rails.application).build.tools.keys
 
-      expect(names.size).to eq(35)
+      expect(names).to match_array(RailsAiContext::Tools::BaseTool.registered_tools.map(&:tool_name))
       expect(names).to include("rails_get_config")
       expect(names & retired.values.map(&:tool_name)).to be_empty
     end
 
     it "says what the env section holds" do
       expect(RailsAiContext::Tools::GetConfig.description_value).to include("env (names of environment variables and credentials keys),")
+    end
+
+    it "leaves the description of each section to its summary, with none on the ten classes" do
+      retired.each_value do |tool|
+        expect(tool.description_value).to be_nil, tool.name
+        expect(tool.annotations_value).to be_nil, "#{tool.name} has annotations nobody reads"
+      end
     end
 
     it "keeps the ten classes callable from Ruby, out of the registry" do

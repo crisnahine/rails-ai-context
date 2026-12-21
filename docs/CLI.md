@@ -53,11 +53,13 @@ Run any of the 35 MCP tools from the terminal.
 rails 'ai:tool[schema]' table=users detail=full
 rails 'ai:tool[search_code]' pattern="publishable?" match_type=trace
 rails 'ai:tool[model_details]' model=User
+rails 'ai:tool[analyze_feature]' feature=billing
 
 # Thor syntax
 rails-ai-context tool schema --table users --detail full
 rails-ai-context tool search_code --pattern "publishable?" --match-type trace
 rails-ai-context tool model_details --model User
+rails-ai-context tool analyze_feature --feature billing
 ```
 
 | Option | Description |
@@ -206,13 +208,14 @@ rails ai:context:codex        # Codex only
 rails ai:context:json         # JSON export
 rails ai:context:full         # All formats, full mode
 
-rails-ai-context context                # All
+rails-ai-context context                 # The configured AI tools' files (every format when none is configured)
 rails-ai-context context --format claude # Specific format
+rails-ai-context context --format all    # Every format
 ```
 
 | Option | Default | Description |
 |:-------|:--------|:------------|
-| `--format` | all configured | `claude`, `cursor`, `copilot`, `opencode`, `codex`, `json`, `all` |
+| `--format` | the configured AI tools (every format when none is configured) | `claude`, `cursor`, `copilot`, `opencode`, `codex`, `json`, `all` |
 
 Without `--format`, `rails ai:context` and `rails-ai-context context` also bring the selected tools' MCP configs up to date, in the command form the install takes now - after `bundle remove rails-ai-context` that is the bare binary. A tool whose config a [workspace](#init-standalone-only) above already serves is left to it. `rails ai:context:<tool>` writes that tool's config along with its files.
 
@@ -246,7 +249,7 @@ rails ai:watch
 rails-ai-context watch
 ```
 
-Requires the `listen` gem. `rails ai:watch` needs it in the app's Gemfile; the standalone binary uses the app's when its bundle locks one, and otherwise one installed with `gem install listen`. Watches `app/`, `config/`, `db/`, `lib/`, `rakelib/`, `test/`, `spec/`, the pack and engine folders the app's code lives in, and each folder outside those that holds a file a reader reads: `bin/`, `.github/workflows/`, `.circleci/`, `.buildkite/`, `sorbet/` and the mise config folders. An edit to a file at the app root (Gemfile, Dockerfile, Procfile, `.gitlab-ci.yml`), in a frontend root, or in a folder outside the app is picked up by the next change in a watched folder, or by a restart.
+Requires the `listen` gem. `rails ai:watch` needs it in the app's Gemfile; the standalone binary uses the app's when its bundle locks one, and otherwise one installed with `gem install listen`. Watches `app/`, `config/`, `db/`, `lib/`, `rakelib/`, `test/`, `spec/`, the pack, engine and `extra_app_paths` folders the app's code lives in, and each folder outside those that holds a file a reader reads: `bin/`, `.github/workflows/`, `.circleci/`, `.buildkite/`, `sorbet/` and the mise config folders. An edit to a file at the app root (Gemfile, Dockerfile, Procfile, `.gitlab-ci.yml`), in a frontend root, or in a folder outside the app is picked up by the next change in a watched folder, or by a restart.
 
 ### `init` (standalone only)
 
@@ -464,40 +467,6 @@ param or a flag with no value gives `"error": true` with the message in
 `output`. When the run stops before the tool (no app found, a failed boot),
 `output` says so and the reason is on stderr. A `-j` right after a flag that may take
 a value counts here too, since only the tool can tell whether it is that value.
-
----
-
-## Common workflows
-
-### Quick schema check
-
-```bash
-rails 'ai:tool[schema]' table=users
-```
-
-### Trace a method
-
-```bash
-rails 'ai:tool[search_code]' pattern="process_payment" match_type=trace
-```
-
-### Full feature analysis
-
-```bash
-rails 'ai:tool[analyze_feature]' feature=billing
-```
-
-### Check AI readiness
-
-```bash
-rails ai:doctor
-```
-
-### Regenerate after changes
-
-```bash
-rails ai:context
-```
 
 ---
 

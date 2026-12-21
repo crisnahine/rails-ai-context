@@ -45,7 +45,7 @@ RSpec.describe "The static-tier notice in generated files" do
       allow(RailsAiContext.configuration).to receive(:generate_root_files).and_return(false)
       Dir.mktmpdir do |dir|
         result = klass.new(static_context).call(dir)
-        overview = result[:written].find { |path| File.read(path).include?("Rails 8.0") }
+        overview = result[:written].find { |path| File.read(path).include?("Rails #{static_context[:rails_version]}") }
 
         expect(File.read(overview)).to include(RailsAiContext::Confidence::STATIC)
       end
@@ -57,7 +57,7 @@ RSpec.describe "The static-tier notice in generated files" do
       allow(RailsAiContext.configuration).to receive(:generate_root_files).and_return(false)
       Dir.mktmpdir do |dir|
         result = klass.new(static_context).call(dir)
-        overview = result[:written].find { |path| File.read(path).include?("Rails 8.0") }
+        overview = result[:written].find { |path| File.read(path).include?("Rails #{static_context[:rails_version]}") }
         lines = File.read(overview).lines.map(&:chomp)
         at = lines.index { |line| line.include?(RailsAiContext::Confidence::STATIC) }
 

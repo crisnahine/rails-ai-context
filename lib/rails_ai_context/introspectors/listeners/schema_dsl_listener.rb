@@ -106,9 +106,9 @@ module RailsAiContext
           end
         end
 
-        # Block methods the replay reads, or that never add an index.
+        # Block methods the replay reads outside TABLE_OPS, or that never add an index.
         OTHER_TABLE_METHODS = %i[
-          remove_check_constraint rename_index
+          rename_index
           column_exists? index_exists? foreign_key_exists? check_constraint_exists?
         ].to_set.freeze
 

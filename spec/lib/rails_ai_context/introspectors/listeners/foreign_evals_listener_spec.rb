@@ -18,6 +18,25 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::ForeignEvalsListener do
     expect(blocks.first[:calls][4].map { |call| call[:source] }).to eq([ "audited associated_with: :globalized_model, only: %i[title description]" ])
   end
 
+  it "cuts a comment out of a call it folds onto one line and filters its secrets" do
+    blocks = parse_and_dispatch(<<~RUBY)
+      class Post < ApplicationRecord
+        translation_class.class_eval do
+          validates :title, # shown on the card
+            presence: true
+          validates :token, inclusion: { in: ["ghp_abcdefghijklmnopqrstuvwxyz0123456789"] }
+          scope :recent, -> { order(:id) } do
+            def first_one = first
+          end
+        end
+      end
+    RUBY
+
+    sources = [ 3, 5, 6 ].map { |line| blocks.first[:calls][line].first[:source] }
+    expect(sources).to eq([ "validates :title, presence: true", 'validates :token, inclusion: { in: ["[FILTERED]"] }',
+                            "scope :recent, -> { order(:id) }" ])
+  end
+
   it "leaves out a block opened inside a method" do
     blocks = parse_and_dispatch(<<~RUBY)
       class Post < ApplicationRecord

@@ -31,10 +31,13 @@ module RailsAiContext
       # Long enough to show the shape of an app's stream responses, short
       # enough not to bury the rest of the map. `detail:"full"` prints them all.
       STREAM_RESPONSE_CAP = 15
+      # The same for `.turbo_stream.erb` templates.
+      STREAM_TEMPLATE_CAP = 20
 
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
-      # What the filters left, in one value: every formatter needs all five.
+      # What the filters left, in one value for every formatter. Only the
+      # full detail renders the wiring; the others read the other five.
       Found = Data.define(:model_broadcasts, :rb_broadcasts, :view_subscriptions, :view_frames, :wiring, :warnings)
 
       def self.call(detail: "standard", stream: nil, controller: nil, server_context: nil)
@@ -73,19 +76,28 @@ module RailsAiContext
           end
 
           if controller
-            ctrl_lower = controller.downcase
+            # `PostsController`, the form this map prints, names the same
+            # controller as `posts`.
+            ctrl_lower = controller.underscore.sub(/_controller\z/, "")
             view_subscriptions = view_subscriptions.select { |s| controller_file?(s[:file], ctrl_lower) }
             view_frames = view_frames.select { |f| controller_file?(f[:file], ctrl_lower) }
 
-            # A broadcast belongs to the controller when it sits in its path or
-            # feeds a stream one of its surviving views subscribes to (a job
-            # broadcasting to a stream the controller's views listen on).
+            # The actions and templates are the controller's too: each response
+            # names its controller, each template sits in its view directory.
+            responses = Array(data[:turbo_stream_responses]).select { |r| r.is_a?(Hash) && controller_file?(r[:controller].to_s.underscore, ctrl_lower) }
+            templates = Array(data[:turbo_streams]).select { |t| controller_file?(t, ctrl_lower) }
+            # The action counts are over every template, so they go with any left out.
+            actions = templates.size == Array(data[:turbo_streams]).size ? data[:stream_actions] : nil
+            data = data.merge(turbo_stream_responses: responses, turbo_streams: templates, stream_actions: actions)
+
+            # A broadcast, a model's macro or an explicit call, belongs to the
+            # controller when it sits in its path or feeds a stream one of its
+            # surviving views subscribes to.
             models = Payload.models(cached_context)
             subscribed = subscription_streams(view_subscriptions, models)
-            rb_broadcasts = rb_broadcasts.select { |b|
-              controller_file?(b[:file], ctrl_lower) ||
-                broadcast_streams([], [ b ], models).any? { |cast| subscribed.any? { |sub| stream_relation(sub, cast, models) == :match } }
-            }
+            feeds = ->(casts) { casts.any? { |cast| subscribed.any? { |sub| stream_relation(sub, cast, models) == :match } } }
+            model_broadcasts = model_broadcasts.select { |b| controller_file?(b[:file], ctrl_lower) || feeds.call(broadcast_streams([ b ], [], models)) }
+            rb_broadcasts = rb_broadcasts.select { |b| controller_file?(b[:file], ctrl_lower) || feeds.call(broadcast_streams([], [ b ], models)) }
           end
 
           wiring = wiring_touching(wiring, model_broadcasts + rb_broadcasts + view_subscriptions) if stream || controller
@@ -137,7 +149,7 @@ module RailsAiContext
         end
 
         lines << ""
-        lines << "_Use `detail:\"standard\"` for stream wiring, or `stream:\"name\"` to filter._"
+        lines << "_Use `detail:\"full\"` for stream wiring, or `stream:\"name\"` to filter._"
 
         text_response(lines.join("\n"))
       end
@@ -183,15 +195,19 @@ module RailsAiContext
         if turbo_data[:turbo_streams]&.any?
           actions = turbo_data[:stream_actions]
           action_summary = actions.is_a?(Hash) && actions.any? ? " (actions: #{actions.map { |a, n| "#{a}×#{n}" }.join(', ')})" : ""
-          lines << "## Turbo Stream Templates (#{turbo_data[:turbo_streams].size})#{action_summary}"
-          turbo_data[:turbo_streams].first(20).each { |tpl| lines << "- `#{tpl}`" }
+          templates = turbo_data[:turbo_streams]
+          shown = templates.first(STREAM_TEMPLATE_CAP)
+          lines << "## Turbo Stream Templates (#{templates.size})#{action_summary}"
+          shown.each { |tpl| lines << "- `#{tpl}`" }
+          lines << "_Showing #{shown.size} of #{templates.size}. Call `rails_get_turbo_map(detail:\"full\")` for the rest._" if shown.size < templates.size
           lines << ""
         end
 
         if model_broadcasts.any?
           lines << "## Model Broadcasts (#{model_broadcasts.size})"
           model_broadcasts.each do |b|
-            stream_label = b[:stream] ? " → stream: `#{b[:stream]}`" : ""
+            stream = model_stream_label(b)
+            stream_label = stream ? " → stream: `#{stream}`" : ""
             lines << "- **#{b[:model]}** `#{b[:macro]}`#{stream_label} (`#{b[:file]}:#{b[:line]}`)"
           end
           lines << ""
@@ -285,7 +301,7 @@ module RailsAiContext
           model_broadcasts.each do |b|
             lines << "### #{b[:model]} - `#{b[:macro]}`"
             lines << "- **File:** `#{b[:file]}:#{b[:line]}`"
-            lines << "- **Stream:** `#{b[:stream]}`" if b[:stream]
+            lines << "- **Stream:** `#{model_stream_label(b)}`" if model_stream_label(b)
             lines << "- **Snippet:** `#{b[:snippet]}`" if b[:snippet]
             lines << ""
           end
@@ -342,7 +358,10 @@ module RailsAiContext
                 "- _No subscribers found for this stream_"
               end
             end
-            if wiring[:subscribers].any? && wiring[:broadcasters].empty?
+            if wiring[:unread]
+              lines << "- _A subscription here names a stream this reading cannot name (a splat or a computed value), so no broadcast is matched to it_"
+            end
+            if wiring[:subscribers].any? && wiring[:broadcasters].empty? && !(wiring[:unread] && wiring[:unknown].empty?)
               lines << if wiring[:unknown].any?
                 "- _Can't tell whether #{wiring[:unknown].map { |b| "`#{b}`" }.join(', ')} broadcast#{"s" if wiring[:unknown].one?} here: " \
                   "a part of its stream names nothing this reading resolves_"
@@ -387,7 +406,7 @@ module RailsAiContext
       private_class_method def self.detect_mismatches(stream_wiring)
         warnings = []
         stream_wiring.each do |label, wiring|
-          next if wiring[:unknown].any? || wiring[:unsure]
+          next if wiring[:unknown].any? || wiring[:unsure] || wiring[:unread]
 
           if wiring[:subscribers].any? && wiring[:broadcasters].empty?
             warnings << "Subscription to `#{label}` has no matching broadcast (#{wiring[:subscribers].join(', ')})"
@@ -435,6 +454,7 @@ module RailsAiContext
         subscription_streams(view_subscriptions, models).each do |sub|
           entry = (wiring[sub.label] ||= { broadcasters: [], subscribers: [], unknown: [] })
           entry[:subscribers] << sub.where
+          entry[:unread] = true if unread_stream?(sub)
           casts.each_with_index do |cast, index|
             case stream_relation(sub, cast, models)
             when :match
@@ -484,8 +504,11 @@ module RailsAiContext
               streams << WiredStream.new(label: parts_label(parts), where: "#{where}#{MACRO_EVENTS[index] if two}",
                                          parts: resolve_parts(parts, models, b[:model]))
             end
-          elsif b[:stream]
-            streams << WiredStream.new(label: b[:stream], where: where, parts: nil)
+          else
+            # A lambda this reading cannot name (`->(m) { "room_#{m.room_id}" }`)
+            # is labelled as an explicit call's is, so a subscription it may
+            # feed is "can't tell" rather than unwired.
+            streams << WiredStream.new(label: b[:stream] || "(dynamic)", where: where, parts: nil)
           end
         end
         rb_broadcasts.each do |b|
@@ -496,6 +519,12 @@ module RailsAiContext
                                      parts: resolve_parts(b[:parts], models, b[:owner]))
         end
         streams
+      end
+
+      # A `_to` macro's lambda has no stream name but may have its parts
+      # (`->(c) { [c.post, :comments] }`), shown as the wiring spells them.
+      private_class_method def self.model_stream_label(broadcast)
+        broadcast[:stream] || (broadcast[:streams]&.one? ? parts_label(broadcast[:streams].first) : nil)
       end
 
       # Parts as a subscription label spells them: `user, notifications`.
@@ -550,6 +579,8 @@ module RailsAiContext
       # :match, :differ, or :unknown when a part names something this
       # reading cannot resolve.
       private_class_method def self.stream_relation(a, b, models)
+        return :unknown if unread_stream?(a)
+
         unless a.parts && b.parts
           return :match if streams_match?(a.label, b.label)
 
@@ -561,6 +592,12 @@ module RailsAiContext
         return :differ if relations.include?(:differ)
 
         relations.include?(:unknown) ? :unknown : :match
+      end
+
+      # A subscription with no parts and no readable name (`turbo_stream_from *streams`),
+      # as opposed to an interpolated name, which still compares by its text.
+      private_class_method def self.unread_stream?(stream)
+        stream.parts.nil? && !stream.label.include?("{")
       end
 
       private_class_method def self.part_relation(x, y, models)

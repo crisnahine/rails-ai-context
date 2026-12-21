@@ -3,6 +3,7 @@
 require "bundler/gem_tasks"
 require "rspec/core/rake_task"
 
+desc "Run the unit suite (e2e specs excluded)"
 RSpec::Core::RakeTask.new(:spec)
 
 # E2E harness - runs specs under spec/e2e/ with E2E=1 so they're not
@@ -17,26 +18,31 @@ RSpec::Core::RakeTask.new(:spec)
 #   bundle exec rake e2e:workspace    # just Path D: init in a folder of apps
 #   bundle exec rake e2e:mcp          # stdio + HTTP protocol specs
 namespace :e2e do
+  desc "Run the e2e spec for Path A: gem in the Gemfile, then the install generator"
   RSpec::Core::RakeTask.new(:in_gemfile) do |t|
     t.pattern = "spec/e2e/in_gemfile_install_spec.rb"
     ENV["E2E"] = "1"
   end
 
+  desc "Run the e2e spec for Path B: gem installed standalone, then init"
   RSpec::Core::RakeTask.new(:standalone) do |t|
     t.pattern = "spec/e2e/standalone_install_spec.rb"
     ENV["E2E"] = "1"
   end
 
+  desc "Run the e2e spec for Path C: gem installed standalone, served with no init"
   RSpec::Core::RakeTask.new(:zero_config) do |t|
     t.pattern = "spec/e2e/zero_config_install_spec.rb"
     ENV["E2E"] = "1"
   end
 
+  desc "Run the e2e spec for Path D: init in a folder of apps"
   RSpec::Core::RakeTask.new(:workspace) do |t|
     t.pattern = "spec/e2e/workspace_install_spec.rb"
     ENV["E2E"] = "1"
   end
 
+  desc "Run the e2e stdio and HTTP MCP protocol specs"
   RSpec::Core::RakeTask.new(:mcp) do |t|
     t.pattern = "spec/e2e/mcp_{stdio,http}_protocol_spec.rb"
     ENV["E2E"] = "1"
@@ -62,10 +68,11 @@ namespace :e2e do
     #     derived from E2E_DB_SUFFIX and workers would collide unless you
     #     pre-create per-worker databases. Run `rake e2e` separately if
     #     you need postgres coverage.
-    #   - Shared BUNDLE_PATH is NOT used in parallel mode - two workers
-    #     writing to the same bundle path can corrupt native extension
-    #     builds. Each worker gets its own implicit bundle directory.
-    require "shellwords"
+    #   - BUNDLE_PATH is unset, so every worker's test app resolves against
+    #     the one default gem dir (TestAppBuilder#env expects rails, sqlite3
+    #     and the rest there already). Workers do not get a bundle dir each:
+    #     install the test apps' gems before a parallel run, so no two
+    #     workers build the same native extension into that dir at once.
     spec_files = Dir["spec/e2e/**/*_spec.rb"].reject { |p| p.include?("postgres_install_spec") }
     cmd = [
       "bundle", "exec", "parallel_rspec",

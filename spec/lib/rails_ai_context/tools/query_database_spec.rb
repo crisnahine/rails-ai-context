@@ -184,13 +184,12 @@ RSpec.describe "the database argument" do
     it "reports the named database's tables" do
       answer = text(runtime(section: "database", database: "queue"))
 
-      expect(answer).to include("## Database: queue", "| jobs |")
+      expect(answer).to include("## Database: queue", dbstat?(ActiveRecord::Base.connection) ? "| jobs |" : "_Table sizes were not read:")
       expect(answer).not_to include("| users |")
     end
 
     it "reports pending migrations in every database configured here" do
-      FileUtils.mkdir_p(@migrate)
-      File.write(File.join(@migrate, "20240101000000_create_jobs.rb"), "class CreateJobs < ActiveRecord::Migration[7.1]\nend\n")
+      pending_queue_migration
 
       answer = text(runtime(section: "database"))
 

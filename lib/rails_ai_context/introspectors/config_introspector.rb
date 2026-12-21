@@ -8,6 +8,7 @@ module RailsAiContext
       extend StaticTier
       static_tier :runtime_only
 
+      # ConventionIntrospector reads this list too, so both tools agree on what monitors errors.
       ERROR_MONITORS = {
         "sentry" => %w[sentry-ruby sentry-rails],
         "bugsnag" => %w[bugsnag],
@@ -16,7 +17,6 @@ module RailsAiContext
         "airbrake" => %w[airbrake],
         "appsignal" => %w[appsignal]
       }.freeze
-      private_constant :ERROR_MONITORS
 
       def call
         result = {
@@ -114,7 +114,7 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, false, label: "credentials_configured?")
       end
 
-      CURRENT_ATTRIBUTE_BASES = %w[ActiveSupport::CurrentAttributes Rails::CurrentAttributes].freeze
+      CURRENT_ATTRIBUTE_BASE = "ActiveSupport::CurrentAttributes"
       RESET_HOOKS = %i[resets after_reset before_reset].freeze
 
       # class name => the attributes it declares and its reset hooks. declarations is the
@@ -122,7 +122,7 @@ module RailsAiContext
       def current_attributes
         @current_attributes ||= model_classes.filter_map do |name, record|
           declared = DeclaredConstant.declarations(record.source).first
-          [ name, current_attribute_detail(record.source) ] if declared && CURRENT_ATTRIBUTE_BASES.include?(declared.superclass)
+          [ name, current_attribute_detail(record.source) ] if declared&.superclass == CURRENT_ATTRIBUTE_BASE
         end.to_h
       end
 

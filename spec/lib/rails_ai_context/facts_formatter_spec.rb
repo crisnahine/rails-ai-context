@@ -37,9 +37,31 @@ RSpec.describe RailsAiContext::FactsFormatter do
       "- dogs (animals; 2 cols, 0 indexes, 0 FKs)\n")
   end
 
+  # Read as a symbol, a computed name names an association no model declares.
+  it "marks a computed association name instead of printing it as a symbol" do
+    context = { models: { "Ticket" => { associations: [
+      { type: "belongs_to", name: "user" },
+      { type: "belongs_to", name: "owner_name", computed_name: true },
+      { type: "has_one", name: ':"#{name.underscore}_search_data"', computed_name: true }
+    ] } } }
+
+    out = described_class.render(context, full_json: "")
+
+    expect(out).to include("- Ticket: belongs_to :user, `owner_name` (computed) | " \
+      "has_one `:\"\#{name.underscore}_search_data\"` (computed)\n")
+  end
+
   # A booted app whose Application class sits at the top level has no module name.
   it "titles the facts Rails App when the context names no app" do
     expect(described_class.render({ app_name: nil }, full_json: "")).to start_with("# Rails App - Schema Facts\n")
+  end
+
+  # rails_get_conventions and the context files word an architecture key, so
+  # the facts word it the same way.
+  it "words each architecture key the way rails_get_conventions does" do
+    out = described_class.render({ conventions: { architecture: %w[api_only hotwire custom_thing] } }, full_json: "")
+
+    expect(out).to include("## Architecture\n- API-only mode (no views/assets)\n- Hotwire (Turbo + Stimulus)\n- Custom thing\n")
   end
 
   it "names a command each surface has for the full JSON" do

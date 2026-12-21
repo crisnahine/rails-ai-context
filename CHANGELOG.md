@@ -5,6 +5,308 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.41.0] - 2026-12-22
+
+### Changed
+
+- **A collector that fails no longer empties its section in silence.** An
+  introspector answers one section from many collectors, and each one rescued
+  its own error and returned an empty value, so a frame parser that raised
+  left `rails_get_turbo_map` with no Turbo Frames heading and no word why. The
+  section now keeps the parts that worked, and `_warnings` records the failed
+  part as `{ introspector:, collector:, error: }` beside the whole sections
+  that failed, which keep their `{ introspector:, error: }` entry. A tool that
+  reads the section ends its answer with one `Partial answer:` line per failed
+  collector, and the context files, `rails ai:inspect` and `doctor` list them
+  too. `docs/adr/0015-a-failed-collector-is-a-warning.md` has the rules.
+- **thor 1.5 or newer is required.** The gemspec allowed thor 1.2, and the
+  `tree` command `docs/CLI.md` lists first ships in thor 1.5, so it failed on
+  the older releases the gemspec let in.
+- **The mcpb bundle is built from the repo.** Each release uploaded a file
+  copied from v0.7.1 that held one shell script and was no bundle. The release
+  now packs `mcpb/`, a manifest and a launcher, stamped with the tag's
+  version. The launcher runs `rails-ai-context serve` in the app folder picked
+  at install, so the gem must be installed for the app's Ruby. When the
+  desktop client's PATH lacks the gem, or runs it on a Ruby other than the one
+  the app's `.ruby-version`, `.tool-versions` or `mise.toml` names, it takes
+  PATH, `GEM_HOME` and `GEM_PATH` from a login shell started in the app
+  folder. It runs on macOS and Linux.
+- **A Rails prerelease takes the rules of the release it leads to.**
+  `8.0.0.rc1` compared lower than `8.0`, so the static tier read an app on a
+  release candidate by the older release's rules at every version check:
+  SQLite defaults, sprockets, autoload paths, validators,
+  `nulls_not_distinct`. Every check now goes through one comparison where a
+  version boundary takes its own prereleases, and a rule that changed at a
+  prerelease (7.1.0.rc1 for SQLite defaults) starts there.
+- **A tool that could not answer says so as an error.**
+  `rails_get_edit_context` with neither `near` nor `line`, every `**Error:**`
+  answer of `rails_migration_advisor`, and the "Error inspecting" answers of
+  `rails_get_model_details`, `rails_get_callbacks` and
+  `rails_get_controllers` now come back as MCP errors, so the CLI exits 1 for
+  them where it exited 0. The text is the same.
+  `rails-ai-context preset architecture` exits non-zero when every tool in the
+  preset failed, and prints each failure on stderr as `[error] name: ...`.
+- **Some answers changed shape.** A note on a JSON answer goes into its
+  `_notes` list, where it was glued after the closing brace and the answer no
+  longer parsed. Every paged tool prints a `_cache_key: ..._` line under its
+  Showing line when another page follows, and `rails_get_schema` and
+  `rails_get_stimulus` print the shared `Showing 2-2 of 3` line with the
+  range. `rails_get_context` prints one Schema Hints block for a controller or
+  an action, where it printed two. A static resource whose introspector is
+  off answers with error -32602 naming the introspector to add, where it read
+  as empty data. The security facts list a conditional
+  `skip_forgery_protection` under `skipped_for`, where they called CSRF
+  skipped for the whole app. A `rails_session_context` mark written as the
+  call's own params (`get_schema:table:users`) is recorded as one entry with
+  that call.
+- **For code that builds on the gem.** `rails_get_controllers` and
+  `rails_get_view` mark their schema hints in `_meta` (`hint_models`,
+  `hydrated`), a composed tool can leave a sub-tool's hints block out with
+  `compose_without_hints`, and `AnalyzeFeature.matched_controllers` is
+  public. `RailsAiContext::TestHelper` finds a tool the way the server serves
+  it, so `skip_tools`, a custom tool that replaces a built-in and a turned-off
+  section all apply; `assert_tool_findable` fails for a class the server does
+  not serve, and the asserts work in Minitest spec-style tests, where they
+  crashed. The `Server::TOOLS` deprecation notice prints once on stderr
+  without `DEBUG`.
+- **Docs moved.** GUIDE.md no longer keeps its own parameter table per tool:
+  each entry links its section of TOOLS.md, which now also holds the facts
+  only those tables had (case-insensitive lookups, what each detail level
+  returns, how search results are sized, the checks `rails_validate` runs).
+  SETUP.md's plugin section keeps the setup steps; how the plugin finds the
+  app, picks a Ruby and loads its rules moved to GUIDE.md, and what `doctor`
+  reads moved to TROUBLESHOOTING.md. Every copy-paste prompt in PROMPTS.md
+  names one version floor, 5.35.1.
+
+### Fixed
+
+- **Routes match what Rails draws in more cases.** A `namespace` with
+  `as: nil` or `path: nil` no longer gives its routes the namespace's name and
+  path, so the static answer stops listing an `admin_posts_path` Rails never
+  defines. A mount under `scope "/a", path: "b"` is listed at `/a`, where
+  Rails serves it, a Grape `group` inside a `params` block keeps the
+  endpoint's params, and `resources :photos, as: NAME` names its index helper
+  `[INFERRED]_path`, not `[INFERRED]_index`. On a running server, a
+  `routes.rb` edit that raises on reload gives an error naming the cause,
+  where `rails_get_routes` served the routes drawn before the error as if
+  that were all of them. `detail:"full"` lists the app's own routes before
+  the framework's, and about 15 more route, mount and engine answers are
+  fixed, `with_options` and a mount's `as:` among them.
+- **Model details and callbacks no longer borrow facts from other classes.**
+  On the static tier, a file holding `Legacy::Payment` and `Payment` no
+  longer gives one class's validations to the other, a nested class's
+  attachment is no longer filed on the outer model, and
+  `validates_with A, B` keeps both validators where it kept the first.
+  `rails_get_callbacks` at `detail:"full"` keeps a callback's `if:` or
+  `unless:`, so a conditional callback no longer reads as one that always
+  runs. Associations, callbacks, validations and delegations written in a
+  reopened `ActiveRecord::Base` or `ApplicationRecord`, a `class_eval` or an
+  `on_load` block now reach every model under that base, with `declared_in`
+  naming the base. A base class written inside its subclasses' namespace is
+  found, so an interaction or service no longer reads as one that takes no
+  inputs. About 25 more, in `rails_get_concern`, `rails_dependency_graph` (a
+  centered graph lists only its own cycles and STI trees), `rails_diagnose`
+  and `rails_get_conventions`.
+- **Schema answers follow the database and the migrations.** With no schema
+  dump, migrations replay in version order, not file-name order, and a
+  private helper called from `dir.down` no longer replays on the way up,
+  which dropped real columns. A `structure.sql` key on a quoted column is no
+  longer split into columns that do not exist, a MySQL `schema.rb` is no
+  longer labelled SQLite, and a booted app shows the database's column
+  default, not a stale one from `schema.rb`. The standard `rails_get_schema`
+  listing shows `created_at` and `updated_at`, which it hid. On SQLite
+  without `dbstat`, `rails_runtime_info` says table sizes were not read,
+  where it showed made-up sizes as measured. About 20 more, in multi-database
+  notes, MySQL defaults and `database.yml` with ERB branches.
+- **`rails_migration_advisor` and `rails_validate` advise steps that work.**
+  The fix for an unindexed foreign key is `add_index :posts, :user_id`, not a
+  generator command whose migration fails. The advisor names the model of the
+  right database when two databases share a table name, takes Rails'
+  `{limit}` and `{precision,scale}` type syntax in `create_table`, reads
+  `db/migrate` for a secondary database that uses it, and says a plain
+  `add_index` takes a SHARE lock on PostgreSQL, which blocks writes. Its
+  Strong Migrations section no longer claims a NOT NULL check the gem does
+  not have, and about 8 more warnings are fixed.
+- **Controller answers name the right filters and params.** On a booted
+  Devise app every controller counted as a Devise controller, so
+  `rails_get_controllers` said `PostsController` ran no authentication filter
+  and did run `configure_permitted_parameters`; only Devise's own controllers
+  count now. Strong params keep string keys and braced hashes in `permit` and
+  `expect`. A filter guarded by `action_name == :create`, which never holds
+  since `action_name` is a string, is no longer reported as guarding
+  `create`. In the full listing, grouped controllers show each member's own
+  filter conditions, rate limits and `rescue_from`. `respond_to` formats are
+  read when the block parameter is not named `format`, there and in
+  `rails_generate_test` and `rails_get_context`.
+  `rails_get_config(section:"api")` no longer says "no serializers" for an
+  app with its own serializer layer, and about 12 more are fixed.
+- **Partials and components get the locals and calls they take.**
+  `rails_get_partial_interface` keeps a one-letter local such as `f`, and no
+  longer lists `current_user` (a `helper_method`), `session`, `cookies` or
+  `controller` as locals the caller must pass. `rails_get_component_catalog`
+  writes usage examples that run: positional params stay positional, a Phlex
+  slot is called by its own name, and props come from the component's own
+  `initialize`, not a nested class's. `rails_get_view` stops listing ERB
+  delimiters and Ruby locals as Stimulus controllers, reads form fields
+  whatever the builder is named, keeps a Turbo Stream whose name sits inside
+  a frame id, and serves the default template for a name without extension,
+  not a locale copy. `rails_get_helper_methods` no longer says there are no
+  helpers when only controllers declare them. About 12 more.
+- **`rails_get_turbo_map` and `rails_get_stimulus` read what Turbo and
+  Stimulus run.** Morph set with the turbo-rails helper reads as morph, where
+  the map said `morph: no`. A stream fed by a lambda broadcast is no longer
+  warned as unwired, and a splat or unreadable `turbo_stream_from` is listed
+  as a stream the gem cannot read, not as one with no matching broadcast.
+  `data: { turbo: false }` and `turbo_preload` count, a `controller:` filter
+  narrows the stream responses and templates too, and permanent elements and
+  Drive settings are found when views live outside `app/views`. Stimulus
+  values typed by their default get that type, and a registered name with an
+  underscore gets the right markup and view list. In
+  `rails_get_config(section:"frontend")`, vite-plugin-ruby is no longer
+  reported as the app's UI framework. About 10 more.
+- **Config answers stop reading comments and guesses as settings.** A
+  commented-out `TaggedLogging` line, Apartment block or `ShardSelector`
+  mention no longer reports the feature as on. `rails_get_config` no longer
+  says the app has no middleware of its own when the middleware introspector
+  did not run; it says that was not checked. A default locale such as
+  `:"zh-CN"` or `pt-BR` is read whole on the static tier, `ENV.fetch` with a
+  block that raises is no longer called a default, a `compose.yaml` and a
+  `Dockerfile.dev` are found, and a `database.yml` adapter set inside an ERB
+  `if` no longer reads as the last branch's. `rails_get_env` names encrypted
+  columns and the credentials file where it said nothing was detected. About
+  25 more, among them `rails_runtime_info` giving the Redis hit rate and
+  memory where it dumped all of INFO, and `rails_read_logs` with
+  `level: ERROR` on a JSON log leaving out trace and warning lines.
+- **Job, service and mailer answers stay with the right class.**
+  `rails_get_job_pattern` and `rails_get_service_pattern` no longer fail on a
+  block written with `_1` or `it`. A second job in one file shows its own
+  `perform` and calls, `retry_on` and `discard_on` blocks are listed, and the
+  standard listing shows every retry handler. `rails_get_service_pattern`
+  finds callers that name a service from inside its namespace, where it said
+  there were none, and keeps the options a nested service inherits from its
+  namespace's base. On a booted app a channel's protected helper is no longer
+  listed as an action, and `rails_get_mailers` lists a mailbox callback
+  written as a block. About 10 more.
+- **`rails_generate_test` writes tests that pass on correct code.** It no
+  longer asserts one `respond_to` branch's media type for every request,
+  gives a unique foreign key the id of a parent it builds where it added one
+  to the fixture's number, tries strings from a column's inclusion list where
+  it sent `MyString`, and honors `type: system` when the subject is a file. A
+  commented-out `doorkeeper_authorize!` no longer marks a controller as
+  Doorkeeper. `rails_get_test_info`'s signed-in example signs a user in, a
+  request spec that uses a route's optional part credits its controller in
+  `rails_analyze_feature`, and about 8 more are fixed.
+- **Security facts read the policy Rails runs.** The CSP file the generator
+  writes fully commented out, and a commented-out `permissions_policy.rb`, no
+  longer read as configured. `content_security_policy_report_only = false`
+  reads as enforcing, where it read as report-only. A policy is read from the
+  environment file Rails loads for the running env, each policy's directives
+  come from its own block, and a block under a `Rails.env` condition the
+  source cannot settle is listed with that condition. `rails_security_scan`
+  given one real file and one mistyped one scans the real one and names the
+  missing one, where it called both clean.
+- **`rails_performance_check` grades N+1 queries by the preloads that reach
+  them.** A preload in one branch no longer counts for every branch, a nested
+  loop is graded against its own query's preloads, not the outer query's,
+  and a single record's preloads count for its collections. A query method or
+  scope on a preloaded association counts as a new query, and a localized
+  view's partial renders in its own format. `model:"X"` keeps the index
+  findings of a model with its own `table_name`, a controller whose
+  `Model.all` scan fails is reported as failed, not clean, and the all-clear
+  says which databases were not checked.
+- **`rails_query` plans and prints more queries right.** `EXPLAIN ANALYSE`,
+  a spelling PostgreSQL also reads, is handled like `EXPLAIN ANALYZE`, where
+  it was refused. The VOLATILE function check reads a function whose name the
+  plan quotes, a pipe or line break in a column alias no longer breaks the
+  table header, and a plan refused for a secret column says how to release
+  it.
+- **`rails_validate`, `rails_search_code` and `rails_review_changes` flag
+  what is wrong, not what is fine.** `rails_validate` no longer reports
+  option values like `on: :create` as missing columns, treats a Rails
+  `encrypts` attribute as needing its column so a missing one is caught,
+  finds a missing route whose name starts with an asset word, sees a
+  `turbo_stream_from` that is there, accepts JavaScript holding a regex
+  literal when node is absent, and uses node only when `node --version`
+  exits 0. `rails_search_code`'s trace labels a caller by its folder before
+  its name, so a job is no longer a View, and counts a Cucumber step as a
+  test. `rails_review_changes` warns about an unindexed key added inside
+  `create_table` or `change_table`, quotes git's own error when git refuses a
+  repo, and says git is not installed where it answered
+  `Tool failed: Errno::ENOENT`. About 8 more.
+- **`rails_get_context`, `rails_onboard` and `rails_analyze_feature` give
+  what they promise.** `rails_onboard` at full detail shows its
+  Internationalization section, which it never printed, and its Turbo Stream
+  template fallback finds templates. `rails_analyze_feature` lists the auth
+  controllers, routes and Devise views for an authentication feature, the
+  components the feature's views use, and the ENV reads in the feature's own
+  models. Tool descriptions that promised Stimulus, tests, callers,
+  enqueuers or code context the answer never held now say what each mode or
+  detail level returns, in `rails_get_context`, `rails_get_service_pattern`,
+  `rails_get_job_pattern`, `rails_performance_check`, `rails_runtime_info`,
+  `rails_review_changes` and `rails_get_component_catalog`. About 8 more.
+- **Context files carry the same facts as the tools.** Full-mode context
+  files list Sidekiq workers, and use the same rules, warnings and pattern
+  names as the rest where they kept their own drifted copies; the Cursor and
+  Copilot rule files share one copy of the models and controllers rules.
+  `rails-schema.md` puts enums on the right table when a model's class name
+  is not its table's, and the Claude schema rule names `db/structure.sql`
+  when `database.yml` sets `schema_format: sql`.
+- **Install, uninstall and init leave files as they found them.**
+  `rails-ai-context init` no longer crashes with `NameError` when the
+  initializer appends to a list setting. Uninstall no longer deletes the
+  wrong lines of a Codex config that has an HTTP table above the gem's
+  table, leaves a symlinked pre-commit hook alone with a warning where it
+  wrote through it, and names the plugin step it could not take where it
+  dropped it in silence. Install reads an initializer that calls
+  `Object::RailsAiContext.configure`, says a failed initializer write failed
+  where it said unchanged, names the real parse error in a JSONC config that
+  has comments, and keeps a hand-made entry on a workspace re-run. A
+  `skip_tools` write after a guarded `return` no longer counts as certain,
+  and a symbol pushed onto `skip_tools` turns the tool off on the booted tier
+  too. The app's Ruby is read from every file mise reads, in mise's order,
+  and from the Gemfile when the lockfile lists no gems. About 15 more, among
+  them the OpenCode and Codex lines naming the `AGENTS.md` files written into
+  `app/`, and the init summary keeping `bundle exec`.
+- **`doctor` and the CLI give advice that works.** `doctor` with an
+  unreadable `.mcp.json` says to make it readable, where it said to run the
+  install that fails on the same file; with no `routes.rb` it no longer sends
+  the user to the app root they are in; and it skips an `APP_PATH` outside
+  the folder, as the server does. The CLI drops empty entries in a comma list
+  (`a.rb,,b.rb`) as MCP does. `rails ai:inspect` no longer prints `Jobs: 0`
+  when the jobs introspector failed. A tool whose introspector raised names
+  the error, where `rails_get_component_catalog`, `rails_performance_check`
+  and the `api` and `frontend` sections of `rails_get_config` said to enable
+  the introspector, and a Ruby locale file that does not parse no longer
+  crashes the server on a bad argument.
+- **Answers hide home paths, and show values that are no secret.**
+  A tool failure's message loses its absolute paths as its `At:` line did,
+  and introspector errors in every tool lose home and gem paths as
+  `rails_security_scan` already did. Config values
+  with `sk_` or `pk_` inside a word, values under a location name such as
+  `token_url`, and plain numbers of 16 or more digits are shown, where they
+  were hidden as credentials.
+- **The docs say what the gem does.** GUIDE.md no longer says the gem makes
+  no network requests: it names the two calls it can make
+  (`rails_search_docs` with `fetch: true`, and the standalone binary's daily
+  version check) and the `RAILS_AI_CONTEXT_NO_UPDATE_CHECK=1` opt-out. It no
+  longer calls every tool idempotent, names the six that are not, and no
+  longer calls `database_stats` PostgreSQL-only. The full config example in
+  CONFIGURATION.md registered a custom tool by bare constant, which aborts
+  boot; FAQ.md and STANDALONE.md no longer send a standalone install to rake
+  tasks it does not have; PROMPTS.md no longer tells the agent to run the
+  retired conventions tool; four INTROSPECTORS.md rows no longer stop short
+  at a pipe on GitHub. Older entries in this file use only the Keep a
+  Changelog headings, and 5.16.0 no longer lists fixes for bugs that never
+  shipped. About 30 more corrections across GUIDE, CONFIGURATION,
+  TROUBLESHOOTING, RECIPES and ARCHITECTURE.
+- Known limit: `rails_diagnose` can order a controller's ancestors
+  differently from Ruby when a mixed-in module prepends another module that
+  is also reached by another path. With five or fewer mixins no difference
+  was seen.
+- Known limit: the CSP and permissions policy reader does not see an early
+  exit at the top of an initializer (`return unless Rails.env.production?`),
+  so it reports that file's policy in other environments too.
+
 ## [5.40.0] - 2026-12-22
 
 ### Security
@@ -3644,7 +3946,7 @@ Ten tools that each answered one section of the app's configuration leave
   definition, it was 47,802 characters (about 11,950 tokens at four characters
   per token) and is now 41,275 characters (about 10,320 tokens).
 
-### Migration notes
+#### Migration notes
 
 - **Old names keep working where a name is typed.** The CLI resolves `gems`,
   `rails_get_gems`, `frontend_stack` and every other old short and full name to
@@ -4961,8 +5263,8 @@ Ten tools that each answered one section of the app's configuration leave
   Each app's `.gitignore` is now named by its app, and an app's legacy-file
   `rm -f` line works when pasted where `init` ran.
 - **Removing one of two dropped tools keeps the file the other still
-  uses.** Removing OpenCode's files while also dropping, but keeping, Codex
-  CLI's deleted `AGENTS.md`.
+  uses.** Removing OpenCode's files while Codex CLI was dropped too, with its
+  files kept, deleted the `AGENTS.md` Codex CLI still reads. It now stays.
 - **An MCP config is read the way its client reads it.** Claude Code reads
   `.mcp.json` as plain JSON, so a hand-edited one with a trailing comma or a
   comment loaded no server while the install called it "(unchanged)" and
@@ -5522,7 +5824,7 @@ Ten tools that each answered one section of the app's configuration leave
   that file and names it `unpaired rails-ai-context marker, left as it is`.
   A regenerated section keeps a double backslash, where it was written as
   one.
-- **`rails_query` refuses a `DO $$ … $$` block as a statement it does not
+- **`rails_query` refuses a `DO $$ ... $$` block as a statement it does not
   run**, not as "multiple statements": a semicolon inside a string or a
   block body is data now, and one between two statements is still caught.
 - **`rails_query` says when the row limit held rows back.** A capped result
@@ -5532,7 +5834,7 @@ Ten tools that each answered one section of the app's configuration leave
   MariaDB ignores MySQL's `MAX_EXECUTION_TIME` hint, so `query_timeout` did
   nothing there and `SELECT SLEEP(8)` ran to the end, holding the
   connection. The statement is now wrapped in MariaDB's own `SET STATEMENT
-  max_statement_time = <seconds> FOR …`, which leaves nothing on the pooled
+  max_statement_time = <seconds> FOR ...`, which leaves nothing on the pooled
   connection, and a cut query says "Query exceeded N second timeout".
 - **The selection record changes only what moved.** `init`, `rails
   ai:context` and the generator rewrote `.rails-ai-context.yml` through
@@ -7244,8 +7546,9 @@ most of it reading what the gem used to guess.
   (`requests#merged?` was flagged).
 - **An engine's root, an initializer's source and an autoload directory in the
   context are app-relative, or the gem and version**, the gem's own
-  initializers and autoload directories are left out, and is left out rather
-  than written as an absolute path from the generating machine.
+  initializers and autoload directories are left out, and a path anywhere
+  else is left out rather than written as an absolute path from the
+  generating machine.
 - **Routes an app draws into an engine (`Shop::Core::Engine.routes.draw`) are
   listed with that engine**, under the path the app mounts it at and named
   through its route proxy (`shop.admin_orders_path`, after the mount's `as:`
@@ -8104,7 +8407,8 @@ most of it reading what the gem used to guess.
   through redaction, and redaction filters secrets, never code.** A string
   literal of eight or more characters under a secret-named key (Ruby, YAML,
   JSON written `"key":"value"`, or a setter on any receiver such as
-  `config.secret_key_base = '...'`), four or more under a password-type key
+  `config.secret_key_base = '...'`; a ternary's `? "key" : "value"` is not
+  read as a key and its value), four or more under a password-type key
   (`password`, `passwd`, `pass`, `pin`, `passphrase`), letters-only and
   digits-only ones included, and the unquoted value of a secret-named
   `NAME=value` in any file (shell, Dockerfile, compose, env or code; inside a
@@ -8118,21 +8422,20 @@ most of it reading what the gem used to guess.
   through `ENV["NAME"] =`, `||=` or another op-assign or held by an instance
   variable or constant, a literal passed through a call or block that names a
   secret (`ENV.fetch` default, `let(:api_key) { }`, `default:` under a secret
-  option), never a ternary's branches, a PGP private key block, Anthropic and
-  OpenAI keys, unless it is plainly not a credential (a message, URL, path,
-  placeholder, version, date, header, env or parameter name, or a
-  translation), and a value in a known credential format (AWS keys, JWTs,
-  vendor tokens) read `[FILTERED]` in any file; a PEM private key is filtered
-  whole, across lines too and with armor headers before its body, with the
-  line count kept, while a BEGIN marker named in a regex or string with no key
-  body after it is code. `rails_search_code` shows a match that falls only
-  inside a filtered value as the context row a wrong guess would show, so a
-  pattern cannot confirm a secret's prefix. Log lines read `NAME=value` with
-  the source pattern and decide each name and value pair once; they also
-  filter a connection URL's password and a PEM body on the lines after its
-  marker. Both tools redact the whole file before they cut a window or a row,
-  so a window or a context line inside a key still hides it. Code is returned
-  as written: a call that passes a token along (`issue(token:
+  option), a PGP private key block, Anthropic and OpenAI keys, unless it is
+  plainly not a credential (a message, URL, path, placeholder, version, date,
+  header, env or parameter name, or a translation), and a value in a known
+  credential format (AWS keys, JWTs, vendor tokens) read `[FILTERED]` in any
+  file; a PEM private key is filtered whole, across lines too and with armor
+  headers before its body, with the line count kept, while a BEGIN marker named
+  in a regex or string with no key body after it is code. `rails_search_code`
+  shows a match that falls only inside a filtered value as the context row a
+  wrong guess would show, so a pattern cannot confirm a secret's prefix. Log
+  lines read `NAME=value` with the source pattern and decide each name and value
+  pair once; they also filter a connection URL's password and a PEM body on the
+  lines after its marker. Both tools redact the whole file before they cut a
+  window or a row, so a window or a context line inside a key still hides it.
+  Code is returned as written: a call that passes a token along (`issue(token:
   TokenService.run(user: @user).result)`) or reads one (`password:
   params[:password]`) is never rewritten. A `password_confirmation` literal is
   filtered like the password, in logs and config too, and log redaction keeps
@@ -8269,9 +8572,7 @@ could act on, plus what eight review rounds found in the fixes themselves.
   without one. `engines` follows every file `config/routes.rb` draws,
   through the walk the static `routes` answer uses, so on the static tier
   the two name one set of mounted apps; booted, `routes` reads the live
-  route table. `engines`, `onboard`, the MCP resource and the
-  generated context files head the same list "Mounted Apps", because half of
-  what it holds are not engines. On the static tier a `match ... to: SomeApp`
+  route table. On the static tier a `match ... to: SomeApp`
   is counted once, as the mount it is, rather than also as a construct the
   walk could not expand, and so are `get "/status" => StatusApp` and
   `mount ActionCable.server => "/cable"`, which the walk did not see at all.
@@ -8283,8 +8584,7 @@ could act on, plus what eight review rounds found in the fixes themselves.
   cap, so an inherited method past the cap is no longer reported as missing.
   `get_controllers` points
   `rails_get_view` at the controller's full path rather than its last segment,
-  which is the directory Rails resolves. The stack overview's `Engines:` line
-  is `Mounted:`, because half of what it lists are plain Rack apps.
+  which is the directory Rails resolves.
 - **diagnose stops reading a display cap as a model's whole interface.** A
   method past the thirtieth was reported as not existing, in the same answer
   whose Method Trace printed its definition. Booted, diagnose asks the loaded
@@ -8933,8 +9233,8 @@ is under Changed.
   resource are read too, so the new rows carry the helper name and the member
   segment the app actually has (`/users/:account_username`, not
   `/users/:account_id`). On one app the static total falls, 658 routes to 657
-  and 22 undisclosed dynamic constructs to 21: 69 real rows arrive and 76
-  fabricated ones go.
+  and 22 undisclosed dynamic constructs to 21, as real rows replace the
+  fabricated ones.
 - **A collection route helper was named after the resource pluralized.**
   `resources :following` named the index route `followings` and `resources
   :photos, as: :image` named it `images`, neither of which any app defines.
@@ -10805,19 +11105,16 @@ one of them exits 0.
   entry can no longer leave a stale initializer that outranks the YAML it
   just wrote. An initializer with a `configure` block but no selection line
   now gets one from any entry, not just the rake task.
-- **The standalone HTTP server scopes its session record per client.** The
-  Rack middleware and the engine controller got this; `rails-ai-context serve
-  --transport http` serves many clients from one process too and was still
-  pooling their `rails_session_context` history.
 - **The generated guide advertised a CLI command that does not exist.** Its
   row for `rails_get_env_config` printed `ai:tool[environments]`, which the
   CLI cannot resolve; the CLI name is now derived from the tool name rather
   than typed beside it.
 - **One MCP client's session record no longer shows up in another's.**
   `rails_session_context` kept one process-global list of calls, which is
-  right over stdio but wrong for the two HTTP transports, where a single
-  process serves every client. The record is now bucketed by
-  `Mcp-Session-Id`. A caller's snapshot of the record also stopped changing
+  right over stdio but wrong over HTTP, where a single process serves every
+  client. The record is now bucketed by `Mcp-Session-Id` in the Rack
+  middleware, the engine controller and `rails-ai-context serve --transport
+  http` alike. A caller's snapshot of the record also stopped changing
   under it: `session_queries` returned live entries that later calls kept
   mutating.
 - **`.env.example` placeholders are shown, not filtered.** A
@@ -10870,7 +11167,9 @@ one of them exits 0.
 
 ## [5.19.0] - 2026-08-09
 
-### Added - 6 new tools surfacing previously unserved introspection (45 tools total)
+### Added
+
+#### 6 new tools surfacing previously unserved introspection (45 tools total)
 
 An audit found five introspectors whose data never reached the tool
 surface (three only served context files; `:autoload` and
@@ -10932,7 +11231,7 @@ automatically in both MCP and CLI:
   to `ActionController::Live`, which logs them with a backtrace and closes
   the connection; uncommitted failures still get the JSON-RPC `-32603` body.
 - **`server.json` tool count** said 38 while the gem served 39; now tracks
-  the real count (45). Broken `RAILS_NERVOUS_SYSTEM.md` link in
+  the real count (45). A broken link to an internal checklist in
   `docs/INTROSPECTORS.md` replaced with a plain reference.
 
 ## [5.18.0] - 2026-08-09
@@ -11244,8 +11543,7 @@ automatically in both MCP and CLI:
   sources, and empty custom-directory descriptions drop the dangling dash.
 - **get_config names the environment its values reflect** (cache store,
   queue adapter, and Action Cable differ per environment).
-- **get_env skips ERB-only false positives from comments** and standalone
-  `doctor` writes its report to stdout (`doctor > report.txt` works).
+- **get_env skips ERB-only false positives from comments.**
 - docs: TROUBLESHOOTING covers RubyGems' "Resolving dependencies..." stdout
   pollution of the MCP stdio stream and its fixes; a new doctor check ("MCP
   stdio hygiene") detects the condition by re-running gem activation the way
@@ -11259,78 +11557,29 @@ automatically in both MCP and CLI:
   schema_migrations insert tail), and the exact pending migration files;
   schema.rb parses report version plus files newer than it. Secondary
   database dumps compare against their own db/<name>_migrate directories.
-- Review-round regression fixes (found by adversarial review of this batch):
-  the missing-schema `{unavailable:}` result no longer leaks blank
-  "- Database:" lines into generated context files; the gitignore matcher
-  honors git's basename rule (`*.key`, bare `master.key`); multi-line
-  `retry_on` declarations keep their continuation-line options; a
-  syntax-broken `custom_tools` string entry warn-skips instead of crashing
-  the server and CLI; the Turbo broadcast scan ignores comments and method
-  definitions; redirect and lambda routes are not counted as engine mounts.
-- Second review-round fixes: the gitignore security check honors `!`
-  negation patterns (a re-included secret now correctly fails the check);
-  `SafeFile.read` scrubs invalid UTF-8 so one bad byte in one file can no
-  longer raise out of any scan (previously it could erase every model's
-  Turbo broadcasts, or crash `get_turbo_map` outright); legacy zero-padded
-  migration versions (`001_` storing version "1") no longer read as
-  forever-pending; the synthesized primary-key type is resolved per
-  database from config/database.yml (a mixed postgres/sqlite multi-db app
-  types each dump correctly); endless-method broadcasts
-  (`def refresh = broadcast_replace_to(...)`) are detected while trailing
-  `#comments` (with or without spaces) are not, in both the introspector
-  and get_turbo_map's own scanners; `retry_on` options inside trailing
-  comments are not reported as real retry config; the doctor stdio-hygiene
-  probe launches from Bundler's original environment (a configured bundle
-  path no longer produces a spurious warning); a custom tool whose class
-  body raises during autoload is reported as broken rather than
-  "class not found"; the schema_migrations INSERT regex and the
-  section-usability predicate each have a single home.
-- Third review-round fixes: source-line scans (Turbo broadcasts, retry_on
-  options) strip comments with a string-aware walker (`SourceLine`) instead
-  of a regex, so a `#` inside a string literal (`"#comments"`, `"##{id}"`)
-  no longer truncates the line and drops real calls, while comment text
-  still never reads as code - including comments after a continuation comma
-  in multi-line `retry_on`; `def self.broadcast_*_to` definitions are not
-  counted as broadcast calls; the doctor gitignore check now models git's
-  negation semantics (dir-only `!*/` entries, no re-inclusion under an
-  excluded parent, negations must match the file itself) - verified against
-  `git check-ignore` on a 16-case battery; the database.yml block lookup
-  no longer bleeds across whitespace-only lines into a sibling database's
-  adapter; and a custom tool whose body references a missing constant that
-  shares a name segment with the entry is no longer misreported as
-  "class not found".
-- Fourth review-round fixes: the gitignore check now evaluates paths the
-  way git does (ancestor-directory recursion with last-match-wins instead
-  of descend globbing), closing a false-SAFE case where `config/` followed
-  by `!config/` read as still covering config/master.key - verified 25/25
-  against `git check-ignore`, including `**/`, whitelist preludes, and
-  re-included directories; it also honors case-insensitive filesystems the
-  way core.ignorecase does. `SourceLine.strip_comment` gained %-literal
-  support (`%w[cs#billing]` is content, `n % 2` is not a literal), an
-  O(n) walk (a 400k-char multibyte line dropped from 27s to 51ms), and a
-  no-`#` fast path. Broadcast def-blanking handles constant receivers
-  (`def User.broadcast_updates_to`) and multiple defs per line; multi-line
-  broadcast extraction reads comment-stripped context; `::`-prefixed
-  custom_tools entries classify correctly; config/database.yml is read
-  once, CRLF-normalized, per introspection run.
-- Sixth-through-eighth review-round fixes (call-site scanning converged
-  after three more single-finding rounds): classic one-line methods
-  (`def x; broadcast_y_to(...); end`) contribute their body while
-  visibility-prefixed definitions (`private def`, `private_class_method
-  def`) contribute nothing; `;`/`=` inside string keyword defaults
-  (`sep: "; "`, `label: "a=b"`) and inside `#{...}` interpolation (with
-  nested quoted strings) no longer delimit a signature. A final review
-  round at a realistic-Rails bar returned zero findings.
-- Fifth review-round fixes: comment stripping is now a whole-fragment
-  state machine (`SourceLine.strip_comments`) - literal state carries
-  across newlines, so a comment mid-way through a multi-line broadcast
-  call is removed while a string spanning lines keeps its tail; backtick
-  command literals (with interpolation) are modeled; singleton broadcast
-  definitions on any receiver (`def record.broadcast_status_to`,
-  `def self::...`) are excluded from broadcast detection; database.yml
-  without a final newline still resolves its last block's adapter; and
-  the case-insensitivity probe works for app roots with caseless names
-  (all-digit directories).
+- **A Mongoid app's context files no longer carry a blank "- Database:"
+  line.** Its schema section is marked unavailable, and the stack lines
+  rendered it anyway as `- Database:  -  tables`; a section marked
+  unavailable is now left out.
+- **doctor's "Secrets in .gitignore" check reads .gitignore the way git
+  does**, checked against `git check-ignore`: a directory entry (`config/`)
+  covers the files under it, a `!` negation counts (a re-included secret now
+  fails the check), a dir-only entry such as `!*/` applies only to
+  directories, and on a case-insensitive filesystem a differently cased
+  entry counts, as core.ignorecase does.
+- **get_turbo_map no longer counts comments or method definitions as
+  broadcasts.** A broadcast name in a comment, a trailing one included, is
+  not a call, and a comment inside a multi-line call no longer changes the
+  stream or target read from it. A definition named after a broadcast
+  method is not a call either: on any receiver (`def self.`, `def User.`,
+  `def self::`), after `private` or `private_class_method`, or several on
+  one line.
+- **job_pattern no longer reads retry options from comments.**
+  `retry_on X # attempts: 3 was flaky` reported `attempts: 3` as real retry
+  config.
+- **One invalid UTF-8 byte in a source file no longer breaks a scan.**
+  `SafeFile.read` scrubs invalid bytes; before, the first regex over such a
+  file raised, which could make `get_turbo_map` fail outright.
 
 ### Changed
 
@@ -11400,7 +11649,7 @@ automatically in both MCP and CLI:
 - **`doctor --strict`** exits 1 when any check fails, giving CI a real gate. Default behavior is unchanged: doctor is a readiness report and exits 0.
 - **`rails_generate_test` scaffolds tests that pass out of the box.** Generated controller tests use the app's real routes, fixtures, and strong params; destroy tests create a fresh record instead of deleting a fixture row other fixtures hold foreign keys on; create/update params mutate values for columns backed by a unique index (a fixture's own value would collide). Verified by running the generated tests for real on scaffold HTML and API-only JSON controllers.
 
-### Added - Boot resilience
+#### Boot resilience
 
 - **Friendly boot-failure diagnostics.** Every CLI command (`tool`, `doctor`, `serve`, `context`, etc.) now boots the host app through `BootManager`, which catches `StandardError` and `ScriptError` alike. When the app can't boot -- a missing ENV var, an unreachable database or Redis, a syntax error in an initializer -- the CLI prints a one-line cause plus common-cause hints and exits 1, instead of a raw Thor backtrace. Boot is bounded by a 60-second timeout so a hanging initializer fails loudly rather than wedging the process; the timeout is configurable via `RAILS_AI_CONTEXT_BOOT_TIMEOUT`. A timed-out boot gets a dedicated message naming the configured limit and how to raise it, instead of the stdlib's `Timeout::Error: execution expired`. Set `DEBUG=1` for the full backtrace. `doctor` on an app that fails to boot appends one line noting it needs a bootable app to run its checks.
 - **stdout quarantine on every stdio launch path.** The stdio MCP transport carries JSON-RPC on stdout, so anything the host app prints while booting (initializer `puts`, deprecation warnings) used to corrupt the handshake and leave the client reporting a dead server. `OutputGuard` now redirects `$stdout` to `$stderr` for the duration of boot on every stdio launch path -- the `rails-ai-context serve` binary, the `rails ai:serve` rake task, and standalone mode. It also reopens file descriptor 1 onto `$stderr`'s target for that duration, so writes through the `STDOUT` constant (which bypass the `$stdout` global) and subprocess output inherited on fd 1 are caught too; only a descriptor duplicated before boot starts stays out of reach.
@@ -11428,7 +11677,7 @@ automatically in both MCP and CLI:
 - **CLI and rake tool failures exit non-zero.** `rails-ai-context tool NAME` and `rails 'ai:tool[NAME]'` used to exit 0 even when the tool itself reported failure (`isError: true`); both now exit 1 in that case, and `--json` output gains an `error` key so scripts can check it without parsing text. An unrecognized `rails-ai-context` subcommand also exits 1 instead of Thor's default 0. The "unknown tool" error message points at whichever `--list` invocation actually works for the caller (CLI vs rake) instead of always suggesting the CLI-only flag, and a blank tool-name query no longer produces an arbitrary "Did you mean" suggestion.
 - Routine MCP protocol errors (unknown tool, invalid params) now log as a single quiet line instead of a 10-line backtrace; only genuinely unhandled exceptions still get the full backtrace.
 - **Install generator output is honest about install mode and idempotency.** Generating context files for multiple selected AI-tool formats no longer reports the shared `AGENTS.md` trio as both written and unchanged in the same run. `.rails-ai-context.yml` writes report Created/Updated/unchanged consistently across the generator, standalone `init`, and the `ai:context` rake task. `.codex/config.toml` (which embeds a machine's Ruby PATH/GEM_HOME) is now flagged as local and added to `.gitignore` instead of told to commit it. Generated context files reference the `rails-ai-context` CLI binary instead of rake tasks on standalone installs, detected via a Gemfile.lock scan for the gem's own spec line.
-- Eight tool-output and doctor accuracy fixes from live QA: `rails_get_gems` points the Solid Queue config hint at `config/queue.yml`/`config/recurring.yml` (checked at runtime) instead of `config/solid_queue.yml`, which Rails 8's generator never writes; `doctor`'s gitignore check distinguishes a missing `.gitignore` file from a missing entry; `rails_get_model_details` no longer renders a bare "Key instance methods" heading when every candidate method was filtered out as an association accessor; `rails_onboard`'s route total shares dedup logic and prefix config with `rails_get_routes` instead of disagreeing with it; CLI `tool --list` truncates descriptions with an ellipsis instead of mid-word; `tool --list` falls back to loading the gem standalone when there's no app to boot; and `doctor`'s introspector-health message computes the tool count it compares against dynamically instead of hardcoding it.
+- Seven tool-output and doctor accuracy fixes from live QA: `rails_get_gems` points the Solid Queue config hint at `config/queue.yml`/`config/recurring.yml` (checked at runtime) instead of `config/solid_queue.yml`, which Rails 8's generator never writes; `doctor`'s gitignore check distinguishes a missing `.gitignore` file from a missing entry; `rails_get_model_details` no longer renders a bare "Key instance methods" heading when every candidate method was filtered out as an association accessor; `rails_onboard`'s route total shares dedup logic and prefix config with `rails_get_routes` instead of disagreeing with it; CLI `tool --list` truncates descriptions with an ellipsis instead of mid-word; `tool --list` falls back to loading the gem standalone when there's no app to boot; and `doctor`'s introspector-health message computes the tool count it compares against dynamically instead of hardcoding it.
 - **Tools stay truthful on API-only apps.** `rails_get_frontend_stack` reports "No frontend stack detected" instead of a lone "TypeScript: disabled" line implying a JS frontend exists. `rails_get_turbo_map` reports that Turbo isn't installed when `turbo-rails` isn't in `Gemfile.lock`, instead of an empty broadcast/subscription report. `rails_get_context`'s instance-variable cross-check recognizes ivars rendered via `render json: @foo`/`render xml: @foo` (which have no view template to cross-reference), and swaps "used in view" language for "used in response" on API-only apps; the generated CLAUDE.md/AGENTS.md workflow guide swaps its view-editing walkthrough for a JSON-endpoint walkthrough on the same apps. `app/models/concerns` and `app/controllers/concerns` are only reported as in-use patterns when they contain a real Ruby file, not just the `.keep` placeholder a fresh `rails new` leaves behind. `rails_get_conventions`'s create-action skeleton now emits `render json:` (and `render json: @record.errors`) instead of an HTML redirect when the app's create actions render JSON directly, not just via a scaffold's `respond_to` JSON branch.
 - **MySQL/Trilogy adapter parity.** Rails 8's default MySQL adapter reports `adapter_name` as "Trilogy", not "Mysql2", so every `/mysql/`-only regex dispatch silently fell through to unsafe or degraded fallbacks -- `rails_query`'s read-only transaction and statement timeout, `rails_runtime_info`'s table sizes, and the database-stats introspector now all match `/mysql|trilogy/i`. `rails_query`'s `SHOW`/`DESCRIBE`/`EXPLAIN` are exempted from row-limit appending (invalid syntax after those statements) and from column-name-based redaction (MySQL's `DESCRIBE` returns a literal "Key" column that isn't secret data); `EXPLAIN` on MySQL forces `FORMAT=TRADITIONAL` so parsing doesn't depend on the server's default explain format.
 - **Pending-migrations detection works again.** All three call sites (`rails_runtime_info`, `doctor`, the migration introspector) guarded on `respond_to?(:pending_migrations)`, which is never true on any currently supported Rails version, and fell back to an `ActiveRecord::Migrator.new` signature that raises on Rails 7.0+ -- it always reported zero pending migrations. A shared `MigrationStatus` helper now walks `migration_context.open.pending_migrations`, the same path Rails uses for its own "migrations are pending" error page; the file-based fallback also reads the schema version from `db/structure.sql`'s trailing `schema_migrations` insert, so `:sql`-format apps get correct results instead of always reporting zero.
@@ -11461,7 +11710,7 @@ automatically in both MCP and CLI:
 - **Ruby 3.1 and Rails 7.0 are now supported.** `required_ruby_version` drops to `>= 3.1.0` and the `railties` floor to `>= 7.0`, widening the test matrix to Ruby 3.1-4.0 x Rails 7.0-8.1. Rails 7.0 is exercised on Ruby 3.1, its only supported pairing (7.0 predates official Ruby 3.2+ support). Reaching parity required:
   - A vendored `Data.define` backport (`lib/rails_ai_context/polyfill/data.rb`) for the value objects `Doctor::Check`, `SchemaHint`, and `HydrationResult`. `Data` is a Ruby 3.2+ class; the shim is inert on 3.2+ (guarded on `Data.respond_to?(:define)`) and activates only on 3.1, preserving keyword construction, the `super`-forwarding custom initialize, frozen instances, and value equality.
   - `rails_search_code` no longer passes the Ruby 3.2+ `timeout:` keyword to `Regexp.new` on Ruby 3.1, where it raised `TypeError: no implicit conversion of Hash into String` and broke every search. The per-pattern ReDoS timeout is applied only when the runtime supports it (`Regexp.respond_to?(:timeout)`); 3.1 builds the pattern without it.
-  - Every version-sensitive Rails call in the 40 introspectors was already `respond_to?`/`defined?`-guarded or rescue-wrapped, so no introspector changed to run on Rails 7.0.
+  - Every version-sensitive Rails call in the 39 introspectors was already `respond_to?`/`defined?`-guarded or rescue-wrapped, so no introspector changed to run on Rails 7.0.
   - The dev/test Gemfile pins `sqlite3 ~> 1.4` on Rails 7.0 (whose adapter predates the sqlite3 2.x line) and always loads `logger` (concurrent-ruby 1.3.5 dropped the implicit `require "logger"` that Rails < 7.1 relies on at boot).
 
 ## [5.12.1] - 2026-07-10
@@ -11507,7 +11756,9 @@ Live-usage audit of the full MCP surface (all 38 tools over stdio + HTTP, the CL
 
 ## [5.11.0] - 2026-05-24
 
-### Changed - Prism AST migration: all introspectors now use structural code extraction
+### Changed
+
+#### Prism AST migration: all introspectors now use structural code extraction
 
 Every introspector that scans `.rb` files has been migrated from regex-based pattern matching to Prism AST-based structural extraction. This is a zero-regression internal refactor -- all introspector outputs are verified identical via side-by-side comparison, 2257 unit tests, 119 E2E tests, and live validation against a production-scale Rails 8.1 app (39/39 introspectors, 41/41 tool invocations, 0 failures).
 
@@ -11532,7 +11783,7 @@ Every introspector that scans `.rb` files has been migrated from regex-based pat
 **What didn't change:**
 
 - All introspector output formats are identical. No consumer-facing API changes.
-- All 39 MCP tools work exactly as before.
+- All 38 MCP tools work exactly as before.
 - Runtime reflection paths (ActiveRecord, Rails config, I18n, etc.) are untouched.
 - Non-Ruby file scanning (YAML, JSON, ERB, JS, Procfile, Dockerfile, Gemfile.lock) is untouched.
 
@@ -11543,12 +11794,7 @@ Every introspector that scans `.rb` files has been migrated from regex-based pat
 - The `AstCache` provides thread-safe LRU caching of parse results, so repeated walks of the same file are free.
 - New listeners are composable -- introspectors mix and match listeners via `SourceIntrospector.walk(path, { key: Listener })` without coupling.
 
-### Fixed
-
-- Avoid false-positive route helper warnings when `rails_validate` sees locally defined Ruby methods ending in `_path` or `_url` (#83, thanks @curi).
-- Preserve newline-separated staged file names in the generated pre-commit validation hook (#83).
-
-### Tests
+#### Tests
 
 - 2257 unit examples (up from 2154), 0 failures
 - 119 E2E examples, 0 failures
@@ -11556,36 +11802,47 @@ Every introspector that scans `.rb` files has been migrated from regex-based pat
 - 10 listener edge-case tests (block-syntax ENV defaults, string rake deps, insert-with-index middleware, hash-rocket mounts, complex gem lines)
 - Side-by-side regression comparison: all 39 introspector outputs verified identical between old regex and new AST code
 
+### Fixed
+
+- Avoid false-positive route helper warnings when `rails_validate` sees locally defined Ruby methods ending in `_path` or `_url` (#83, thanks @curi).
+- Preserve newline-separated staged file names in the generated pre-commit validation hook (#83).
+
 ## [5.10.0] - 2026-04-20
 
-### Added - 8 new introspectors closing RAILS_NERVOUS_SYSTEM.md gaps
+### Added
 
-An audit against `RAILS_NERVOUS_SYSTEM.md` identified 9 framework sections where introspection was missing or partial. This release ships the 8 introspectors needed to close them (the 9th - §11 Query interface - was already covered by `:conventions` via `load_async` / `.async_*` scanning). All are wired into `PRESETS[:full]`. The gem now exposes **39 introspectors** (up from 31).
+#### 8 new introspectors closing framework coverage gaps
 
-- **`InitializerIntrospector` (`:initializers`, §2).** Enumerates `Rails.application.initializers` - every initializer's name, owner, declared `before:` / `after:` ordering edges, and the `source_location` of its block. Also summarizes each `config/initializers/*.rb` file (initializer count + the top `config.*` setters it touches) so AI can jump straight to user-owned boot code.
-- **`AutoloadIntrospector` (`:autoload`, §3).** Zeitwerk presence, both `Rails.autoloaders.main` and `.once` with their collapsed dirs + ignored paths + root dirs, raw `autoload_paths` / `autoload_once_paths` / `eager_load_paths`, the resolved `eager_load` boolean, plus custom inflection rules extracted from `config/initializers/*.rb` (`inflect.acronym` / `.plural` / `.singular` / `.irregular` / `.uncountable` / `.human`). Paths are root-relative.
-- **`ConnectionPoolIntrospector` (`:connection_pool`, §10).** Per-database adapter config: `pool`, `checkout_timeout`, `idle_timeout`, `reaping_frequency`, `prepared_statements`, `advisory_locks`, replica flag, role, connection-handler pool counts per role (`:writing` / `:reading`), and automatic shard selector detection (Rails 7.1+ `ActiveRecord::Middleware::ShardSelector`). Complements `:database_stats` (which only returns row counts).
-- **`ActiveSupportIntrospector` (`:active_support`, §17).** Covers ActiveSupport runtime surface other introspectors leave untouched: Concerns in `app/**/concerns/` (with `ActiveSupport::Concern` / `included do` / `class_methods do` flags), `Rails.application.deprecators` registry keys, MessageEncryptor + MessageVerifier usage scan across `lib/` + `app/`, TaggedLogging configuration (`config.log_tags` + initializer-based `ActiveSupport::TaggedLogging.new`), active on-load hooks, and cache-store options.
-- **`CredentialsIntrospector` (`:credentials`, §30).** Default `config/credentials.yml.enc` + every per-env `config/credentials/<env>.yml.enc`, master-key source resolution (`env:RAILS_MASTER_KEY` / `file:config/master.key` / `missing`), `config.require_master_key` flag, arbitrary encrypted configs (`config/<name>.yml.enc` pairs), and top-level credential **key names only** - decrypted hash is inspected for `.keys` and nothing more. A regression spec asserts no known credential value appears in the output.
-- **`SecurityIntrospector` (`:security`, §32).** Framework-level security controls `auth_introspector` doesn't cover: `config.force_ssl`, SSL options (HSTS `expires` / `subdomains` / `preload`, `redirect`, `secure_cookies`), `config.hosts` + `host_authorization` options, `ContentSecurityPolicy` directives (including `report_only`), `PermissionsPolicy` directives, CSRF config (`protect_from_forgery` declaration, `per_form_csrf_tokens`, `forgery_protection_origin_check`), cookie session options (`:key`, `:secure`, `:httponly`, `:same_site`, `:domain`, `:path`, `:expire_after`), and Rails 7.2+ `allow_browser` calls per controller.
-- **`ObservabilityIntrospector` (`:observability`, §34 + §38).** `ActiveSupport::LogSubscriber.log_subscribers` catalog (class + namespace), full `ActiveSupport::Notifications` subscriber registry walked via `@string_subscribers` / `@other_subscribers` / legacy `@subscribers` (handles Rails 7.0/7.1/8.x variants - grouped by pattern with subscriber count + sample class name), `ActionDispatch::ServerTiming` middleware detection + `config.server_timing` flag, Rails 8.1 `event_reporter` availability, log level + tags + `colorize_logging`, and a static catalog of 60+ canonical Rails event names across 10 subsystems (`action_controller`, `action_view`, `active_record`, `active_job`, `action_mailer`, `action_mailbox`, `action_cable`, `active_support`, `active_storage`, `railties`).
-- **`EnvIntrospector` (`:env`, §36).** Curated catalog of 30+ Rails-related ENV vars (core, server, bundler, assets, boot, secrets, database, cache, deploy, platform, observability, testing) partitioned into `set` / `unset`. Safe vars (`RAILS_ENV`, `RAILS_MAX_THREADS`, `PORT`, etc.) return their value. Sensitive vars (`SECRET_KEY_BASE`, `RAILS_MASTER_KEY`, `DATABASE_URL`, `REDIS_URL`, `KAMAL_REGISTRY_PASSWORD`, etc.) return `redacted: true` only - the value never leaves the process. Also scans `config/`/`app/`/`lib/` for app-specific `ENV["X"]` / `ENV.fetch("X")` references beyond the catalog.
+An audit of the Rails framework surface identified 9 areas where introspection was missing or partial. This release ships the 8 introspectors needed to close them (the 9th - the query interface - was already covered by `:conventions` via `load_async` / `.async_*` scanning). All are wired into `PRESETS[:full]`. The gem now exposes **39 introspectors** (up from 31).
 
-### Why these specifically
+- **`InitializerIntrospector` (`:initializers`).** Enumerates `Rails.application.initializers` - every initializer's name, owner, declared `before:` / `after:` ordering edges, and the `source_location` of its block. Also summarizes each `config/initializers/*.rb` file (initializer count + the top `config.*` setters it touches) so AI can jump straight to user-owned boot code.
+- **`AutoloadIntrospector` (`:autoload`).** Zeitwerk presence, both `Rails.autoloaders.main` and `.once` with their collapsed dirs + ignored paths + root dirs, raw `autoload_paths` / `autoload_once_paths` / `eager_load_paths`, the resolved `eager_load` boolean, plus custom inflection rules extracted from `config/initializers/*.rb` (`inflect.acronym` / `.plural` / `.singular` / `.irregular` / `.uncountable` / `.human`). Paths are root-relative.
+- **`ConnectionPoolIntrospector` (`:connection_pool`).** Per-database adapter config: `pool`, `checkout_timeout`, `idle_timeout`, `reaping_frequency`, `prepared_statements`, `advisory_locks`, replica flag, role, connection-handler pool counts per role (`:writing` / `:reading`), and automatic shard selector detection (Rails 7.1+ `ActiveRecord::Middleware::ShardSelector`). Complements `:database_stats` (which only returns row counts).
+- **`ActiveSupportIntrospector` (`:active_support`).** Covers ActiveSupport runtime surface other introspectors leave untouched: Concerns in `app/**/concerns/` (with `ActiveSupport::Concern` / `included do` / `class_methods do` flags), `Rails.application.deprecators` registry keys, MessageEncryptor + MessageVerifier usage scan across `lib/` + `app/`, TaggedLogging configuration (`config.log_tags` + initializer-based `ActiveSupport::TaggedLogging.new`), active on-load hooks, and cache-store options.
+- **`CredentialsIntrospector` (`:credentials`).** Default `config/credentials.yml.enc` + every per-env `config/credentials/<env>.yml.enc`, master-key source resolution (`env:RAILS_MASTER_KEY` / `file:config/master.key` / `missing`), `config.require_master_key` flag, arbitrary encrypted configs (`config/<name>.yml.enc` pairs), and top-level credential **key names only** - decrypted hash is inspected for `.keys` and nothing more. A regression spec asserts no known credential value appears in the output.
+- **`SecurityIntrospector` (`:security`).** Framework-level security controls `auth_introspector` doesn't cover: `config.force_ssl`, SSL options (HSTS `expires` / `subdomains` / `preload`, `redirect`, `secure_cookies`), `config.hosts` + `host_authorization` options, `ContentSecurityPolicy` directives (including `report_only`), `PermissionsPolicy` directives, CSRF config (`protect_from_forgery` declaration, `per_form_csrf_tokens`, `forgery_protection_origin_check`), cookie session options (`:key`, `:secure`, `:httponly`, `:same_site`, `:domain`, `:path`, `:expire_after`), and Rails 7.2+ `allow_browser` calls per controller.
+- **`ObservabilityIntrospector` (`:observability`).** `ActiveSupport::LogSubscriber.log_subscribers` catalog (class + namespace), full `ActiveSupport::Notifications` subscriber registry walked via `@string_subscribers` / `@other_subscribers` / legacy `@subscribers` (handles Rails 7.0/7.1/8.x variants - grouped by pattern with subscriber count + sample class name), `ActionDispatch::ServerTiming` middleware detection + `config.server_timing` flag, Rails 8.1 `event_reporter` availability, log level + tags + `colorize_logging`, and a static catalog of 60+ canonical Rails event names across 10 subsystems (`action_controller`, `action_view`, `active_record`, `active_job`, `action_mailer`, `action_mailbox`, `action_cable`, `active_support`, `active_storage`, `railties`).
+- **`EnvIntrospector` (`:env`).** Curated catalog of 30+ Rails-related ENV vars (core, server, bundler, assets, boot, secrets, database, cache, deploy, platform, observability, testing) partitioned into `set` / `unset`. Safe vars (`RAILS_ENV`, `RAILS_MAX_THREADS`, `PORT`, etc.) return their value. Sensitive vars (`SECRET_KEY_BASE`, `RAILS_MASTER_KEY`, `DATABASE_URL`, `REDIS_URL`, `KAMAL_REGISTRY_PASSWORD`, etc.) return `redacted: true` only - the value never leaves the process. Also scans `config/`/`app/`/`lib/` for app-specific `ENV["X"]` / `ENV.fetch("X")` references beyond the catalog.
 
-Each corresponds to a `RAILS_NERVOUS_SYSTEM.md` section the audit flagged as uncovered. Partial-coverage sections (§2 filenames, §3 Zeitwerk presence, §17 CurrentAttributes, §27 Solid Trifecta, §30 boolean, §32 CORS/CSP/force_ssl, §34 N+1 anti-patterns, §36 puma/procfile) are preserved - the new introspectors complement rather than replace existing ones.
+#### Why these specifically
 
-### Preset wiring
+Each covers an area the audit flagged as uncovered. Partially covered areas (initializer filenames, Zeitwerk presence, CurrentAttributes, Solid Trifecta, the `credentials_configured` boolean, CORS/CSP/force_ssl, N+1 anti-patterns, puma/procfile) are preserved - the new introspectors complement rather than replace existing ones.
+
+#### Preset wiring
 
 All 8 are in `PRESETS[:full]`. None are in `PRESETS[:standard]` - they're framework-runtime data most valuable in `full` mode where full context outranks boot speed. `config.introspectors.size` for `:full` is now `39` (from `31`). The configuration spec was updated accordingly.
 
-### Tests
+### Changed
+
+#### Tests
 
 Every new introspector ships with a unit spec under `spec/lib/rails_ai_context/introspectors/*_introspector_spec.rb`, plus an orchestrator-level assertion in `spec/lib/rails_ai_context/introspector_spec.rb` that all 8 keys land in the context hash, plus a real-Rails-app e2e spec at `spec/e2e/nervous_system_introspectors_spec.rb` (8 examples, run via `E2E=1`). Specs assert shape guarantees, error absence, category-specific invariants, and the `CredentialsIntrospector` / `EnvIntrospector` specs include explicit sentinel-value leak assertions (a secret is injected, then the output hash is searched for the sentinel string). The full non-e2e suite runs **2154 examples, 0 failures**.
 
-### Fixed - post-review hardening
+### Fixed
 
-Three parallel code reviews (security/data-leak, Rails-version correctness, CLAUDE.md invariant compliance) surfaced the following issues, all addressed in this release:
+#### post-review hardening
+
+Three parallel code reviews (security/data-leak, Rails-version correctness, project invariant compliance) surfaced the following issues, all addressed in this release:
 
 - **`ObservabilityIntrospector#detect_event_reporter` crashed on Rails 8.1.** The original code called `reporter.tagged` without a block to read "registered tags". `ActiveSupport::EventReporter#tagged` delegates unconditionally to `TagStack#with_tags(&block)` which `yield`s - a blockless call raises `LocalJumpError`. The outer `rescue` caught it and returned `{ available: false }`, which silently misreported Rails 8.1 apps as lacking the event reporter and dropped the `subscriber_count` too. The `entry[:tags]` line was removed; `tagged` is stack-scoped context, not an introspectable keyspace. `subscriber_count` is still reported.
 - **`ObservabilityIntrospector#extract_subscribers_from_notifier` had dead code.** A "legacy `@subscribers` (array)" fallback claimed to support Rails 7.0, but Rails 7.0 already used `@string_subscribers` + `@other_subscribers`. The flat `@subscribers` ivar hasn't existed since Rails ≤ 5.x, so the branch was unreachable across the entire 7.1 / 7.2 / 8.0 CI matrix. Removed. Also: the `subscriber_raw_pattern` helper now unwraps `ActiveSupport::Notifications::Fanout::Subscribers::Matcher` one level deep so Regexp-pattern subscribers surface as `"pattern.source"` instead of `"#<…::Matcher:0x…>"`.
@@ -11596,7 +11853,9 @@ Three parallel code reviews (security/data-leak, Rails-version correctness, CLAU
 
 ## [5.9.1] - 2026-04-20
 
-### Fixed - `GetConcern` missed plural concern names (#78)
+### Fixed
+
+#### `GetConcern` missed plural concern names (#78)
 
 Thanks to [@johan--](https://github.com/johan--) for the report and fix.
 
@@ -11604,9 +11863,9 @@ Thanks to [@johan--](https://github.com/johan--) for the report and fix.
 
 Switched to `String#camelize`, which normalizes case (so lowercase input like `plan_limitable` → `PlanLimitable` still works) **without** singularizing. This also restores consistency with the three other `.camelize` calls already used in `get_concern.rb` for the same "file basename / module name → class name" conversion. Covered by a new spec in `get_concern_spec.rb` that exercises the plural-name case end-to-end.
 
-### Fixed - internal invariant compliance
+#### internal invariant compliance
 
-- **`validate.rb` now routes all Prism parses through `AstCache`.** The Ruby syntax validator was calling `Prism.parse_file` directly and the ERB + semantic-visitor paths `Prism.parse` on string input, bypassing the cache entirely for the first and violating the "all Prism parses must flow through `RailsAiContext::AstCache`" invariant (`.results/3-identify-architecture.json:33`) for all three. Now uses `AstCache.parse(path)` for on-disk sources (picking up the existing size-cap + content-hash caching) and `AstCache.parse_string(source)` for synthetic strings. Note: `AstCache.parse` enforces a 5 MB `MAX_PARSE_SIZE` cap; Ruby files above that size fall through the existing `rescue` to the `ruby -c` subprocess validator, which returns errors but not Prism warnings - a graceful degradation that affects only pathologically large source files.
+- **`validate.rb` now routes all Prism parses through `AstCache`.** The Ruby syntax validator was calling `Prism.parse_file` directly and the ERB + semantic-visitor paths `Prism.parse` on string input, bypassing the cache entirely for the first and violating the "all Prism parses must flow through `RailsAiContext::AstCache`" invariant for all three. Now uses `AstCache.parse(path)` for on-disk sources (picking up the existing size-cap + content-hash caching) and `AstCache.parse_string(source)` for synthetic strings. Note: `AstCache.parse` enforces a 5 MB `MAX_PARSE_SIZE` cap; Ruby files above that size fall through the existing `rescue` to the `ruby -c` subprocess validator, which returns errors but not Prism warnings - a graceful degradation that affects only pathologically large source files.
 - **`Listeners::BaseListener` uses `Confidence::INFERRED` constant.** Replaced three hardcoded `"[INFERRED]"` literals in `extract_first_symbol`, `extract_key`, and `extract_value` with `RailsAiContext::Confidence::INFERRED`. Value is identical; constant reference prevents drift if the marker string is ever versioned.
 - **Diagnostic `$stderr.puts` in `rescue` blocks now `ENV["DEBUG"]`-gated.** 12 previously-unconditional stderr writes across `tools/diagnose.rb` (5), `tools/review_changes.rb` (4), and `serializers/stack_overview_helper.rb` (3) were logging under normal operation whenever an optional context-enrichment step failed. These were never visible to most users but polluted stderr in MCP/CLI logs. Now silent unless `DEBUG=1`, matching the convention used everywhere else in the gem.
 
@@ -11616,63 +11875,11 @@ Switched to `String#camelize`, which normalizes case (so lowercase input like `p
 
 ## [5.9.0] - 2026-04-16
 
-### Fixed - Cursor chat agent didn't detect rules
+### Security
 
-Real user report during release QA: the Cursor IDE's chat agent didn't pick up rules written only as `.cursor/rules/*.mdc`, even when the rule declared `alwaysApply: true`. Cursor has **two** rule systems and the chat-agent composition path still consults the legacy `.cursorrules` file in many current builds.
+#### Round 3
 
-`CursorRulesSerializer` now writes **both**: `.cursor/rules/*.mdc` (newer format with frontmatter / glob scoping / agent-requested triggers) AND a plain-text `.cursorrules` at the project root (legacy fallback, parsed verbatim by every Cursor build). Newer clients read the mdc files; older / chat-mode clients read `.cursorrules`. No behavior change for users who already relied on the mdc format.
-
-The `.cursorrules` content goes through the **same** `CompactSerializerHelper#render_compact_rules` pipeline as `CLAUDE.md`, so both files convey identical project context - header, stack overview, key models, gems, architecture, commands, rules, and the MCP tool guide. Drift between the two files is no longer possible short of a manual divergence (regression spec enforces parity).
-
-`.cursorrules` is **wrapped in `<!-- BEGIN/END rails-ai-context -->` markers** via the new `SectionMarkerWriter` module - same convention as `CLAUDE.md`, `AGENTS.md`, and `.github/copilot-instructions.md`. Pre-existing user content above or below the marker block survives every `rails ai:context` regeneration. Three regression specs cover the three branches: no-file → write markers; existing-without-markers → prepend gem block; existing-with-markers → replace only the gem block.
-
-`FORMAT_PATHS[:cursor]` in the install generator now includes `.cursorrules` so re-install cleanup covers both files when a user removes Cursor from their selection. Regression specs added in `cursor_rules_serializer_spec.rb` and `in_gemfile_install_spec.rb` (e2e) verify both files are produced and the legacy file is plain text without frontmatter.
-
-### Fixed - Round 3 follow-ups (post-quad-agent review)
-
-- **`safe_glob_realpath` rescue widened.** Previously rescued only `Errno::ENOENT` and `Errno::EACCES`. Circular symlink chains (think `node_modules/@scope/*` cycles or developer-crafted loops) raise `Errno::ELOOP`; path components exceeding `NAME_MAX` raise `Errno::ENAMETOOLONG`. Both now rescued - return `nil` to skip the entry - preserving the CLAUDE.md invariant that every introspector wraps errors.
-
-- **Install generator `CONFIG_SECTIONS` gained 3 sections.** Several user-facing config options existed in `Configuration::YAML_KEYS` but had no commented-out template line in the generated `config/initializers/rails_ai_context.rb`. Added "Database Query Tool" (`query_timeout`, `query_row_limit`, `query_redacted_columns`, `allow_query_in_production`), "Log Reading" (`log_lines`), and "Hydration" (`hydration_enabled`, `hydration_max_hints`) sections so in-Gemfile installs surface every supported knob.
-
-### Added
-
-- **`preset` command** - composite multi-tool workflows from CLI and rake. `rails ai:preset[architecture]` runs `analyze_feature` + `dependency_graph` + `performance_check` in one call. Also: `debugging` (logs + review + validate) and `migration` (schema + migration_advisor + validate). Available via both `rails-ai-context preset architecture` and `rails 'ai:preset[architecture]'`.
-
-- **`facts` command** - concise schema facts summary. `rails ai:facts` / `rails-ai-context facts` prints tables with column/index/FK counts, model associations, key dependencies, and architecture patterns. Single command replaces 3+ MCP tool calls for quick context loading.
-
-- **Validation pre-commit hook** - optional during `rails generate rails_ai_context:install`. Prompts to install a `.git/hooks/pre-commit` hook that runs `rails ai:tool[validate]` on staged `.rb` and `.erb` files. Catches hallucinated columns and schema drift before commit. Respects existing hooks and `--no-verify`.
-
-### Added - E2E harness (`spec/e2e/`)
-
-Real `rails new` → install → exercise → teardown against a fresh Rails application in a tmpdir. Covers the three install paths documented in CLAUDE.md #36, every CLI tool, the install generator, all 5 AI-client config files, and the MCP JSON-RPC protocol over both stdio and HTTP transports. Excluded from the default `rspec` run - opt-in via `E2E=1` or the new rake tasks.
-
-- **`spec/e2e/in_gemfile_install_spec.rb`** - Path A (Gemfile entry + `rails generate rails_ai_context:install`). Verifies generator idempotency, per-AI-client config file validity, every built-in tool callable via both `bin/rails ai:tool[name]` and `bundle exec rails-ai-context tool name`, plus the `version`/`doctor`/`inspect` subcommands.
-
-- **`spec/e2e/standalone_install_spec.rb`** - Path B (`gem install rails-ai-context` into an isolated GEM_HOME, no Gemfile entry, then `rails-ai-context init`). Verifies the Bundler-stripped `$LOAD_PATH` restoration logic described in CLAUDE.md #33 actually works on a real app.
-
-- **`spec/e2e/zero_config_install_spec.rb`** - Path C (gem install, no init, no generator). Verifies the CLI works from pure defaults against any Rails app without any project-side setup.
-
-- **`spec/e2e/mcp_stdio_protocol_spec.rb`** - spawns `rails-ai-context serve` as a subprocess and walks the full JSON-RPC 2.0 handshake: `initialize` → `notifications/initialized` → `tools/list` → `tools/call`. Verifies every registered built-in tool is advertised in `tools/list` with a rails_-prefixed name, description, and inputSchema.
-
-- **`spec/e2e/mcp_http_protocol_spec.rb`** - spawns `rails-ai-context serve --transport http` on a random free port and sends `Net::HTTP` POST requests with JSON-RPC payloads. Verifies the HTTP transport returns the same tool registry and tool-call responses as stdio. Handles the Streamable HTTP requirements: `Accept: application/json, text/event-stream` header + `Mcp-Session-Id` round-trip from initialize.
-
-- **`spec/e2e/empty_app_spec.rb`** - every built-in tool must handle a Rails app with no scaffolds, no models, no custom routes. Catches "tool crashes when introspecting an empty greenfield app" - the moment a developer is most likely to install rails-ai-context.
-
-- **`spec/e2e/tool_edge_cases_spec.rb`** - malformed CLI inputs: unknown tool name, unknown parameter, missing required parameter, oversized string (10 KB), invalid enum value, fuzzy-match recovery, nonexistent target. Each case must produce structured user-facing errors, never an unhandled exception or signal.
-
-- **`spec/e2e/concurrent_mcp_spec.rb`** - two parallel `rails-ai-context serve` subprocesses against the same Rails app. Verifies independent initialize responses, identical tool registries, and that simultaneous `tools/call` invocations don't cross-talk (response id matches request id per client).
-
-- **`spec/e2e/postgres_install_spec.rb`** - Postgres adapter coverage for the `rails_query` tool's adapter-specific code paths: `SET TRANSACTION READ ONLY`, `BLOCKED_FUNCTIONS` regex against `pg_read_file`, `dblink`, `COPY ... PROGRAM`, and DDL rejection. Skipped locally unless `TEST_POSTGRES=1`; runs unconditionally in CI which spins up a Postgres 16 service container.
-
-- **`spec/e2e/massive_app_spec.rb`** - 1500-model stress test. Programmatically generates a single migration with 1500 `create_table` statements and 1500 corresponding `ApplicationRecord` subclass files (rails-g-scaffold × 1500 would take 30+ min; direct file writes take seconds). Runs representative tools (`schema`, `model_details`, `routes`, `context`, `onboard`, `analyze_feature`, `get_turbo_map`, `get_env`) against the massive fixture and asserts: no signal, exit < 2, stdout non-empty, response size < 2 MB (tools must truncate - uncapped output overwhelms AI client context). Also verifies `rails_get_schema --table thing_0750s` finds a table in the middle of the range, proving schema introspection walks beyond the first page.
-
-Rake tasks: `bundle exec rake e2e` (full), `rake e2e:in_gemfile`, `rake e2e:standalone`, `rake e2e:zero_config`, `rake e2e:mcp`.
-
-CI: `.github/workflows/e2e.yml` runs on push to main + workflow_dispatch (separate from `ci.yml` so the 30-min job doesn't fail-stop the per-commit matrix). Matrix covers Ruby 3.3 + 3.4 across Rails 7.1, 7.2, 8.0, 8.1, and includes a Postgres 16 service container so the SQL-query and adapter-specific code paths are exercised on every push.
-
-### Fixed - Security Hardening (Round 3)
-
-Pre-release audit of **every** `Dir.glob` call site across the 38 tools. The 5-rule file-read pattern documented in CLAUDE.md was enforced on caller-supplied paths, but glob-sourced paths were reading file content without the same hardening. A symlink pre-planted inside `app/services/`, `app/jobs/`, `app/helpers/`, `app/models/`, `app/controllers/`, `app/views/`, or `app/` (pointing at `config/master.key`) would have leaked secret contents through tool output.
+Pre-release audit of **every** `Dir.glob` call site across the 38 tools. The file-read hardening (realpath, containment and sensitive-file checks) was enforced on caller-supplied paths, but glob-sourced paths were reading file content without the same hardening. A symlink pre-planted inside `app/services/`, `app/jobs/`, `app/helpers/`, `app/models/`, `app/controllers/`, `app/views/`, or `app/` (pointing at `config/master.key`) would have leaked secret contents through tool output.
 
 - **`BaseTool.safe_glob_realpath` + `BaseTool.safe_glob`** added as shared helpers. Every glob-sourced file read now passes through this filter: realpath + separator-aware containment + `sensitive_file?` recheck on the realpath. Broken symlinks, sibling-directory bypasses, and sensitive-pattern matches return `nil` and are skipped.
 
@@ -11700,7 +11907,7 @@ Pre-release audit of **every** `Dir.glob` call site across the 38 tools. The 5-r
 
 - **14 new regression specs** covering every newly-hardened tool with a symlink-to-master.key PoC + 5 edge cases for the `safe_glob_realpath` helper (sibling bypass, broken symlinks, sensitive realpath, separator awareness, in-tree passthrough).
 
-### Fixed - Security Hardening (Round 2)
+#### Round 2
 
 Eleven additional vulnerabilities and defense-in-depth gaps found by multi-round adversarial code review. All discovered post-v5.8.1 - **users on 5.8.x should upgrade**.
 
@@ -11726,13 +11933,69 @@ Eleven additional vulnerabilities and defense-in-depth gaps found by multi-round
 
 - **`get_concern` `list_concerns` symlink escape.** `Dir.glob` results passed to `SafeFile.read` with no realpath containment or sensitive recheck. **Fix:** per-file 5-rule pattern.
 
+### Fixed
+
+#### Cursor chat agent didn't detect rules
+
+Real user report during release QA: the Cursor IDE's chat agent didn't pick up rules written only as `.cursor/rules/*.mdc`, even when the rule declared `alwaysApply: true`. Cursor has **two** rule systems and the chat-agent composition path still consults the legacy `.cursorrules` file in many current builds.
+
+`CursorRulesSerializer` now writes **both**: `.cursor/rules/*.mdc` (newer format with frontmatter / glob scoping / agent-requested triggers) AND a plain-text `.cursorrules` at the project root (legacy fallback, parsed verbatim by every Cursor build). Newer clients read the mdc files; older / chat-mode clients read `.cursorrules`. No behavior change for users who already relied on the mdc format.
+
+The `.cursorrules` content goes through the **same** `CompactSerializerHelper#render_compact_rules` pipeline as `CLAUDE.md`, so both files convey identical project context - header, stack overview, key models, gems, architecture, commands, rules, and the MCP tool guide. Drift between the two files is no longer possible short of a manual divergence (regression spec enforces parity).
+
+`.cursorrules` is **wrapped in `<!-- BEGIN/END rails-ai-context -->` markers** via the new `SectionMarkerWriter` module - same convention as `CLAUDE.md`, `AGENTS.md`, and `.github/copilot-instructions.md`. Pre-existing user content above or below the marker block survives every `rails ai:context` regeneration. Three regression specs cover the three branches: no-file → write markers; existing-without-markers → prepend gem block; existing-with-markers → replace only the gem block.
+
+`FORMAT_PATHS[:cursor]` in the install generator now includes `.cursorrules` so re-install cleanup covers both files when a user removes Cursor from their selection. Regression specs added in `cursor_rules_serializer_spec.rb` and `in_gemfile_install_spec.rb` (e2e) verify both files are produced and the legacy file is plain text without frontmatter.
+
+#### Round 3 follow-ups (post-quad-agent review)
+
+- **`safe_glob_realpath` rescue widened.** Previously rescued only `Errno::ENOENT` and `Errno::EACCES`. Circular symlink chains (think `node_modules/@scope/*` cycles or developer-crafted loops) raise `Errno::ELOOP`; path components exceeding `NAME_MAX` raise `Errno::ENAMETOOLONG`. Both now rescued - return `nil` to skip the entry - preserving the invariant that every introspector wraps errors.
+
+- **Install generator `CONFIG_SECTIONS` gained 3 sections.** Several user-facing config options existed in `Configuration::YAML_KEYS` but had no commented-out template line in the generated `config/initializers/rails_ai_context.rb`. Added "Database Query Tool" (`query_timeout`, `query_row_limit`, `query_redacted_columns`, `allow_query_in_production`), "Log Reading" (`log_lines`), and "Hydration" (`hydration_enabled`, `hydration_max_hints`) sections so in-Gemfile installs surface every supported knob.
+
+### Added
+
+- **`preset` command** - composite multi-tool workflows from CLI and rake. `rails ai:preset[architecture]` runs `analyze_feature` + `dependency_graph` + `performance_check` in one call. Also: `debugging` (logs + review + validate) and `migration` (schema + migration_advisor + validate). Available via both `rails-ai-context preset architecture` and `rails 'ai:preset[architecture]'`.
+
+- **`facts` command** - concise schema facts summary. `rails ai:facts` / `rails-ai-context facts` prints tables with column/index/FK counts, model associations, key dependencies, and architecture patterns. Single command replaces 3+ MCP tool calls for quick context loading.
+
+- **Validation pre-commit hook** - optional during `rails generate rails_ai_context:install`. Prompts to install a `.git/hooks/pre-commit` hook that runs `rails ai:tool[validate]` on staged `.rb` and `.erb` files. Catches hallucinated columns and schema drift before commit. Respects existing hooks and `--no-verify`.
+
+#### E2E harness (`spec/e2e/`)
+
+Real `rails new` → install → exercise → teardown against a fresh Rails application in a tmpdir. Covers the three install paths (in-Gemfile, standalone, zero-config), every CLI tool, the install generator, all 5 AI-client config files, and the MCP JSON-RPC protocol over both stdio and HTTP transports. Excluded from the default `rspec` run - opt-in via `E2E=1` or the new rake tasks.
+
+- **`spec/e2e/in_gemfile_install_spec.rb`** - Path A (Gemfile entry + `rails generate rails_ai_context:install`). Verifies generator idempotency, per-AI-client config file validity, every built-in tool callable via both `bin/rails ai:tool[name]` and `bundle exec rails-ai-context tool name`, plus the `version`/`doctor`/`inspect` subcommands.
+
+- **`spec/e2e/standalone_install_spec.rb`** - Path B (`gem install rails-ai-context` into an isolated GEM_HOME, no Gemfile entry, then `rails-ai-context init`). Verifies the Bundler-stripped `$LOAD_PATH` restoration logic actually works on a real app.
+
+- **`spec/e2e/zero_config_install_spec.rb`** - Path C (gem install, no init, no generator). Verifies the CLI works from pure defaults against any Rails app without any project-side setup.
+
+- **`spec/e2e/mcp_stdio_protocol_spec.rb`** - spawns `rails-ai-context serve` as a subprocess and walks the full JSON-RPC 2.0 handshake: `initialize` → `notifications/initialized` → `tools/list` → `tools/call`. Verifies every registered built-in tool is advertised in `tools/list` with a rails_-prefixed name, description, and inputSchema.
+
+- **`spec/e2e/mcp_http_protocol_spec.rb`** - spawns `rails-ai-context serve --transport http` on a random free port and sends `Net::HTTP` POST requests with JSON-RPC payloads. Verifies the HTTP transport returns the same tool registry and tool-call responses as stdio. Handles the Streamable HTTP requirements: `Accept: application/json, text/event-stream` header + `Mcp-Session-Id` round-trip from initialize.
+
+- **`spec/e2e/empty_app_spec.rb`** - every built-in tool must handle a Rails app with no scaffolds, no models, no custom routes. Catches "tool crashes when introspecting an empty greenfield app" - the moment a developer is most likely to install rails-ai-context.
+
+- **`spec/e2e/tool_edge_cases_spec.rb`** - malformed CLI inputs: unknown tool name, unknown parameter, missing required parameter, oversized string (10 KB), invalid enum value, fuzzy-match recovery, nonexistent target. Each case must produce structured user-facing errors, never an unhandled exception or signal.
+
+- **`spec/e2e/concurrent_mcp_spec.rb`** - two parallel `rails-ai-context serve` subprocesses against the same Rails app. Verifies independent initialize responses, identical tool registries, and that simultaneous `tools/call` invocations don't cross-talk (response id matches request id per client).
+
+- **`spec/e2e/postgres_install_spec.rb`** - Postgres adapter coverage for the `rails_query` tool's adapter-specific code paths: `SET TRANSACTION READ ONLY`, `BLOCKED_FUNCTIONS` regex against `pg_read_file`, `dblink`, `COPY ... PROGRAM`, and DDL rejection. Skipped locally unless `TEST_POSTGRES=1`; runs unconditionally in CI which spins up a Postgres 16 service container.
+
+- **`spec/e2e/massive_app_spec.rb`** - 1500-model stress test. Programmatically generates a single migration with 1500 `create_table` statements and 1500 corresponding `ApplicationRecord` subclass files (rails-g-scaffold × 1500 would take 30+ min; direct file writes take seconds). Runs representative tools (`schema`, `model_details`, `routes`, `context`, `onboard`, `analyze_feature`, `get_turbo_map`, `get_env`) against the massive fixture and asserts: no signal, exit < 2, stdout non-empty, response size < 2 MB (tools must truncate - uncapped output overwhelms AI client context). Also verifies `rails_get_schema --table thing_0750s` finds a table in the middle of the range, proving schema introspection walks beyond the first page.
+
+Rake tasks: `bundle exec rake e2e` (full), `rake e2e:in_gemfile`, `rake e2e:standalone`, `rake e2e:zero_config`, `rake e2e:mcp`.
+
+CI: `.github/workflows/e2e.yml` runs on push to main + workflow_dispatch (separate from `ci.yml` so the 30-min job doesn't fail-stop the per-commit matrix). Matrix covers Ruby 3.3 + 3.4 across Rails 7.1, 7.2, 8.0, 8.1, and includes a Postgres 16 service container so the SQL-query and adapter-specific code paths are exercised on every push.
+
 ### Changed
 
 - All documentation examples, tool descriptions, code comments, and test fixtures now use generic Rails terminology (`PostsController`, `publishable?`, `posts/index.html.erb`) instead of app-specific references. Affects README, GUIDE, CLI, RECIPES docs, tool_guide_helper serializer, 6 MCP tool description strings, CHANGELOG, demo scripts, and 3 spec files.
 
 ## [5.8.1] - 2026-04-15
 
-### Fixed - Security Hardening
+### Security
 
 Four exploitable vulnerabilities across `rails_query`, the VFS URI dispatcher, and the instrumentation bridge, plus six defense-in-depth hardening issues. All discovered by security and deep code-review passes conducted during v5.8.1 pre-release verification. None were known at the v5.8.0 release - **users should upgrade immediately**.
 
@@ -11756,11 +12019,15 @@ Four exploitable vulnerabilities across `rails_query`, the VFS URI dispatcher, a
 
 - **`analyze_feature` caps per-directory file scans at 500 files.** `discover_services`, `discover_jobs`, and `discover_views` previously ran unbounded `Dir.glob` + `SafeFile.read` on every match, which on large monorepos could read thousands of files per call. Matches the existing cap used by `discover_tests`. Tool output notes when the cap was hit so the AI agent knows to narrow its feature keyword.
 
-### Added - Configuration
+### Added
 
-- **`config.instrumentation_include_arguments`** (default `false`) - controls whether raw tool arguments are forwarded to `ActiveSupport::Notifications` subscribers. See the Security Hardening note above for the opt-in risk.
+#### Configuration
 
-### Performance - Hot-Path Optimization
+- **`config.instrumentation_include_arguments`** (default `false`) - controls whether raw tool arguments are forwarded to `ActiveSupport::Notifications` subscribers. See the Security section above for the opt-in risk.
+
+### Changed
+
+#### Performance - Hot-Path Optimization
 
 - **`cached_context` TTL short-circuit.** The hot path of every tool call ran `Fingerprinter.changed?` on every hit, which walks every `*.{rb,rake,js,ts,erb,haml,slim,yml}` file in `WATCHED_DIRS` plus (for path:-installed users) every file in the gem's own lib/ tree - doing an `mtime` stat per file. Measured at ~12ms per call in dev-mode path installs, ~0.5ms in production. Since LiveReload fires `reset_all_caches!` on actual file-change events, stale-cache risk during a short TTL window is already covered. **Fix:** skip the fingerprint check entirely when within the TTL window. When TTL expires, re-fingerprint; if unchanged, bump the timestamp and reuse the cached context (avoiding a 31-introspector re-run).
 
@@ -11768,15 +12035,21 @@ Four exploitable vulnerabilities across `rails_query`, the VFS URI dispatcher, a
 
 - **Measured result:** `cached_context` hot-path benchmark dropped from **11.77ms to 0.199ms** per call - a **~59x speedup** on dev-mode path installs. In-Gemfile / production users see a smaller but still meaningful improvement (0.77ms → 0.199ms).
 
-### Fixed - schema.rb empty-file wrinkle
-
-- `SchemaIntrospector#static_schema_parse` returned `{ error: "No db/schema.rb, db/structure.sql, or migrations found" }` when `db/schema.rb` existed but contained zero `create_table` calls (common on freshly-created Rails apps between `db:create` and the first migration). Now returns `{ total_tables: 0, tables: {}, note: "Schema file exists but is empty - no migrations have been run yet..." }`.
-
-### Changed - CI release matrix synced to PR matrix
+#### CI release matrix synced to PR matrix
 
 - `.github/workflows/release.yml` test matrix was still on the old Ruby `3.2/3.3/3.4` × Rails `7.1/7.2/8.0` grid even though `ci.yml` was expanded to cover Ruby 4.0 and Rails 8.1 in v5.8.0. Now synced - release-time testing matches PR-time testing across all 12 combos, including the #69 reporter's environment (Ruby 4.0.2 + Rails 8.1.3).
 
-### Fixed - Pre-release review pass (rounds 2–3)
+#### Test coverage
+
+- **2004 examples, 0 failures** (was 1928 in v5.8.0, +76 new regression tests across the security + hardening + empty-schema + VFS + instrumentation + review-pass fixes).
+
+### Fixed
+
+#### schema.rb empty-file wrinkle
+
+- `SchemaIntrospector#static_schema_parse` returned `{ error: "No db/schema.rb, db/structure.sql, or migrations found" }` when `db/schema.rb` existed but contained zero `create_table` calls (common on freshly-created Rails apps between `db:create` and the first migration). Now returns `{ total_tables: 0, tables: {}, note: "Schema file exists but is empty - no migrations have been run yet..." }`.
+
+#### Pre-release review pass (rounds 2 and 3)
 
 Five additional issues found during multi-round cold-eyes security and correctness review after the initial hardening pass.
 
@@ -11790,13 +12063,11 @@ Five additional issues found during multi-round cold-eyes security and correctne
 
 - **`rails_query` `LOAD DATA INFILE` not explicitly blocked.** Added `LOAD\s+DATA` to `BLOCKED_FUNCTIONS`. Belt-and-suspenders: `ALLOWED_PREFIX` already blocks it at statement level, but the explicit entry makes intent self-documenting. Two specs added (`LOAD DATA INFILE` and `LOAD DATA LOCAL INFILE`).
 
-### Test coverage
-
-- **2004 examples, 0 failures** (was 1928 in v5.8.0, +76 new regression tests across the security + hardening + empty-schema + VFS + instrumentation + review-pass fixes).
-
 ## [5.8.0] - 2026-04-14
 
-### Added - Modern Rails Coverage Pass
+### Added
+
+#### Modern Rails Coverage Pass
 
 Five targeted gaps in modern Rails introspection, identified by an audit of the introspectors against current Rails 7/8 patterns. Net result: the gem now surfaces what AI agents need to know about Rails 8 built-in auth, Solid Errors, async query usage, strong_migrations safety, and Action Cable channel detail.
 
@@ -11806,16 +12077,24 @@ Five targeted gaps in modern Rails introspection, identified by an audit of the 
 - **Strong Migrations integration.** `migration_advisor` now emits a `## Strong Migrations Warnings` section when the `strong_migrations` gem is in `Gemfile.lock`. Catalog covers the most common breaking-change patterns: `remove_column` (needs `safety_assured` + `ignored_columns` first), `rename_column` (unsafe under load, two-step pattern), `change_column` type change (table rewrite), `add_index` without `algorithm: :concurrently` (Postgres write lock), `add_foreign_key` without `validate: false` (lock validation), and `add_column` with `null: false` but no default (table rewrite). Each warning includes the safer pattern. Fires only when the gem is detected - zero noise for projects that don't use it.
 - **Action Cable channel detail.** `job_introspector#extract_channels` was returning `{ name, stream_methods }` only. Enriched to also extract `identified_by` attributes, `stream_from`/`stream_for` targets, `periodically` timers with their full intervals (including lambdas like `every: -> { current_user.interval }`), RPC action methods (excluding subscribed/unsubscribed/stream_*), and the source file path. **`get_job_pattern` now renders an "Action Cable Channels" section with all of these fields**, so AI agents calling the tool actually see the data instead of just the channel name. Also added `eager_load_channels!` to `JobIntrospector` so the channel set is populated in development mode (where `config.eager_load = false` and `ActionCable::Channel::Base.descendants` is otherwise empty until a client subscribes).
 
-### Changed - CI matrix expanded to cover Ruby 4.0 + Rails 8.1
+#### Framework Association Noise Filter
+
+- **`excluded_association_names` config option** - filters framework-generated associations (ActiveStorage, ActionText, ActionMailbox, Noticed) from model introspection output. 7 association names excluded by default. Configurable via initializer (`config.excluded_association_names += %w[...]`) or YAML. Closes #57.
+
+### Changed
+
+#### CI matrix expanded to cover Ruby 4.0 + Rails 8.1
 
 - Added Ruby `4.0` and Rails `8.1` to the GitHub Actions test matrix. Net jobs: 12 (was 8). Excludes the unsupported combinations: Ruby 3.2 × Rails 8.x (Rails 8 needs 3.3+) and Ruby 4.0 × Rails 7.x (Rails 7 has no Ruby 4 support). Verified locally that the full spec suite passes on Ruby 4.0.2 + Rails 8.1.3 (the environment in #69) - 1925 examples, 0 failures, rubocop clean across all 282 source files.
 
-### Fixed - Standalone Install Path Crashed Inside Bundler-Backed Rails Apps
+### Fixed
+
+#### Standalone Install Path Crashed Inside Bundler-Backed Rails Apps
 
 - **`rails-ai-context` installed via `gem install` (standalone path) crashed on every tool call** when run inside a Rails app that has its own `Gemfile`. Root cause: `boot_rails!` in `exe/rails-ai-context` calls `require config/environment.rb` which runs `Bundler.setup`, which strips `Gem.loaded_specs` to only the app's Gemfile-resolved gems. The MCP SDK reads `Gem.loaded_specs["json-schema"].full_gem_path` at tool-call time (`mcp/tool/schema.rb:45`) - but `json-schema` is a transitive dep of `mcp`, not in the app's Gemfile, so the lookup nils and crashes with `NoMethodError: undefined method 'full_gem_path' for nil`.
 - **Fix:** added `restore_standalone_gem_specs` to `exe/rails-ai-context` which re-registers `mcp`, `json-schema`, and a couple of their transitive deps in `Gem.loaded_specs` after `Bundler.setup` runs. No-op in in-Gemfile mode (the specs are already registered). This was a pre-existing bug that was discovered during v5.8.0 pre-release E2E verification - affected v5.4.0 onward.
 
-### Fixed - MCP Tool Responses Rejected by Strict Clients (#69)
+#### MCP Tool Responses Rejected by Strict Clients (#69)
 
 - **Removed default `output_schema` from all 38 tools.** Since v5.4.0, `BaseTool.inherited` automatically assigned a `DEFAULT_OUTPUT_SCHEMA` to every tool. The schema described the response wire envelope (`{content: [...]}`) rather than app-level structured data, and tools never returned matching `structured_content`. Per MCP spec, when a tool declares `outputSchema`, it MUST return `structuredContent` matching it. Strict MCP clients (e.g. Copilot CLI) reject responses that don't, with `MCP error -32600: Tool ... has an output schema but did not return structured content`. Lenient clients (Claude Code, Cursor) silently ignored the missing field, which is why the bug went unnoticed since v5.4.0.
 - **Why this happened.** The MCP Ruby SDK does not enforce `output_schema` server-side (no `validate_result` call in `MCP::Server`), so the test suite passed end-to-end. Validation happens client-side, and only strict clients caught it. Reported by @pardeyke.
@@ -11823,13 +12102,11 @@ Five targeted gaps in modern Rails introspection, identified by an audit of the 
 - **Regression spec added.** `spec/lib/rails_ai_context/tools_spec.rb` now asserts (a) no tool advertises a default `outputSchema`, and (b) any tool that *does* declare one must also have `structured_content:` in its source - preventing the v5.4.0 misuse from sneaking back in.
 - **Future enhancement.** Per-tool structured output (returning parseable JSON alongside the Markdown text via `structured_content:`) is a future feature for tools where it adds value (`get_schema`, `get_routes`, etc.). Out of scope for this patch.
 
-### Added - Framework Association Noise Filter
-
-- **`excluded_association_names` config option** - filters framework-generated associations (ActiveStorage, ActionText, ActionMailbox, Noticed) from model introspection output. 7 association names excluded by default. Configurable via initializer (`config.excluded_association_names += %w[...]`) or YAML. Closes #57.
-
 ## [5.7.1] - 2026-04-09
 
-### Changed - SLOP Cleanup
+### Changed
+
+#### SLOP Cleanup
 
 Internal code quality improvements - no API changes, no new features.
 
@@ -11842,16 +12119,20 @@ Internal code quality improvements - no API changes, no new features.
 
 ## [5.7.0] - 2026-04-09
 
-### Quickstart - Two commands. Problem gone.
+### Changed
+
+#### Quickstart - Two commands. Problem gone.
 
 ```bash
 gem "rails-ai-context", group: :development
 rails generate rails_ai_context:install
 ```
 
-### Fixed - Bug Fixes from Codebase Audit
+### Fixed
 
-6 bug fixes discovered via automated codebase audit (bug-finder, code-reviewer, doc-consistency-checker agents).
+#### Bug Fixes from Codebase Audit
+
+7 bug fixes discovered via automated codebase audit (bug-finder, code-reviewer, doc-consistency-checker agents).
 
 - **AnalyzeFeature service/mailer method extraction** (HIGH) - `\A` (start-of-string) anchor in `scan` regex replaced with `^` (start-of-line). Services and mailers now correctly list all methods instead of always returning empty arrays.
 
@@ -11869,7 +12150,9 @@ rails generate rails_ai_context:install
 
 ## [5.6.0] - 2026-04-09
 
-### Added - Auto-Registration, TestHelper & Bug Fixes
+### Added
+
+#### Auto-Registration, TestHelper & Bug Fixes
 
 Developer experience improvements inspired by action_mcp patterns, plus 5 security/correctness bug fixes.
 
@@ -11895,7 +12178,9 @@ Developer experience improvements inspired by action_mcp patterns, plus 5 securi
 
 ## [5.5.0] - 2026-04-08
 
-### Added - Universal MCP Auto-Discovery & Per-Tool Context Optimization (#51-#56)
+### Added
+
+#### Universal MCP Auto-Discovery & Per-Tool Context Optimization (#51-#56)
 
 Every AI tool now gets its own MCP config file - auto-detected on project open. No manual setup needed for any supported tool.
 
@@ -11919,7 +12204,9 @@ Every AI tool now gets its own MCP config file - auto-detected on project open. 
 
 ## [5.4.0] - 2026-04-08
 
-### Added - Phase 3: Dynamic VFS & Live Resource Architecture (Ground Truth Engine Blueprint #39)
+### Added
+
+#### Phase 3: Dynamic VFS & Live Resource Architecture (Ground Truth Engine Blueprint #39)
 
 Live Virtual File System replaces static resource handling. Every MCP resource is introspected fresh on every request - zero stale data.
 
@@ -11945,7 +12232,9 @@ Live Virtual File System replaces static resource handling. Every MCP resource i
 
 ## [5.3.0] - 2026-04-07
 
-### Added - Phase 2: Cross-Tool Semantic Hydration (Ground Truth Engine Blueprint #38)
+### Added
+
+#### Phase 2: Cross-Tool Semantic Hydration (Ground Truth Engine Blueprint #38)
 
 Controller and view tools now automatically inject schema hints for referenced models, eliminating the need for follow-up tool calls.
 
@@ -11974,7 +12263,9 @@ Controller and view tools now automatically inject schema hints for referenced m
 
 ## [5.2.0] - 2026-04-07
 
-### Added - Phase 1: Prism AST Foundation (Ground Truth Engine Blueprint #36)
+### Added
+
+#### Phase 1: Prism AST Foundation (Ground Truth Engine Blueprint #36)
 
 System-wide AST migration replacing all regex-based Ruby source parsing with Prism AST visitors. This is the foundation layer for the Ground Truth Engine transformation (#37).
 
@@ -11995,20 +12286,20 @@ System-wide AST migration replacing all regex-based Ruby source parsing with Pri
 
 - **73 new specs** covering AstCache, SourceIntrospector integration, and all 7 listener classes with edge cases (multi-line associations, legacy enums, visibility tracking, parameter extraction).
 
+#### Why
+
+Regex-based Ruby source parsing was the #3 critical finding in the architecture audit: it breaks on heredocs, multi-line DSL calls, `class << self` blocks, and metaprogrammed constructs. Prism AST provides 100% syntax-level accuracy. The single-pass Dispatcher pattern means parsing a 500-line model file runs all 7 listeners in one tree walk - no repeated I/O or re-parsing. The confidence tagging gives AI agents explicit signal about what data is ground truth vs. what requires runtime verification.
+
 ### Changed
 
 - **ModelIntrospector** rewritten to use AST-based source parsing via `SourceIntrospector` instead of regex. Reflection-based extraction (associations via AR, validations via AR, enums via AR) preserved where it provides runtime accuracy. All `source.scan(...)`, `source.each_line`, and `line.match?(...)` patterns in model introspection eliminated.
 
 - **Install generator** now wraps `config/initializers/rails_ai_context.rb` in `if defined?(RailsAiContext)` so apps with the gem in `group :development` only don't crash in test/production. Re-install upgrades existing unguarded initializers and preserves indentation. All README and GUIDE initializer examples updated to the guarded form (#35).
 
-### Dependencies
+#### Dependencies
 
 - Added `prism >= 0.28` (stdlib in Ruby 3.3+, gem for 3.2)
 - Added `concurrent-ruby >= 1.2` (thread-safe AST cache; already transitive via Rails)
-
-### Why
-
-Regex-based Ruby source parsing was the #3 critical finding in the architecture audit: it breaks on heredocs, multi-line DSL calls, `class << self` blocks, and metaprogrammed constructs. Prism AST provides 100% syntax-level accuracy. The single-pass Dispatcher pattern means parsing a 500-line model file runs all 7 listeners in one tree walk - no repeated I/O or re-parsing. The confidence tagging gives AI agents explicit signal about what data is ground truth vs. what requires runtime verification.
 
 ## [5.1.0] - 2026-04-06
 
@@ -12025,7 +12316,13 @@ Accuracy fixes across 8 introspectors, eliminating false positives and capturing
 - **RouteIntrospector** - `call` method could raise if `Rails.application.routes` was not yet loaded or a sub-method failed mid-extraction. Added a top-level rescue that returns `{ error: msg }`, matching the error contract used by every other introspector.
 - **SeedsIntrospector** - `has_ordering` regex (`load.*order|require.*order|seeds.*\d+`) matched unrelated code like `require 'order'` or `seeds 001` in comments. Tightened to match actual ordering patterns: `Dir[...*.rb].sort`, `load "seeds/NN_foo.rb"`, `require_relative "seeds/NN_foo"`.
 
-### Performance
+#### Why
+
+Introspector output feeds every MCP tool response, every context file, and every rule file this gem generates. Silent inaccuracies (false-positive pagination detection, missed locale files, phantom duplicate indexes) compound: AI assistants make decisions based on this data, and incorrect data produces incorrect code suggestions. These fixes tighten the accuracy floor without changing any public interface.
+
+### Changed
+
+#### Performance
 
 - **ConventionIntrospector** - `gem_present?` was reading `Gemfile.lock` from disk 15 times per introspection pass (once per notable gem check). Memoized into a single read: **-93% I/O** (15 reads → 1 read). ~60% faster on typical apps.
 - **ComponentIntrospector** - `build_summary` called `extract_components` again after `call` already computed it, doubling the filesystem walk and component parsing work. Now passes the result through: **-50% work**. ~50% faster.
@@ -12033,13 +12330,11 @@ Accuracy fixes across 8 introspectors, eliminating false positives and capturing
 - **ActiveStorageIntrospector** - `uses_direct_uploads?` globbed `**/*` across `app/views` + `app/javascript`, reading every binary, image, font, and asset in those trees. Scoped to 9 relevant extensions (`erb,haml,slim,js,ts,jsx,tsx,mjs,rb`), avoiding wasteful I/O on irrelevant files.
 - **Total**: ~14% cumulative speedup across all 12 modified introspectors on a medium-sized Rails app (23.66ms → 20.33ms).
 
-### Why
-
-Introspector output feeds every MCP tool response, every context file, and every rule file this gem generates. Silent inaccuracies (false-positive pagination detection, missed locale files, phantom duplicate indexes) compound: AI assistants make decisions based on this data, and incorrect data produces incorrect code suggestions. These fixes tighten the accuracy floor without changing any public interface.
-
 ## [5.0.0] - 2026-04-05
 
-### Removed (BREAKING)
+### Removed
+
+#### BREAKING
 
 This release removes the Design & Styling surface and the Accessibility rule surface. When AI assistants consumed pre-digested design/styling context (color palettes, Tailwind class strings, canonical HTML/ERB snippets), they produced poor UI/UX output by blindly copying class strings instead of understanding visual hierarchy. The accessibility surface was asymmetric (Claude-only static rule file, no live MCP tool) and provided generic best-practice rules that didn't earn their keep.
 
@@ -12063,7 +12358,7 @@ This release removes the Design & Styling surface and the Accessibility rule sur
 - `.github/instructions/rails-ui-patterns.instructions.md`
 - `.claude/rules/rails-accessibility.md`
 
-### Migration notes
+#### Migration notes
 
 - **Legacy files are NOT auto-deleted.** On first run after upgrade (via `rake ai:context`, `rails-ai-context context`, install generator, or watcher), the gem detects stale `rails-ui-patterns.*` and `rails-accessibility.md` files and prompts interactively in TTY sessions, or warns (non-destructive) in non-TTY sessions. Answer `y` to remove, or delete the files manually.
 - **If you depended on `rails_get_design_system`**, replace with `rails_get_component_catalog` (component-based) or read view files directly with `rails_read_file` / `rails_search_code`.
@@ -12071,7 +12366,7 @@ This release removes the Design & Styling surface and the Accessibility rule sur
 - **If you depended on `ctx[:accessibility]`** (custom tools / serializers), that key is gone. Use standard a11y linters (axe-core, lighthouse) in your test suite instead.
 - **The "Build or modify a view" workflow** in tool guides now starts with `rails_get_component_catalog` instead of `rails_get_design_system`.
 
-### Why
+#### Why
 
 AI assistants that consume pre-digested summaries produce worse output than AI that reads actual source files. For design systems, class-string copying defeats the mental model required for cohesive visual hierarchy. For accessibility, generic rules ("add alt text") are universal knowledge that AI already has - the static counts didn't add actionable context, and the asymmetric distribution (Claude-only rule file, no live tool) was incoherent with the gem's charter. The gem's charter is ground truth for Rails structure (schema, associations, routes, controllers) - design-system and accessibility summaries were adjacent to that charter and actively counterproductive or inert.
 
@@ -12097,7 +12392,24 @@ AI assistants that consume pre-digested summaries produce worse output than AI t
 - **Standalone CLI `full_gem_path` crash** - `Gem.loaded_specs.delete_if { |_, spec| !spec.default_gem? }` in the exe file cleared gem specs needed by MCP SDK at runtime (`json-schema` gem's `full_gem_path` returned nil). Added `!ENV["BUNDLE_BIN_PATH"]` guard so cleanup only runs in true standalone mode, not under `bundle exec`. This bug affected ALL `rails-ai-context tool` commands in standalone mode.
 
 ### Changed
-- Test count: 1621 RSpec examples + 222 integration tests across 3 apps
+- Test count: 1621 RSpec examples (down from 1658: duplicate and orphaned specs merged or removed) + 222 integration tests across 3 apps
+
+#### Refactored
+
+- **SLOP audit: ~640 lines removed** - cut superfluous abstractions, dead code, and duplicated patterns
+- **CompactSerializerHelper** - extracted shared logic from ClaudeSerializer and OpencodeSerializer, eliminating ~75% duplication
+- **StackOverviewHelper consolidation** - moved `project_root`, `detect_service_files`, `detect_job_files`, `detect_before_actions`, `scope_names`, `notable_gems_list`, `arch_labels_hash`, `pattern_labels_hash`, `write_rule_files` into shared module, replacing 30+ duplicate copies across 6 serializers
+- **Atomic file writes** - `write_rule_files` uses temp file + rename for crash-safe context file generation
+- **ConventionDetector → ConventionIntrospector** - renamed for naming consistency with all 33 other introspectors
+- **MarkdownEscape inlined** - single-use module inlined into MarkdownSerializer as private method
+- **RulesSerializer deleted** - dead code never called by ContextFileSerializer
+- **BaseTool cleanup** - removed dead `auto_compress`, `app_size`, `session_queried?` methods
+- **IntrospectionError deleted** - exception class never raised anywhere
+- **mobile_paths config removed** - config option never read by any introspector, tool, or serializer
+- **server_version** - changed from attr_accessor to method delegating to `VERSION` constant
+- **Configuration constants** - extracted `DEFAULT_EXCLUDED_FILTERS`, `DEFAULT_EXCLUDED_MIDDLEWARE`, `DEFAULT_EXCLUDED_CONCERNS` as frozen constants
+- **Detail spec consolidation** - merged 5 detail spec files into their base spec counterparts
+- **Orphaned spec cleanup** - removed `gem_introspector_spec.rb` duplicate (canonical spec already exists under introspectors/)
 
 ## [4.5.2] - 2026-04-04
 
@@ -12124,24 +12436,8 @@ AI assistants that consume pre-digested summaries produce worse output than AI t
 - **CLI error messages** - Clean error messages for all CLI error paths
 - **Rake/init parity** - `rake ai:context` and `init` command now match generator output
 
-### Refactored
-- **SLOP audit: ~640 lines removed** - cut superfluous abstractions, dead code, and duplicated patterns
-- **CompactSerializerHelper** - extracted shared logic from ClaudeSerializer and OpencodeSerializer, eliminating ~75% duplication
-- **StackOverviewHelper consolidation** - moved `project_root`, `detect_service_files`, `detect_job_files`, `detect_before_actions`, `scope_names`, `notable_gems_list`, `arch_labels_hash`, `pattern_labels_hash`, `write_rule_files` into shared module, replacing 30+ duplicate copies across 6 serializers
-- **Atomic file writes** - `write_rule_files` uses temp file + rename for crash-safe context file generation
-- **ConventionDetector → ConventionIntrospector** - renamed for naming consistency with all 33 other introspectors
-- **MarkdownEscape inlined** - single-use module inlined into MarkdownSerializer as private method
-- **RulesSerializer deleted** - dead code never called by ContextFileSerializer
-- **BaseTool cleanup** - removed dead `auto_compress`, `app_size`, `session_queried?` methods
-- **IntrospectionError deleted** - exception class never raised anywhere
-- **mobile_paths config removed** - config option never read by any introspector, tool, or serializer
-- **server_version** - changed from attr_accessor to method delegating to `VERSION` constant
-- **Configuration constants** - extracted `DEFAULT_EXCLUDED_FILTERS`, `DEFAULT_EXCLUDED_MIDDLEWARE`, `DEFAULT_EXCLUDED_CONCERNS` as frozen constants
-- **Detail spec consolidation** - merged 5 detail spec files into their base spec counterparts
-- **Orphaned spec cleanup** - removed `gem_introspector_spec.rb` duplicate (canonical spec already exists under introspectors/)
-
 ### Changed
-- Test count: 1621 examples (consolidated from 1658 - no coverage lost, only duplicate/orphaned specs removed)
+- Test count: 1658 examples
 
 ## [4.4.0] - 2026-04-03
 
@@ -12524,7 +12820,7 @@ AI assistants that consume pre-digested summaries produce worse output than AI t
 - **Phase 1 improvements** - scope definitions include lambda body, controller actions show instance variables + private methods called inline, Stimulus shows HTML data-attributes + reverse view lookup.
 - **3 new validation rules** - instance variable consistency (view uses @foo but controller never sets it), Turbo Stream channel matching (broadcast without subscriber), respond_to template existence.
 - **`rails_security_scan` tool** - Brakeman static security analysis via MCP. Detects SQL injection, XSS, mass assignment, and more. Optional dependency - returns install instructions if Brakeman isn't present. Supports file filtering, confidence levels (high/medium/weak), specific check selection, and three detail levels (summary/standard/full).
-- **`config.skip_tools`** - users can now exclude specific built-in tools: `config.skip_tools = %w[rails_security_scan]`. Defaults to empty (all 39 tools active).
+- **`config.skip_tools`** - users can now exclude specific built-in tools: `config.skip_tools = %w[rails_security_scan]`. Defaults to empty (every built-in tool active).
 - **Schema index hints** - `get_schema` standard detail now shows `[indexed]`/`[unique]` on columns, saving a round-trip to full detail.
 - **Enum backing types** - `get_model_details` now shows integer vs string backing: `status: pending(0), active(1) [integer]`.
 - **Search context lines default 2** - `search_code` now returns 2 lines of context by default (was 0). Eliminates follow-up calls for context.
@@ -12572,23 +12868,23 @@ AI assistants that consume pre-digested summaries produce worse output than AI t
 
 ### Added
 
-- **Full-stack `analyze_feature` tool** - now discovers services (AF1), jobs with queue/retry config (AF2), views with partial/Stimulus refs (AF3), Stimulus controllers with targets/values/actions (AF4), test files with counts (AF5), related models via associations (AF6), concern tracing (AF12), callback chains (AF13), channels (AF10), mailers (AF11), and environment variable dependencies (AF9). One call returns the complete feature picture.
-- **Modal pattern extraction** (DS1) - detects overlay (`fixed inset-0 bg-black/50`) and modal card patterns
-- **List item pattern extraction** (DS5) - detects repeating card/item patterns from views
-- **Shared partials with descriptions** (DS7) - scans `app/views/shared/` and infers purpose (flash, navbar, status badge, loading, modal, etc.)
-- **"When to use what" decision guide** (DS8) - explicit rules: primary button for CTAs, danger for destructive, when to use shared partials
-- **Bootstrap component extraction** (DS13-DS15) - detects `btn-primary`, `card`, `modal`, `form-control`, `badge`, `alert`, `nav` patterns from Bootstrap apps
-- **Tailwind `@apply` directive parsing** (DS16) - extracts named component classes from CSS `@apply` rules
-- **DaisyUI/Flowbite/Headless UI detection** (DS17) - reports Tailwind plugin libraries from package.json
-- **Animation/transition inventory** (DS19) - extracts `transition-*`, `duration-*`, `animate-*`, `ease-*` patterns
-- **Smarter JSONB strong params check** (V1) - only skips params matching JSON column names, validates the rest
-- **Route-action fix suggestions** (V2) - suggests "add `def action; end`" when route exists but action is missing
+- **Full-stack `analyze_feature` tool** - now discovers services, jobs with queue/retry config, views with partial/Stimulus refs, Stimulus controllers with targets/values/actions, test files with counts, related models via associations, concern tracing, callback chains, channels, mailers, and environment variable dependencies. One call returns the complete feature picture.
+- **Modal pattern extraction** - detects overlay (`fixed inset-0 bg-black/50`) and modal card patterns
+- **List item pattern extraction** - detects repeating card/item patterns from views
+- **Shared partials with descriptions** - scans `app/views/shared/` and infers purpose (flash, navbar, status badge, loading, modal, etc.)
+- **"When to use what" decision guide** - explicit rules: primary button for CTAs, danger for destructive, when to use shared partials
+- **Bootstrap component extraction** - detects `btn-primary`, `card`, `modal`, `form-control`, `badge`, `alert`, `nav` patterns from Bootstrap apps
+- **Tailwind `@apply` directive parsing** - extracts named component classes from CSS `@apply` rules
+- **DaisyUI/Flowbite/Headless UI detection** - reports Tailwind plugin libraries from package.json
+- **Animation/transition inventory** - extracts `transition-*`, `duration-*`, `animate-*`, `ease-*` patterns
+- **Smarter JSONB strong params check** - only skips params matching JSON column names, validates the rest
+- **Route-action fix suggestions** - suggests "add `def action; end`" when route exists but action is missing
 
 ### Fixed
 
-- **`self` filtered from class methods** (B2/MD1) - no longer appears in model class method lists
-- **Rules serializer methods cap raised to 20** (RS1) - uses introspector's pre-filtered methods directly instead of redundant re-filtering
-- **oklch token noise filtered** (DS21) - complex color values (oklch, calc, var) hidden from summary, only shown in `detail:"full"`
+- **`self` filtered from class methods** - no longer appears in model class method lists
+- **Rules serializer methods cap raised to 20** - uses introspector's pre-filtered methods directly instead of redundant re-filtering
+- **oklch token noise filtered** - complex color values (oklch, calc, var) hidden from summary, only shown in `detail:"full"`
 
 ## [1.2.1] - 2026-03-23
 
@@ -12668,7 +12964,9 @@ AI assistants that consume pre-digested summaries produce worse output than AI t
 
 ## [0.15.7] - 2026-03-22
 
-### Improved
+### Changed
+
+#### Improved
 
 - **Hybrid filter extraction** - controller filters now use reflection for complete names (handles inheritance + skips), with source parsing from the inheritance chain for only/except constraints.
 - **Callback source fallback** - when reflection returns nothing (e.g. CI), falls back to parsing callback declarations from model source files.
@@ -12923,7 +13221,9 @@ AI assistants that consume pre-digested summaries produce worse output than AI t
 - **JobIntrospector Proc queue fallback** - when a Proc-based `queue_name` raises during introspection, the queue now falls back to `"default"` instead of producing garbage like `"#<Proc:0x00007f...>"`. ([#4](https://github.com/crisnahine/rails-ai-context/issues/4))
 - **CLI `version` command crash** - `rails-ai-context version` crashed with `LoadError` due to wrong `require_relative` path (`../rails_ai_context/version` instead of `../lib/rails_ai_context/version`). ([#5](https://github.com/crisnahine/rails-ai-context/issues/5))
 
-### Documentation
+### Changed
+
+#### Documentation
 
 - **Standalone CLI documented** - the `rails-ai-context` executable (serve, context, inspect, watch, doctor, version) is now documented in README, GUIDE, and CLAUDE.md.
 

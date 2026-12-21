@@ -138,7 +138,7 @@ module RailsAiContext
       def enum_options(data, rails_version)
         keys = Listeners::EnumsListener::OPTIONS - %i[validate]
         # Rails 7.0's enum takes no instance_methods: and lets it pass unread.
-        keys.delete(:instance_methods) if rails_version && Gem::Version.new(rails_version) < Gem::Version.new("7.1")
+        keys.delete(:instance_methods) unless RailsVersion.at_least?(rails_version, "7.1")
         Array(data[:enums]).each_with_object({}) do |enum, opts|
           # Scopes and value methods are on unless an option turns them off; the rest are off unless given.
           entry = (enum[:options] || {}).slice(*keys).reject { |key, value| value.nil? || value == ENUM_ON_BY_DEFAULT.include?(key) }

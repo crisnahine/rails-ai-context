@@ -100,6 +100,7 @@ RSpec.describe "E2E: tool input edge cases", type: :e2e do
       result = @cli.cli_tool("view", [ "--controller", "NonExistentController" ])
       expect(result.status.signaled?).to be(false)
       expect(result.exit_status).to be < 2
+      expect(result.output).to include("No views for 'NonExistentController'"), result.to_s
     end
   end
 end

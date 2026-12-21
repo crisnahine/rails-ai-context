@@ -82,7 +82,7 @@ module RailsAiContext
       controller: { "spec" => %w[_spec.rb _controller_spec.rb], "test" => %w[_controller_test.rb] }
     }.freeze
     # These name files after a controller without testing it as one (spec/system/admin/x_spec.rb).
-    # ponytail: fixed directory list; read each file's class or `type:` if controller tests live here.
+    # shortcut: fixed directory list; read each file's class or `type:` if controller tests live here.
     NOT_CONTROLLER_TESTS = %w[system features views routing helpers mailers models jobs components integration].freeze
     MAX_LAYOUT_PROBES = 50
     # The folders rspec-rails and minitest file tests under by kind.
@@ -288,7 +288,11 @@ module RailsAiContext
       # The path a named route's helper builds, a segment standing for each argument.
       def helper_path(name, table)
         route = table.find { |entry| entry[:name].to_s == name && entry[:path] }
-        route && route[:path].gsub(/\([^()]*\)/, "").gsub(/[:*]\w+/, "1")
+        return unless route
+
+        bare = route[:path].to_s
+        bare = bare.gsub(/\([^()]*\)/, "") while bare.match?(/\([^()]*\)/)
+        bare.gsub(/[:*]\w+/, "1")
       end
 
       # A HEAD request goes to the GET route, and a route with no verb or `via: :all` answers any.
@@ -297,18 +301,32 @@ module RailsAiContext
         verbs.empty? || verbs.include?("ANY") || verbs.include?(sent) || (sent == "HEAD" && verbs.include?("GET"))
       end
 
-      # "/posts/:id(.:format)" as a pattern a sent path matches, its query and trailing slash aside.
+      # "/posts/:id" as a pattern a sent path matches, its query and trailing slash aside.
+      # An optional group may be sent or left out, as "/en/posts" is for "(/:locale)/posts"; a paren
+      # with no partner is matched as written. The table drops Rails' optional "(.:format)", so a path
+      # with no format segment of its own also takes one, as "/posts.json" for "/posts".
       def route_pattern(path)
-        bare = path.to_s
-        bare = bare.gsub(/\([^()]*\)/, "") while bare.match?(/\([^()]*\)/)
-        pieces = bare.split(%r{(/)}).map do |piece|
-          case piece
-          when /\A:\w+\z/ then "[^/]+"
-          when /\A\*\w+\z/ then ".+"
-          else Regexp.escape(piece)
+        tokens = path.to_s.chomp("/").scan(/[()]|[:*]\w+|[^():*]+|[:*]/)
+        open = []
+        closed = []
+        tokens.each_with_index do |token, index|
+          if token == "("
+            open << index
+          elsif token == ")" && open.any?
+            closed << open.pop << index
           end
         end
-        %r{\A#{pieces.join.chomp("/")}/?(?:[?#].*)?\z}
+        pieces = tokens.each_with_index.map do |token, index|
+          case token
+          when "(" then closed.include?(index) ? "(?:" : Regexp.escape(token)
+          when ")" then closed.include?(index) ? ")?" : Regexp.escape(token)
+          when /\A:\w+\z/ then "[^/]+"
+          when /\A\*\w+\z/ then ".+"
+          else Regexp.escape(token)
+          end
+        end
+        format = path.to_s.include?(":format") ? "" : "(?:\\.[^/.?]+)?"
+        %r{\A#{pieces.join}#{format}/?(?:[?#].*)?\z}
       end
 
       def sources

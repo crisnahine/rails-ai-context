@@ -49,12 +49,10 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
     end
 
     describe "frontend roots" do
-      it "reads sourceCodeDir from vite.json" do
-        roots = result[:frontend_roots]
-        # vite.json points to app/frontend, but the dir may not exist in test app;
-        # if it does not exist, falls back to app/javascript (convention)
-        detected_paths = roots.map { |r| r[:path] }
-        expect(detected_paths).to include("app/javascript").or include("app/frontend")
+      # spec/internal's vite.json names app/frontend, which does not exist there.
+      # Reading vite.json itself is covered by the tmpdir examples further down.
+      it "falls back to app/javascript when the vite.json sourceCodeDir does not exist" do
+        expect(result[:frontend_roots]).to match([ a_hash_including(path: "app/javascript", detected_from: "convention") ])
       end
 
       it "includes detected_from metadata" do
@@ -251,6 +249,17 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
         expect(result[:monorepo][:detected]).to be true
         expect(result[:monorepo][:workspaces]).to include("packages/*")
       end
+
+      it "reads workspaces from a package.json over 256 KB, as it reads its dependencies" do
+        data = JSON.parse(original_content)
+        data["workspaces"] = [ "packages/*" ]
+        data["x-notes"] = "a" * 300_000
+        File.write(pkg_path, JSON.pretty_generate(data))
+
+        result = introspector.call
+        expect(result[:frameworks]).to have_key(:react)
+        expect(result[:monorepo]).to include(detected: true, tool: "npm/yarn", workspaces: [ "packages/*" ])
+      end
     end
 
     context "with turbo.json" do
@@ -285,9 +294,9 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
 
       after { FileUtils.rm_f(vite_config_path) }
 
-      it "detects react and vite_rails from vite config imports" do
+      it "detects react from vite config imports and never vite_rails as a framework" do
         result = introspector.call
-        expect(result[:frameworks]).to have_key(:react)
+        expect(result[:frameworks].keys).to eq([ :react ])
         expect(result[:build_tool]).to eq("vite")
       end
     end
@@ -315,6 +324,24 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
     end
   end
 
+  describe "a vite_ruby app with no JS framework" do
+    it "reports no framework, with Vite Rails as the mounting strategy" do
+      Dir.mktmpdir do |root|
+        File.write(File.join(root, "package.json"), JSON.generate(
+          "dependencies" => { "@hotwired/stimulus" => "^3.2.0" },
+          "devDependencies" => { "vite" => "^5.0.0", "vite-plugin-ruby" => "^5.0.0" }
+        ))
+        File.write(File.join(root, "vite.config.ts"), "import RubyPlugin from 'vite-plugin-ruby'\nexport default { plugins: [RubyPlugin()] }\n")
+
+        result = described_class.new(RailsAiContext::StaticApp.new(root)).call
+
+        expect(result[:frameworks]).to eq({})
+        expect(result[:mounting_strategy]).to eq(:vite_rails)
+        expect(result[:summary][:stack]).to eq("Vite Rails + Vite")
+      end
+    end
+  end
+
   describe "a vite config with a plugin import commented out" do
     it "reads the framework from the live import only" do
       Dir.mktmpdir do |root|
@@ -332,7 +359,6 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
   # marker list decided the primary framework.
   describe "an app that depends on two frameworks" do
     it "puts the framework the app is built in first and keeps the other" do
-      require "tmpdir"
       Dir.mktmpdir do |tmp|
         root = File.realpath(tmp)
         FileUtils.mkdir_p(File.join(root, "frontend/src/app/work_packages"))
@@ -354,7 +380,6 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
 
   describe "a Preact app that also lists react" do
     it "reads as Preact and credits the components to it" do
-      require "tmpdir"
       Dir.mktmpdir do |tmp|
         root = File.realpath(tmp)
         FileUtils.mkdir_p(File.join(root, "app/javascript/components"))
@@ -372,7 +397,6 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
 
   describe "an excluded_paths entry that names a folder by its path" do
     it "leaves that folder's components out of the count and the framework" do
-      require "tmpdir"
       Dir.mktmpdir do |tmp|
         root = File.realpath(tmp)
         FileUtils.mkdir_p([ File.join(root, "app/javascript/components"), File.join(root, "app/javascript/legacy") ])
@@ -390,7 +414,6 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
 
   describe "an Angular app's frontend root" do
     it "counts the components its own framework writes" do
-      require "tmpdir"
       Dir.mktmpdir do |tmp|
         root = File.realpath(tmp)
         FileUtils.mkdir_p(File.join(root, "frontend/src/app/work_packages"))
@@ -410,7 +433,6 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
 
   describe "a frontend root's framework and version" do
     it "takes the version off the framework it names, not off whichever entry has one" do
-      require "tmpdir"
       Dir.mktmpdir do |tmp|
         root = File.realpath(tmp)
         FileUtils.mkdir_p(File.join(root, "app/frontend/components"))
@@ -432,7 +454,6 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
   # convention path.
   describe "a shakapacker config that uses YAML aliases" do
     it "reads the source path out of the merged default scope" do
-      require "tmpdir"
       Dir.mktmpdir do |tmp|
         root = File.realpath(tmp)
         FileUtils.mkdir_p(File.join(root, "config"))
@@ -638,7 +659,6 @@ RSpec.describe RailsAiContext::Introspectors::FrontendFrameworkIntrospector do
 
   describe "frontend roots" do
     it "prefers the vite source dir over a shakapacker one" do
-      require "tmpdir"
       Dir.mktmpdir do |tmp|
         root = File.realpath(tmp)
         FileUtils.mkdir_p(File.join(root, "config"))

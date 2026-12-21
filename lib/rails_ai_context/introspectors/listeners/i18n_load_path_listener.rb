@@ -42,7 +42,7 @@ module RailsAiContext
         end
 
         def collect_call_path(node)
-          if %i[[] glob].include?(node.name) && node.receiver&.slice&.delete_prefix("::") == "Dir"
+          if %i[[] glob].include?(node.name) && dir_constant?(node.receiver)
             return collect_paths(node.arguments&.arguments&.first)
           end
 

@@ -38,11 +38,11 @@ module RailsAiContext
         arch << "concerns_models" if concern_files_exist?("app/models/concerns")
         arch << "concerns_controllers" if concern_files_exist?("app/controllers/concerns")
         arch << "validators" if dir_exists?("app/validators")
-        arch << "policies" if dir_exists?("app/policies")
+        arch << "policies" if SourceScan.paths(root, kind: "app/policies").any?
         arch << "serializers" if dir_exists?("app/serializers")
         arch << "notifiers" if dir_exists?("app/notifiers")
         arch << "pwa" if file_exists?("app/views/pwa")
-        arch << "docker" if file_exists?("Dockerfile") || file_exists?("docker-compose.yml")
+        arch << "docker" if DOCKER_FILES.any? { |file| file_exists?(file) }
         arch << "kamal" if file_exists?("config/deploy.yml")
         arch << "ci_github_actions" if dir_exists?(".github/workflows")
         arch << "solid_queue" if gem_present?("solid_queue")
@@ -53,7 +53,7 @@ module RailsAiContext
         end
         arch << "multi_tenant" if gem_present?("apartment") || gem_present?("acts_as_tenant") || gem_present?("ros-apartment")
         arch << "feature_flags" if gem_present?("flipper") || gem_present?("launchdarkly-server-sdk") || gem_present?("split") || gem_present?("unleash")
-        arch << "error_monitoring" if gem_present?("sentry-ruby") || gem_present?("bugsnag") || gem_present?("honeybadger") || gem_present?("rollbar") || gem_present?("airbrake")
+        arch << "error_monitoring" if RailsAiContext::GemLock.for(root).any?(ConfigIntrospector::ERROR_MONITORS.values)
         arch << "event_driven" if gem_present?("ruby-kafka") || gem_present?("karafka") || gem_present?("bunny") || gem_present?("sneakers") || gem_present?("aws-sdk-sns") || gem_present?("aws-sdk-sqs")
         arch << "zeitwerk" if defined?(Zeitwerk) && defined?(Rails) && Rails.autoloaders.respond_to?(:main)
         arch.uniq
@@ -70,9 +70,10 @@ module RailsAiContext
           all_macros = Set.new
           all_association_options = []
 
-          app_model_names = model_records.filter_map do |record|
-            DeclaredConstant.resolve(record.source, record.path_name) if DeclaredConstant.declares_class?(record.source, path_name: record.path_name)
+          app_models = model_records.each_with_object({}) do |record, found|
+            found[DeclaredConstant.resolve(record.source, record.path_name)] ||= record if DeclaredConstant.declares_class?(record.source, path_name: record.path_name)
           end
+          app_model_names = app_models.keys
           # Source-choosing, so a structure.sql app answers these schema
           # questions instead of falling to the looser source scans below.
           schema = SchemaReader.for(root)
@@ -113,7 +114,7 @@ module RailsAiContext
               # Only the dump says whether the parent table carries a type
               # column, so an unreadable schema leaves this to the
               # inheritance_column check below rather than a source guess.
-              has_sti_subclass = true if schema_readable && sti_tables_for(superclass).any? { |t| schema.column?(t, "type") }
+              has_sti_subclass = true if schema_readable && sti_tables_for(superclass, app_models).any? { |t| schema.column?(t, "type") }
             end
 
             has_current_attributes = true if superclass == "ActiveSupport::CurrentAttributes"
@@ -143,18 +144,19 @@ module RailsAiContext
           patterns << "normalizations" if all_macros.include?(:normalizes)
         end
 
-        patterns << "view_components" if dir_exists?("app/components")
-        patterns << "phlex" if gem_present?("phlex-rails")
+        # ViewComponent and Phlex are architecture (detect_architecture), not listed twice.
         patterns << "async_queries" if uses_async_queries?
 
         patterns
       end
 
+      # The async query methods Active Record defines: load_async (7.0) and the
+      # Relation, calculation and querying ones 7.1 added.
       ASYNC_QUERY_METHODS = %i[
         load_async
         async_count async_sum async_minimum async_maximum async_average
-        async_pluck async_ids async_exists async_find_by async_find
-        async_first async_last async_take
+        async_pluck async_pick async_ids
+        async_find_by_sql async_count_by_sql
       ].freeze
 
       def uses_async_queries?
@@ -217,7 +219,9 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, [], label: "app_child_dirs")
       end
 
-      CONFIG_FILES = %w[
+      # The build and Compose files the devops section reads, under every name it reads them by.
+      DOCKER_FILES = (EnvReferences::DOCKERFILES + DevOpsIntrospector::COMPOSE_FILES).freeze
+      CONFIG_FILES = (%w[
         config/database.yml config/credentials.yml.enc
         config/cable.yml config/storage.yml
         config/sidekiq.yml config/deploy.yml
@@ -228,9 +232,8 @@ module RailsAiContext
         Procfile Procfile.dev
         .rubocop.yml .standard.yml .erb_lint.yml .erb-lint.yml .rspec
         sorbet/config Steepfile
-        Dockerfile docker-compose.yml
         .github/workflows/ci.yml
-      ].freeze
+      ] + DOCKER_FILES).freeze
       READS = CONFIG_FILES
 
       def detect_config_files
@@ -262,8 +265,14 @@ module RailsAiContext
       end
 
       # Rails names a namespaced model's table by the demodulized class unless
-      # the module sets a prefix, so both spellings are candidates.
-      def sti_tables_for(parent)
+      # the module sets a prefix, so both spellings are candidates. A parent
+      # that assigns its own table_name reads that table and no other.
+      def sti_tables_for(parent, app_models = {})
+        name = app_models.key?(parent) ? parent : app_models.keys.find { |model| model.demodulize == parent }
+        record = app_models[name]
+        own = record && TableName.explicit(record.source, name, root)
+        return [ own ] if own
+
         [ parent.demodulize.underscore.pluralize, parent.underscore.tr("/", "_").pluralize ].uniq
       end
 

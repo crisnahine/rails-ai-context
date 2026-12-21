@@ -42,7 +42,6 @@ RSpec.describe RailsAiContext::Serializers::StackOverviewHelper do
       text = helper.full_preset_stack_lines.join("\n")
       expect(text).to include("Hotwire")
       expect(text).to include("1 frame, 2 streams")
-      expect(text).to include("2 streams")
     end
 
     it "renders I18n line when multiple locales exist" do
@@ -255,8 +254,6 @@ RSpec.describe RailsAiContext::Serializers::StackOverviewHelper do
       expect(helper.full_preset_stack_lines).to eq([])
     end
   end
-  # The logic lives in RailsAiContext::SchemaAdapter and is specced there.
-  # What matters here is that the serializers ask it, rather than carrying a
   describe "#overview_lines" do
     let(:context) do
       {
@@ -283,12 +280,7 @@ RSpec.describe RailsAiContext::Serializers::StackOverviewHelper do
 
     def app_tree
       Dir.mktmpdir do |root|
-        FileUtils.mkdir_p(File.join(root, "app", "services"))
-        FileUtils.mkdir_p(File.join(root, "app", "jobs"))
         FileUtils.mkdir_p(File.join(root, "app", "controllers"))
-        File.write(File.join(root, "app", "services", "application_service.rb"), "class ApplicationService; end\n")
-        File.write(File.join(root, "app", "services", "payment_service.rb"), "class PaymentService; end\n")
-        File.write(File.join(root, "app", "jobs", "cleanup_job.rb"), "class CleanupJob; end\n")
         File.write(File.join(root, "app", "controllers", "application_controller.rb"),
                    "class ApplicationController < ActionController::Base\n  before_action :set_locale\n  before_action :authenticate_user!\nend\n")
         yield root

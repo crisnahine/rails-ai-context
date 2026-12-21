@@ -116,15 +116,12 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "reads the models model_details lists with kind :models, top-level concerns left out by default" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/user.rb" => "class User < ApplicationRecord\nend\n",
         "app/models/concerns/trackable.rb" => "module Trackable\nend\n",
         "app/domain/invoice.rb" => "class Invoice < ApplicationRecord\nend\n",
         "app/services/charge_card.rb" => "class ChargeCard < BaseService\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.each(dir, kind: :models).map(&:file)).to contain_exactly("app/models/user.rb", "app/domain/invoice.rb")
       expect(described_class.each(dir, kind: :models, skip_concerns: false).map(&:file)).to include("app/models/concerns/trackable.rb")
@@ -134,13 +131,10 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "reads a class file in the top-level concerns with kind :models, under its bare constant" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/concerns/trackable.rb" => "module Trackable\nend\n",
         "app/models/concerns/edition_link.rb" => "class EditionLink < ApplicationRecord\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.each(dir, kind: :models).map(&:path_name)).to eq([ "EditionLink" ])
       expect(described_class.classes(dir, kind: :models).map(&:first)).to eq([ "EditionLink" ])
@@ -149,15 +143,12 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "reads a model class in another root's concerns directory, under the constant its file declares" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "config/application.rb" => "module X\n  class Application < Rails::Application\n    config.eager_load_paths << Rails.root.join(\"enterprise/app/models\")\n  end\nend\n",
         "app/domain/concerns/ledger_entry.rb" => "class LedgerEntry < ApplicationRecord\nend\n",
         "app/domain/concerns/billable.rb" => "module Billable\nend\n",
         "enterprise/app/models/concerns/audit_row.rb" => "module Concerns\n  class AuditRow < ApplicationRecord\n  end\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.classes(dir, kind: :models).map(&:first)).to contain_exactly("LedgerEntry", "Concerns::AuditRow")
     end
@@ -165,17 +156,14 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "leaves out a concern that holds an inner class, and keeps the concerns file named for a class with a model superclass" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/user.rb" => "class User < ApplicationRecord\nend\n",
         "app/models/concerns/authenticatable.rb" =>
           "module Authenticatable\n  extend ActiveSupport::Concern\n  class InvalidToken < StandardError; end\n  included do\n    has_secure_password\n  end\nend\n",
         "app/models/concerns/token_error.rb" => "class TokenError < StandardError\nend\n",
         "app/models/concerns/admin_user.rb" => "class AdminUser < User\nend\n",
         "app/models/concerns/root_user.rb" => "module Staff\n  class ::RootUser < ::AdminUser\n  end\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.each(dir, kind: :models).map(&:path_name)).to contain_exactly("User", "AdminUser", "RootUser")
       expect(described_class.classes(dir, kind: :models).map(&:first)).to contain_exactly("User", "AdminUser", "RootUser")
@@ -185,8 +173,9 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
   [ [ "static", ->(dir) { RailsAiContext::StaticApp.new(dir) } ], [ "booted", ->(dir) { Struct.new(:root).new(Pathname.new(dir)) } ] ].each do |tier, build|
     it "gives the auth, Active Storage, Action Text and database answers no model named for a concern with an inner class, on the #{tier} tier" do
       Dir.mktmpdir do |dir|
-        {
-          "app/models/user.rb" => "class User < ApplicationRecord\n  include Authenticatable\n  has_one_attached :avatar\nend\n",
+        write_files(dir, {
+          "app/models/user.rb" => "class User < ApplicationRecord\n  include Authenticatable\n  has_one_attached :avatar\n  has_secure_password\n  " \
+                                  "has_rich_text :about\n  connects_to database: { writing: :primary, reading: :replica }\nend\n",
           "app/models/concerns/authenticatable.rb" => <<~RUBY
             module Authenticatable
               extend ActiveSupport::Concern
@@ -199,10 +188,7 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
               end
             end
           RUBY
-        }.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+        })
         app = build.call(dir)
         answers = [
           RailsAiContext::Introspectors::AuthIntrospector.new(app).call,
@@ -212,7 +198,11 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
         ]
 
         expect(answers.inspect).not_to include("Authenticatable")
+        # Each answer still names the model, so an absence above is not an answer that lost every model.
+        expect(answers[0][:authentication][:has_secure_password]).to eq([ "User" ])
         expect(answers[1][:attachments]).to include(a_hash_including(model: "User", name: "avatar"))
+        expect(answers[2][:rich_text_fields]).to include({ model: "User", field: "about" })
+        expect(answers[3][:model_connections]).to include({ model: "User", connects_to: "database: { writing: :primary, reading: :replica }" })
       end
     end
   end
@@ -255,17 +245,14 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "keeps a class outside app/models whose chain reaches a model base through another such class" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/user.rb" => "class User < ApplicationRecord\nend\n",
         "app/domain/billing/a_invoice.rb" => "module Billing\n  class AInvoice < Billing::Document\n  end\nend\n",
         "app/domain/billing/document.rb" => "module Billing\n  class Document < ::ActiveRecord::Base\n  end\nend\n",
         "app/domain/admin_user.rb" => "class AdminUser < User\nend\n",
         "app/domain/report.rb" => "class Report < ApplicationService\nend\n",
         "app/domain/notes.rb" => "# subclass Note < ApplicationRecord\nx = \"class Memo < ApplicationRecord\"\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.model_paths(dir).map(&:file)).to contain_exactly(
         "app/models/user.rb", "app/domain/billing/a_invoice.rb", "app/domain/billing/document.rb", "app/domain/admin_user.rb"
@@ -275,13 +262,10 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "keeps a class outside app/models whose superclass is written on the line after the <" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/user.rb" => "class User < ApplicationRecord\nend\n",
         "app/domain/post.rb" => "class Post <\n  ApplicationRecord\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.model_paths(dir).map(&:file)).to contain_exactly("app/models/user.rb", "app/domain/post.rb")
     end
@@ -289,17 +273,14 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "keeps a class outside app/models only when its superclass resolves, from where it is declared, to a model" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/queries/base.rb" => "module Queries\n  class Base < ApplicationRecord\n  end\nend\n",
         "app/forms/application_form.rb" => "class ApplicationForm < Primer::Forms::Base\nend\n",
         "app/forms/lost_password_form.rb" => "class LostPasswordForm < ApplicationForm\nend\n",
         "app/services/reports/base.rb" => "module Reports\n  class Base\n  end\nend\n",
         "app/services/reports/daily.rb" => "module Reports\n  class Daily < Base\n  end\nend\n",
         "app/services/queries/saved.rb" => "module Queries\n  class Saved < Base\n  end\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.model_paths(dir).map(&:file)).to contain_exactly(
         "app/models/queries/base.rb", "app/services/queries/saved.rb"
@@ -309,15 +290,12 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "reads a superclass written from the root at the top level only" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/report.rb" => "class Report < ApplicationRecord\nend\n",
         "app/services/admin/report.rb" => "module Admin\n  class Report\n  end\nend\n",
         "app/services/admin/summary.rb" => "module Admin\n  class Summary < ::Report\n  end\nend\n",
         "app/services/admin/digest.rb" => "module Admin\n  class Digest < Report\n  end\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.model_paths(dir).map(&:file)).to contain_exactly(
         "app/models/report.rb", "app/services/admin/summary.rb"
@@ -327,7 +305,7 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "reads a superclass as the class its own namespace declares before an outer model of that name" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/reviewable.rb" => "class Reviewable < ApplicationRecord\nend\n",
         "app/seeders/dev/record.rb" => "module Dev\n  class Record\n  end\nend\n",
         "app/seeders/dev/reviewable.rb" => "module Dev\n  class Reviewable < Record\n  end\nend\n",
@@ -336,10 +314,7 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
         "app/seeders/dev/topic.rb" => "module Dev\n  class Topic < Base\n  end\nend\n",
         "app/models/base.rb" => "class Base < ApplicationRecord\nend\n",
         "app/seeders/flagged.rb" => "class Flagged < Reviewable\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.model_paths(dir).map(&:file)).to contain_exactly(
         "app/models/base.rb", "app/models/reviewable.rb", "app/seeders/flagged.rb"
@@ -349,14 +324,11 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "reads a compact declaration's superclass from the top level, where Ruby looks it up" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/models/report.rb" => "class Report < ApplicationRecord\nend\n",
         "app/services/admin/report.rb" => "module Admin\n  class Report\n  end\nend\n",
         "app/services/admin/summary.rb" => "class Admin::Summary < Report\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.model_paths(dir).map(&:file)).to contain_exactly(
         "app/models/report.rb", "app/services/admin/summary.rb"
@@ -366,13 +338,10 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
 
   it "keeps a subclass of a class whose own name is written from the root" do
     Dir.mktmpdir do |dir|
-      {
+      write_files(dir, {
         "app/services/ledger_top.rb" => "class ::LedgerTop < ApplicationRecord\nend\n",
         "app/services/ledger_sub.rb" => "class LedgerSub < LedgerTop\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
 
       expect(described_class.model_paths(dir).map(&:file)).to contain_exactly(
         "app/services/ledger_top.rb", "app/services/ledger_sub.rb"
@@ -432,10 +401,7 @@ RSpec.describe RailsAiContext::Introspectors::SourceScan do
         "lib/tasks_helper/thing.rb" => "class TasksHelper::Thing < ApplicationRecord\nend\n",
         "lib/lib_record.rb" => "class LibRecord < ApplicationRecord\nend\n"
       }
-      files.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      write_files(dir, files)
 
       files = described_class.model_paths(dir).map(&:file)
       expect(files).to contain_exactly("app/models/application_record.rb", "lib/lib_record.rb", "lib/tasks_helper/thing.rb")

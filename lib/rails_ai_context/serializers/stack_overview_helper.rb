@@ -22,21 +22,21 @@ module RailsAiContext
 
       # Returns an array of summary lines for full-preset introspectors.
       # Each line is only added if the introspector returned meaningful data.
-      def full_preset_stack_lines(ctx = context)
+      def full_preset_stack_lines
         lines = []
 
-        auth_line = SectionFacts.auth_line(ctx)
+        auth_line = SectionFacts.auth_line(context)
         lines << auth_line if auth_line
 
         parts = []
-        frames = Payload.turbo_frames(ctx)
-        streams = Payload.turbo_streams(ctx)
+        frames = Payload.turbo_frames(context)
+        streams = Payload.turbo_streams(context)
         parts << count_phrase(frames.size, "frame") if frames.any?
         parts << count_phrase(streams.size, "stream") if streams.any?
-        parts << "broadcasts" if Payload.model_broadcasts(ctx).any?
+        parts << "broadcasts" if Payload.model_broadcasts(context).any?
         lines << "- Hotwire: #{parts.join(', ')}" if parts.any?
 
-        if (api = Payload.section(ctx, :api))
+        if (api = Payload.section(context, :api))
           parts = []
           parts << "API-only" if api[:api_only]
           parts << count_phrase((api[:versions] || []).size, "version") if api[:versions]&.any?
@@ -45,26 +45,26 @@ module RailsAiContext
           lines << "- API: #{parts.join(', ')}" if parts.any?
         end
 
-        i18n_line = SectionFacts.i18n_line(ctx)
+        i18n_line = SectionFacts.i18n_line(context)
         lines << i18n_line if i18n_line
 
-        attachments = Payload.storage_attachments(ctx)
+        attachments = Payload.storage_attachments(context)
         if attachments.any?
           # One entry per attachment, so the models are the distinct owners.
           models = attachments.map { |a| a[:model] }.uniq.size
           lines << "- Storage: ActiveStorage (#{count_phrase(models, "model")} with #{count_phrase(attachments.size, "attachment")})"
         end
 
-        rich_text = Payload.rich_text_fields(ctx)
+        rich_text = Payload.rich_text_fields(context)
         lines << "- RichText: ActionText (#{count_phrase(rich_text.size, "field")})" if rich_text.any?
 
-        assets_line = SectionFacts.assets_line(ctx)
+        assets_line = SectionFacts.assets_line(context)
         lines << assets_line if assets_line
 
         # What routes.rb mounts, engine or plain Rack app: the key predates
         # the widening, the line should not.
         # One name per app, however many paths mount it.
-        mounted = Payload.mounted_engines(ctx).filter_map { |e| e[:engine] }.tally
+        mounted = Payload.mounted_engines(context).filter_map { |e| e[:engine] }.tally
         if mounted.any?
           lines << Budget.list(mounted.map { |name, paths| paths > 1 ? "#{name} (#{paths} paths)" : name },
                                cap: Budget.cap(:mounted), lead: "- Mounted: ")
@@ -72,12 +72,12 @@ module RailsAiContext
 
         # What routes.rb mounts is not what the repository holds: an in-repo
         # engine is often mounted by its own initializer, or not at all.
-        in_repo = Payload.in_repo_engines(ctx).filter_map { |e| e[:name] }
+        in_repo = Payload.in_repo_engines(context).filter_map { |e| e[:name] }
         if in_repo.any?
           lines << "#{Budget.list(in_repo, cap: Budget.cap(:in_repo_engines), lead: "- In-repo engines: #{in_repo.size} (", width: Budget::LINE_WIDTH - 1)})"
         end
 
-        raw_databases = Payload.section(ctx, :multi_database)&.dig(:databases)
+        raw_databases = Payload.section(context, :multi_database)&.dig(:databases)
         db_list = raw_databases.is_a?(Hash) ? raw_databases.keys : Array(raw_databases)
         if db_list.size > 1
           db_names = db_list.map { |d| d.is_a?(Hash) ? "#{d[:name]}#{Payload.database_mark(d)}" : d }
@@ -91,20 +91,20 @@ module RailsAiContext
           lines << "- Databases: #{db_list.size} (#{shown.join(', ')})"
         end
 
-        components = Payload.section(ctx, :components)
+        components = Payload.section(context, :components)
         if components && components.dig(:summary, :total).to_i > 0
           summary = components[:summary]
           lines << "- Components: #{count_phrase(summary[:total], "component")} " \
             "(#{SectionFacts.component_buckets(summary).join(', ')})"
         end
 
-        perf = Payload.section(ctx, :performance)
+        perf = Payload.section(context, :performance)
         if perf && perf[:summary]
           total = perf.dig(:summary, :total_issues).to_i
           lines << "- Performance: #{count_phrase(total, "issue")} detected" if total > 0
         end
 
-        if (fe = Payload.section(ctx, :frontend_frameworks))
+        if (fe = Payload.section(context, :frontend_frameworks))
           parts = []
           parts << "#{fe[:framework]} #{fe[:version]}".strip if fe[:framework]
           parts << fe[:mounting] if fe[:mounting]
@@ -141,6 +141,38 @@ module RailsAiContext
         scopes.map { |s| s.is_a?(Hash) ? s[:name] : s }
       end
 
+      # The scoped models rule Cursor and Copilot attach in app/models/, or
+      # nil for an app with no models. One body for both, so a change lands in
+      # each and the heading is the one the other rule files use.
+      def models_listing
+        models = Payload.models(context)
+        return nil unless models.any?
+
+        [
+          "# ActiveRecord Models (#{models.size})",
+          "",
+          *SectionFacts.static_notice_lines(context),
+          MODELS_READING,
+          "",
+          *model_rows(:listing)
+        ].join("\n")
+      end
+
+      # The scoped controllers rule Cursor and Copilot attach in
+      # app/controllers/, or nil for an app with no controllers.
+      def controllers_listing
+        controllers = Payload.app_controllers(context)
+        return nil if controllers.empty?
+
+        [
+          "# Controllers (#{controllers.size})",
+          "",
+          *SectionFacts.static_notice_lines(context),
+          *render_compact_controllers_list(controllers),
+          *tool_pointers([ "rails_get_controllers", 'controller:"Name"', "controller=Name", "for full detail." ])
+        ].join("\n")
+      end
+
       # Render a compact controllers listing: "- Name (N actions)" + "...X more".
       # Shared by cursor_rules and copilot_instructions serializers.
       # `with_actions:` names the actions instead of counting them - the
@@ -165,15 +197,6 @@ module RailsAiContext
         end
         lines << Budget.more_row(controllers_hash.size - limit, "controller") if controllers_hash.size > limit
         lines
-      end
-
-      # Safely resolve architecture labels from GetConventions tool.
-      def arch_labels_hash
-        RailsAiContext::Tools::GetConventions::ARCH_LABELS rescue {}
-      end
-
-      def pattern_labels_hash
-        RailsAiContext::Tools::GetConventions::PATTERN_LABELS rescue {}
       end
 
       # Render and write a serializer's whole rule-file table, each file under

@@ -2,9 +2,10 @@
 
 require_relative "e2e_helper"
 
-# MCP HTTP protocol round-trip test. Boots a real Rails server in the test
-# app on a free local port (Railtie auto-mounts the Rack middleware at
-# /mcp) and sends JSON-RPC POST requests over HTTP.
+# MCP HTTP protocol round-trip test. Starts the gem's standalone HTTP
+# server (`rails-ai-context serve --transport http`) in the test app on a
+# free local port and sends JSON-RPC POST requests to /mcp over HTTP. The
+# endpoint mounted inside a running Rails app is engine_mount_spec.rb's job.
 #
 # This verifies the HTTP transport path - distinct from stdio. Many
 # deployed MCP clients (especially team/shared contexts) use HTTP rather

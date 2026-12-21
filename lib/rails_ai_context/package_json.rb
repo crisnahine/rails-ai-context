@@ -134,8 +134,7 @@ module RailsAiContext
     private_class_method :frontend_dirs
 
     def declared_paths
-      configured = RailsAiContext.configuration.respond_to?(:frontend_paths) &&
-                   RailsAiContext.configuration.frontend_paths
+      configured = RailsAiContext.configuration.frontend_paths
       configured.is_a?(Array) ? configured : []
     end
     private_class_method :declared_paths

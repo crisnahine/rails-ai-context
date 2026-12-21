@@ -9,7 +9,7 @@ module RailsAiContext
 
       def call
         {
-          installed: defined?(ActionText) ? true : false,
+          installed: framework_loaded?("actiontext", :ActionText),
           rich_text_fields: extract_rich_text_fields,
           trix_customizations: detect_trix_customizations
         }
@@ -35,11 +35,13 @@ module RailsAiContext
 
       def extract_rich_text_fields
         fields = []
-        model_classes.each do |model_name, record|
+        model_file_classes.each do |record, names|
           ast_data = SourceIntrospector.walk_source(record.source, { macros: Listeners::MacrosListener })
-          ConcernMembership.owned_by(ast_data[:macros], model_name).each do |m|
-            next unless m[:macro] == :has_rich_text
-            fields << { model: model_name, field: m[:attribute] }
+          names.each do |model_name|
+            ConcernMembership.owned_by(ast_data[:macros], model_name, others: names - [ model_name ]).each do |m|
+              next unless m[:macro] == :has_rich_text
+              fields << { model: model_name, field: m[:attribute] }
+            end
           end
         end
 

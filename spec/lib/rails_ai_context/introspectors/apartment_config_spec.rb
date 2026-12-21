@@ -6,10 +6,7 @@ require "tmpdir"
 RSpec.describe RailsAiContext::Introspectors::ApartmentConfig do
   def read_with(files)
     Dir.mktmpdir do |dir|
-      files.each do |path, body|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-        File.write(File.join(dir, path), body)
-      end
+      write_files(dir, files)
       described_class.read(dir)
     end
   end
@@ -32,6 +29,23 @@ RSpec.describe RailsAiContext::Introspectors::ApartmentConfig do
         c.excluded_models = %w[Organization]
       end
     RUBY
+
+    expect(found).to eq(excluded_models: %w[Organization], file: "config/initializers/apartment.rb")
+  end
+
+  it "takes no Apartment from a commented-out Apartment.configure block" do
+    found = read_with("config/initializers/apartment.rb" => <<~RUBY)
+      # Apartment.configure do |config|
+      #   config.excluded_models = %w[Organization]
+      # end
+    RUBY
+
+    expect(found).to be_nil
+  end
+
+  it "reads past an earlier initializer that only mentions Apartment.configure in a comment" do
+    found = read_with("config/initializers/00_notes.rb" => "# tenancy lives in Apartment.configure\n",
+                      "config/initializers/apartment.rb" => "Apartment.configure do |config|\n  config.excluded_models = %w[Organization]\nend\n")
 
     expect(found).to eq(excluded_models: %w[Organization], file: "config/initializers/apartment.rb")
   end

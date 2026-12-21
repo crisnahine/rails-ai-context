@@ -6,6 +6,61 @@ require "tmpdir"
 RSpec.describe RailsAiContext::Tools::GetView do
   before { described_class.reset_cache! }
 
+  # Points the tool at the temp app an around block made under @root, and
+  # fills the views section the way the introspector reads that app.
+  shared_context "with the views of the temp app at @root" do
+    before do
+      app = RailsAiContext::StaticApp.new(@root)
+      allow(described_class).to receive(:rails_app).and_return(app)
+      allow(described_class).to receive(:cached_context).and_return(
+        view_templates: RailsAiContext::Introspectors::ViewTemplateIntrospector.new(app).call
+      )
+    end
+  end
+
+  describe "a locale copy in a locale the app declares" do
+    around do |example|
+      Dir.mktmpdir("view-app-locale") do |root|
+        FileUtils.mkdir_p(File.join(root, "app/views/posts"))
+        FileUtils.mkdir_p(File.join(root, "config/locales"))
+        File.write(File.join(root, "config/locales/fil.yml"), "fil:\n  hello: Kumusta\n")
+        File.write(File.join(root, "app/views/posts/show.fil.html.erb"), "<h1>Ipakita</h1>\n")
+        File.write(File.join(root, "app/views/posts/show.html.erb"), "<h1>Show</h1>\n")
+        @root = root
+        example.run
+      end
+    end
+
+    it "is not the template an extension-less name reads, with or without the i18n section" do
+      app = RailsAiContext::StaticApp.new(@root)
+      allow(described_class).to receive(:rails_app).and_return(app)
+      allow(described_class).to receive(:cached_context).and_return(
+        view_templates: RailsAiContext::Introspectors::ViewTemplateIntrospector.new(app).call
+      )
+
+      expect(described_class.call(path: "posts/show").content.first[:text]).to include("<h1>Show</h1>")
+    end
+
+    it "parses the locale files once for the context the server holds, not again on each call" do
+      allow(RailsAiContext).to receive_messages(default_app: RailsAiContext::StaticApp.new(@root), static_tier?: true)
+      allow(RailsAiContext).to receive(:introspect).and_call_original
+      parsed = []
+      allow_any_instance_of(RailsAiContext::Introspectors::I18nIntrospector).to receive(:index_locale_file).and_wrap_original do |original, path|
+        parsed << path
+        original.call(path)
+      end
+
+      RailsAiContext::RunCache.around { described_class.cached_context }
+      texts = Array.new(2) { described_class.call(path: "posts/show").content.first[:text] }
+
+      expect(texts).to all(include("<h1>Show</h1>"))
+      expect(RailsAiContext).to have_received(:introspect).once
+      expect(parsed.map { |path| File.basename(path) }).to eq(%w[fil.yml])
+    ensure
+      described_class.reset_cache!
+    end
+  end
+
   describe ".call" do
     it "lists views with detail:summary" do
       result = described_class.call(detail: "summary")
@@ -116,8 +171,8 @@ RSpec.describe RailsAiContext::Tools::GetView do
 
     it "prevents path traversal" do
       result = described_class.call(path: "../../etc/passwd")
-      text = result.content.first[:text]
-      expect(text).to match(/not (found|allowed)/)
+      expect(result.error?).to be(true)
+      expect(result.content.first[:text]).to eq("Path not allowed: ../../etc/passwd")
     end
 
     it "returns error for unknown controller" do
@@ -149,6 +204,8 @@ RSpec.describe RailsAiContext::Tools::GetView do
       result = described_class.call(controller: "posts", detail: "standard")
       text = result.content.first[:text]
       expect(text).to include("index.html.erb")
+      expect(text).to include("renders: posts/post")
+      expect(text).to include("stimulus: search, tabs")
     end
 
     it "returns full detail with template content for a controller" do
@@ -298,6 +355,21 @@ RSpec.describe RailsAiContext::Tools::GetView do
         expect(text).to match(/# Views \(\d+ templates?, \d+ partials?\)/)
         expect(text).not_to include("layout)")
       end
+
+      # The disk listing answered every detail level with one bare file list,
+      # and a filter miss with an empty heading.
+      it "gives full detail the template content it gives with the section" do
+        text = described_class.call(controller: "posts", detail: "full").content.first[:text]
+
+        expect(text).to include("```erb")
+        expect(text).to include("Posts")
+      end
+
+      it "answers a filter miss as it does with the section" do
+        text = described_class.call(controller: "zzz_nonexistent").content.first[:text]
+
+        expect(text).to include("No views for 'zzz_nonexistent'.")
+      end
     end
 
     # The disk listing tested the path on disk for a layouts folder, so an app
@@ -381,13 +453,7 @@ RSpec.describe RailsAiContext::Tools::GetView do
         end
       end
 
-      before do
-        app = RailsAiContext::StaticApp.new(@root)
-        allow(described_class).to receive(:rails_app).and_return(app)
-        allow(described_class).to receive(:cached_context).and_return(
-          view_templates: RailsAiContext::Introspectors::ViewTemplateIntrospector.new(app).call
-        )
-      end
+      include_context "with the views of the temp app at @root"
 
       it "names the keys every render call of that partial passes" do
         text = described_class.call.content.first[:text]
@@ -431,13 +497,7 @@ RSpec.describe RailsAiContext::Tools::GetView do
         end
       end
 
-      before do
-        app = RailsAiContext::StaticApp.new(@root)
-        allow(described_class).to receive(:rails_app).and_return(app)
-        allow(described_class).to receive(:cached_context).and_return(
-          view_templates: RailsAiContext::Introspectors::ViewTemplateIntrospector.new(app).call
-        )
-      end
+      include_context "with the views of the temp app at @root"
 
       it "names a multi-line call's keys, a nested hash's owner only, and a positional locals: as one local" do
         text = described_class.call.content.first[:text]
@@ -468,13 +528,7 @@ RSpec.describe RailsAiContext::Tools::GetView do
         end
       end
 
-      before do
-        app = RailsAiContext::StaticApp.new(@root)
-        allow(described_class).to receive(:rails_app).and_return(app)
-        allow(described_class).to receive(:cached_context).and_return(
-          view_templates: RailsAiContext::Introspectors::ViewTemplateIntrospector.new(app).call
-        )
-      end
+      include_context "with the views of the temp app at @root"
 
       it "names the record local Rails gives the partial, and the locals of a bare name's application partial" do
         text = described_class.call.content.first[:text]
@@ -502,18 +556,75 @@ RSpec.describe RailsAiContext::Tools::GetView do
         end
       end
 
-      before do
-        app = RailsAiContext::StaticApp.new(@root)
-        allow(described_class).to receive(:rails_app).and_return(app)
-        allow(described_class).to receive(:cached_context).and_return(
-          view_templates: RailsAiContext::Introspectors::ViewTemplateIntrospector.new(app).call
-        )
-      end
+      include_context "with the views of the temp app at @root"
 
       it "lists only the frames and streams the template's Ruby opens" do
         text = described_class.call(controller: "posts").content.first[:text]
 
         expect(text).to include("- **posts/show.html.erb** (5 lines) - turbo: frame:post\n")
+      end
+    end
+
+    # A stream whose argument text sat inside a frame id was taken for a
+    # duplicate of that frame and dropped.
+    context "with a stream named like a frame on the same page" do
+      around do |example|
+        Dir.mktmpdir("view-turbo-names") do |root|
+          FileUtils.mkdir_p(File.join(root, "app/views/posts"))
+          File.write(File.join(root, "app/views/posts/show.html.erb"), <<~ERB)
+            <%= turbo_frame_tag "current_user_menu" do %><% end %>
+            <%= turbo_stream_from current_user %>
+          ERB
+          File.write(File.join(root, "app/views/posts/index.html.erb"), <<~ERB)
+            <%= turbo_frame_tag :notifications do %><% end %>
+            <%= turbo_stream_from :notifications %>
+          ERB
+          @root = root
+          example.run
+        end
+      end
+
+      include_context "with the views of the temp app at @root"
+
+      it "lists the stream beside the frame whose id holds its text" do
+        text = described_class.call(controller: "posts").content.first[:text]
+
+        expect(text).to include("- **posts/show.html.erb** (2 lines) - turbo: frame:current_user_menu, stream:current_user\n")
+        expect(text).to include("- **posts/index.html.erb** (2 lines) - turbo: frame:notifications, stream::notifications\n")
+      end
+    end
+
+    # A refusal came back as a string in place of the text, so a template
+    # holding the same words was taken for a missing file, and full detail
+    # fenced the reason as if the file said it.
+    context "with a template whose text reads like a refusal" do
+      around do |example|
+        Dir.mktmpdir("view-refusal-text") do |root|
+          FileUtils.mkdir_p(File.join(root, "app/views/posts"))
+          File.write(File.join(root, "app/views/posts/missing.html.erb"), "<p>(file not found)</p><%= @post.title %>\n")
+          File.write(File.join(root, "app/views/posts/index.html.erb"), "<h1>Posts</h1>\n")
+          @root = root
+          example.run
+        end
+      end
+
+      include_context "with the views of the temp app at @root"
+
+      it "reads the template's ivars all the same" do
+        text = described_class.call(controller: "posts").content.first[:text]
+
+        expect(text).to include("- **posts/missing.html.erb** (1 line) - ivars: post\n")
+      end
+
+      it "says outside the fence that a file could not be read" do
+        unreadable = File.realpath(File.join(@root, "app/views/posts/index.html.erb"))
+        allow(RailsAiContext::SafeFile).to receive(:read).and_call_original
+        allow(RailsAiContext::SafeFile).to receive(:read).with(unreadable).and_return(nil)
+
+        text = described_class.call(controller: "posts", detail: "full").content.first[:text]
+
+        expect(text).to include("## posts/index.html.erb\n_Not shown: error reading file._\n")
+        expect(text).to include("```erb\n<p>(file not found)</p>")
       end
     end
 
@@ -773,6 +884,13 @@ RSpec.describe RailsAiContext::Tools::GetView do
         expect(text).to include("Not applicable")
         expect(text).to include("API-only")
       end
+
+      it "reports API-only apps as not applicable for the default unfiltered listing" do
+        response = described_class.call
+        text = response.content.first[:text]
+        expect(text).to include("Not applicable")
+        expect(text).to include("API-only")
+      end
     end
 
     context "when the app is API-only but has real views (e.g. mailer templates)" do
@@ -816,30 +934,6 @@ RSpec.describe RailsAiContext::Tools::GetView do
         text = response.content.first[:text]
         expect(text).to include("user_mailer/welcome.html.erb")
         expect(text).not_to include("Not applicable")
-      end
-    end
-
-    context "when the app is API-only with zero views anywhere and no controller filter" do
-      around do |example|
-        Dir.mktmpdir("api-no-views") do |dir|
-          @root = dir
-          example.run
-        end
-      end
-
-      before do
-        allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
-        allow(described_class).to receive(:cached_context).and_return(
-          api: { api_only: true },
-          view_templates: { templates: {}, partials: {} }
-        )
-      end
-
-      it "reports API-only apps as not applicable for the default unfiltered listing" do
-        response = described_class.call
-        text = response.content.first[:text]
-        expect(text).to include("Not applicable")
-        expect(text).to include("API-only")
       end
     end
 
@@ -905,7 +999,7 @@ RSpec.describe RailsAiContext::Tools::GetView do
       end
 
       it "files its template under the controller that renders it" do
-        expect(described_class.call(controller: "posts").content.first[:text]).to include("- posts/index.html.erb", "- posts/show.html.erb")
+        expect(described_class.call(controller: "posts").content.first[:text]).to include("- **posts/index.html.erb**", "- **posts/show.html.erb**")
         expect(described_class.call.content.first[:text]).not_to include("custom/")
       end
     end
@@ -936,10 +1030,13 @@ RSpec.describe RailsAiContext::Tools::GetView do
       end
 
       it "does not read a symlinked sensitive file inside layouts/" do
+        # The link has a template name, so the layout listing picks it up, and
+        # its target stays under app/views, so only the sensitive check on the
+        # realpath can refuse it.
         FileUtils.mkdir_p(layouts_dir)
-        secret = Rails.root.join("config", "_gv_layout_master_#{Process.pid}.key")
+        secret = views_dir.join("_gv_layout_master_#{Process.pid}.key")
         File.write(secret, "should-never-leak-as-layout")
-        symlink = layouts_dir.join("gv_layout_key_#{Process.pid}.key")
+        symlink = layouts_dir.join("gv_layout_key_#{Process.pid}.html.erb")
         File.symlink(secret, symlink)
 
         result = described_class.call(controller: "layouts", detail: "full")
@@ -992,9 +1089,11 @@ RSpec.describe RailsAiContext::Tools::GetView do
       end
     end
 
-    it "labels a locale the app makes available in any spelling, unbooted from the i18n section" do
+    it "labels a locale the app makes available in any spelling, unbooted from the locale files" do
+      FileUtils.mkdir_p(File.join(@root, "config/locales"))
+      File.write(File.join(@root, "config/locales/zh-Hant.yml"), "zh-Hant:\n  hello: Ni hao\n")
       listing = { templates: { "posts/index.zh-Hant.html.erb" => { lines: 1 } }, partials: {} }
-      allow(described_class).to receive(:cached_context).and_return(view_templates: listing, i18n: { available_locales: [ "zh-Hant" ] })
+      allow(described_class).to receive(:cached_context).and_return(view_templates: listing)
 
       expect(described_class.call(controller: "posts", detail: "summary").content.first[:text]).to include("`zh-Hant` locale of `index`")
     end
@@ -1012,8 +1111,17 @@ RSpec.describe RailsAiContext::Tools::GetView do
       allow(described_class).to receive(:cached_context).and_return({})
       text = described_class.call(controller: "posts", detail: "summary").content.first[:text]
 
+      expect(text).to include("- posts/show.html+mobile.erb (1 line) `mobile` variant of `show`")
+      expect(text).to include("- posts/show.fr.html.erb (1 line) `fr` locale of `show`")
+    end
+
+    it "ties each to show in the plain file list left when the templates cannot be read" do
+      allow(described_class).to receive(:cached_context).and_return({})
+      allow_any_instance_of(RailsAiContext::Introspectors::ViewTemplateIntrospector).to receive(:call).and_raise(RuntimeError, "unreadable")
+      text = described_class.call(controller: "posts", detail: "summary").content.first[:text]
+
       expect(text).to include("- posts/show.html+mobile.erb - `mobile` variant of `show`")
-      expect(text).to include("- posts/show.fr.html.erb - `fr` locale of `show`")
+      expect(text).to include("_The templates could not be read, so this is the file list at any detail level")
     end
   end
 end

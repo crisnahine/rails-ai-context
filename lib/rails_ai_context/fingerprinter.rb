@@ -117,17 +117,8 @@ module RailsAiContext
       def compute(app)
         root = app.root.to_s
         digest = Digest::SHA256.new
-
-        # Include the gem's own version so cache invalidates during gem development
+        # Pages show the digest as their cache key, compared across server restarts.
         digest.update(RailsAiContext::VERSION)
-
-        # Include gem lib directory fingerprint when using a local/path gem.
-        # MEMOIZED - the gem lib contents don't change within a single process
-        # lifetime unless a developer is actively editing the gem source (rare
-        # audience, they should restart the server to see changes). Previously
-        # this walked 123 gem files on every tool call, adding ~12ms to the
-        # cached_context hot path for path:-installed users.
-        digest.update(gem_lib_fingerprint(root))
 
         # Each path with its mtime, so a rename that keeps both moves the digest.
         watched(root).each do |file|
@@ -383,35 +374,6 @@ module RailsAiContext
         File.mtime(path) > time
       rescue Errno::ENOENT
         false
-      end
-
-      # Memoized gem-lib fingerprint. Sampled once per process: only a
-      # developer editing the gem's own source sees it move, and a restart
-      # shows that edit.
-      def gem_lib_fingerprint(root)
-        @gem_lib_fingerprint ||= compute_gem_lib_fingerprint(root)
-      end
-
-      def compute_gem_lib_fingerprint(root)
-        gem_lib = File.expand_path("../../..", __FILE__)
-        return "" unless gem_lib.start_with?(root) || (defined?(Bundler) && local_gem_path?)
-
-        sub = Digest::SHA256.new
-        PathResolver.glob(gem_lib, "**/*.rb").sort.each do |path|
-          sub.update(File.mtime(path).to_f.to_s)
-        rescue Errno::ENOENT
-          # File deleted between glob and mtime read - skip
-        end
-        sub.hexdigest
-      end
-
-      # Detect if this gem is loaded via a local path (path: in Gemfile)
-      def local_gem_path?
-        spec = Bundler.rubygems.find_name("rails-ai-context").first
-        return false unless spec
-        spec.source.is_a?(Bundler::Source::Path)
-      rescue => e
-        RailsAiContext.debug_fail(e, false, label: "local_gem_path?")
       end
     end
   end

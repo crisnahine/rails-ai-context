@@ -30,11 +30,8 @@ RSpec.describe RailsAiContext::Introspectors::RenderedRecord do
   end
 
   it "reads a receiver kept outside the model directories, a service or presenter, by the next name" do
-    { "app/services/cart.rb" => "class Cart\n  def items = Comment.all\nend\n",
-      "app/presenters/search.rb" => "class Search\n  def results = Comment.all\nend\n" }.each do |path, source|
-      FileUtils.mkdir_p(File.dirname(File.join(@root, path)))
-      File.write(File.join(@root, path), source)
-    end
+    write_files(@root, { "app/services/cart.rb" => "class Cart\n  def items = Comment.all\nend\n",
+      "app/presenters/search.rb" => "class Search\n  def results = Comment.all\nend\n" })
 
     expect(described_class.resolve("carts.comments", @root)).to eq([ "comment", true ])
     expect(described_class.resolve("cart.comments", @root)).to eq([ "comment", true ])

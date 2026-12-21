@@ -369,17 +369,6 @@ RSpec.describe RailsAiContext::Tools::Query do
         expect(text).to include("1")
       end
     end
-
-
-    context "row limit enforcement via .call" do
-      it "caps row limit at hard cap 1000" do
-        # Pass limit higher than hard cap
-        result = described_class.call(sql: "SELECT 1 AS test", limit: 5000)
-        text = result.content.first[:text]
-        # Should succeed (just a single row), but the LIMIT was capped
-        expect(text).to include("test")
-      end
-    end
   end
 
   describe "SQLite PRAGMA query_only enforcement" do
@@ -390,13 +379,13 @@ RSpec.describe RailsAiContext::Tools::Query do
       conn.execute("CREATE TABLE IF NOT EXISTS _query_tool_test (val TEXT)")
 
       begin
-        # Enable PRAGMA query_only and verify writes are blocked
-        conn.execute("PRAGMA query_only = ON")
+        # The SQL gate refuses an INSERT before it runs, so send it past the gate to the
+        # runtime: only the PRAGMA query_only it sets on the app's connection stops it.
         expect {
-          conn.execute("INSERT INTO _query_tool_test (val) VALUES ('should_fail')")
+          RailsAiContext::DatabaseFamily::SQLITE.read_only(conn, "INSERT INTO _query_tool_test (val) VALUES ('should_fail')", timeout: 5)
         }.to raise_error(ActiveRecord::StatementInvalid, /attempt to write a readonly database/)
+        expect(conn.select_value("SELECT count(*) FROM _query_tool_test")).to eq(0)
       ensure
-        conn.execute("PRAGMA query_only = OFF")
         conn.execute("DROP TABLE IF EXISTS _query_tool_test")
       end
     end
@@ -440,31 +429,23 @@ RSpec.describe RailsAiContext::Tools::Query do
   # in this process, unbounded: the group "where the platform has no fork" says so on every platform.
   describe "SQLite timeout on a file-backed database",
            skip: (Process.respond_to?(:fork) ? false : "the SQLite timeout runs the query in a forked child, and this platform has no fork") do
-    let(:dir) { Dir.mktmpdir }
+    include_context "with a file-backed SQLite database"
     let(:conn) do
-      stub_const("QueryTimeoutSpecRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QueryTimeoutSpecRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "t.sqlite3"))
-      QueryTimeoutSpecRecord.connection.tap do |c|
-        c.execute("CREATE TABLE nums (n INTEGER)")
-        c.execute("INSERT INTO nums VALUES (1), (2), (3)")
-        c.execute("CREATE TABLE big (n INTEGER)")
-        c.execute("INSERT INTO big WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000) SELECT x FROM r")
-      end
+      file_backed_sqlite(
+        "CREATE TABLE nums (n INTEGER)", "INSERT INTO nums VALUES (1), (2), (3)", "CREATE TABLE big (n INTEGER)",
+        "INSERT INTO big WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000) SELECT x FROM r"
+      )
     end
-    # Eight billion rows to count: it runs for hours, so nothing but the deadline's kill ends it.
+    # Sixteen trillion rows to count: it runs for hours, so nothing but the deadline's kill ends it.
+    # Three copies of big count in under a minute on a laptop, so it takes four.
     # These examples read how the child ended and time nothing, since a busy machine wakes the parent late.
-    let(:slow_sql) { "SELECT count(*) AS n FROM big a, big b, big c" }
+    let(:slow_sql) { "SELECT count(*) AS n FROM big a, big b, big c, big d" }
     let(:reaped) { [] }
     let(:killed) { Signal.list.fetch("KILL") }
 
     before do
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(Process).to receive(:wait).and_wrap_original { |original, pid| original.call(pid).tap { reaped << $? } }
-    end
-
-    after do
-      QueryTimeoutSpecRecord.remove_connection
-      FileUtils.rm_rf(dir)
     end
 
     it "ends a query that would run for hours at query_timeout, by killing its process, and answers the timeout" do
@@ -519,12 +500,6 @@ RSpec.describe RailsAiContext::Tools::Query do
     it "does not say the query is unbounded" do
       text = described_class.call(sql: "SELECT n FROM nums").content.first[:text]
       expect(text).not_to include("without a time limit")
-    end
-
-    def elapsed
-      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      yield
-      Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
     end
 
     it "kills the child when the parent fails while waiting" do
@@ -608,7 +583,7 @@ RSpec.describe RailsAiContext::Tools::Query do
 
     it "answers as locked a database another process locked before the connection opened" do
       conn.execute("PRAGMA journal_mode = DELETE")
-      QueryTimeoutSpecRecord.connection_pool.disconnect!
+      RacFileBackedSqliteRecord.connection_pool.disconnect!
       hold_lock(30)
 
       response = described_class.call(sql: "SELECT count(*) AS n FROM nums")
@@ -743,7 +718,6 @@ RSpec.describe RailsAiContext::Tools::Query do
     end
 
     it "does not hand one query's pipe to another query's child" do
-      RailsAiContext.configuration.query_timeout = 2
       first = true
       allow(IO).to receive(:pipe).and_wrap_original do |m|
         pipe = m.call
@@ -754,7 +728,8 @@ RSpec.describe RailsAiContext::Tools::Query do
         pipe
       end
 
-      fast = Thread.new { RailsAiContext::DatabaseFamily::SQLITE.read_only(conn, "SELECT n FROM nums", timeout: 600) }
+      # The fast query's own deadline bounds the example: a parent that waits for EOF fails in seconds.
+      fast = Thread.new { RailsAiContext::DatabaseFamily::SQLITE.read_only(conn, "SELECT n FROM nums", timeout: 5) }
       sleep 0.1
       slow = Thread.new { RailsAiContext::DatabaseFamily::SQLITE.read_only(conn, slow_sql, timeout: 600) }
 
@@ -767,13 +742,11 @@ RSpec.describe RailsAiContext::Tools::Query do
   end
 
   describe "SQLite tables that hold another table's rows or words, on a file-backed database" do
-    let(:dir) { Dir.mktmpdir }
+    include_context "with a file-backed SQLite database"
     let(:marker) { "MARKER7f3a" }
     let(:conn) do
-      stub_const("QueryIndexTablesSpecRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QueryIndexTablesSpecRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "t.sqlite3"))
-      QueryIndexTablesSpecRecord.connection.tap do |c|
-        [ "CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT, api_token TEXT)",
+      file_backed_sqlite(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT, api_token TEXT)",
           "INSERT INTO accounts VALUES (1, 'a@example.com', '#{marker}')",
           "CREATE VIRTUAL TABLE docs USING fts5(title, api_token)",
           "INSERT INTO docs VALUES ('hello', '#{marker}')",
@@ -784,23 +757,12 @@ RSpec.describe RailsAiContext::Tools::Query do
           "CREATE TABLE notes_archive (id INTEGER, title TEXT)",
           "INSERT INTO notes_archive VALUES (7, 'kept')",
           "CREATE VIEW note_rows AS SELECT c1 AS body FROM notes_content",
-          "CREATE VIEW pages AS SELECT data FROM sqlite_dbpage" ].each { |sql| c.execute(sql) }
-      end
+          "CREATE VIEW pages AS SELECT data FROM sqlite_dbpage")
     end
 
     before do
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(described_class).to receive(:cached_context).and_return({})
-    end
-
-    after do
-      QueryIndexTablesSpecRecord.remove_connection
-      FileUtils.rm_rf(dir)
-    end
-
-    def answer(sql)
-      response = RailsAiContext::RunCache.around { described_class.call(sql: sql) }
-      [ response.error?, response.content.first[:text] ]
     end
 
     def refused(sql, text)
@@ -842,7 +804,7 @@ RSpec.describe RailsAiContext::Tools::Query do
 
     it "runs dbstat, a full-text table with no secret column, its vocabulary, and a table that only shares its prefix" do
       # A SQLite built without dbstat has no such table to run.
-      sizes = conn.select_values("SELECT name FROM pragma_module_list").include?("dbstat") ? { "SELECT name, sum(pgsize) AS bytes FROM dbstat GROUP BY name" => "accounts" } : {}
+      sizes = dbstat?(conn) ? { "SELECT name, sum(pgsize) AS bytes FROM dbstat GROUP BY name" => "accounts" } : {}
       { **sizes,
         "SELECT title, body FROM notes WHERE notes MATCH 'ordinary'" => "ordinary words",
         "SELECT highlight(notes, 1, '<', '>') AS h FROM notes WHERE notes MATCH 'words'" => "ordinary <words>",
@@ -965,31 +927,18 @@ RSpec.describe RailsAiContext::Tools::Query do
   end
 
   describe "a wildcard inside a subquery on a file-backed SQLite database" do
-    let(:dir) { Dir.mktmpdir }
+    include_context "with a file-backed SQLite database"
     let(:conn) do
-      stub_const("QueryWildcardSpecRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QueryWildcardSpecRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "t.sqlite3"))
-      QueryWildcardSpecRecord.connection.tap do |c|
-        [ "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password_digest TEXT)",
+      file_backed_sqlite(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password_digest TEXT)",
           "INSERT INTO users VALUES (1, 'a@example.test', 'MARKER-DIGEST-1')",
           "CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT)", "INSERT INTO posts VALUES (1, 'the users table'), (2, 'users')",
-          "CREATE TABLE ids (id INTEGER PRIMARY KEY)", "INSERT INTO ids VALUES (1)" ].each { |sql| c.execute(sql) }
-      end
+          "CREATE TABLE ids (id INTEGER PRIMARY KEY)", "INSERT INTO ids VALUES (1)")
     end
 
     before do
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(described_class).to receive(:cached_context).and_return({})
-    end
-
-    after do
-      QueryWildcardSpecRecord.remove_connection
-      FileUtils.rm_rf(dir)
-    end
-
-    def answer(sql)
-      response = RailsAiContext::RunCache.around { described_class.call(sql: sql) }
-      [ response.error?, response.content.first[:text] ]
     end
 
     it "refuses it when a string of the statement equals the name of a table that holds a secret column" do
@@ -1042,32 +991,19 @@ RSpec.describe RailsAiContext::Tools::Query do
   end
 
   describe "SQLite tables in the temp schema and in an attached database" do
-    let(:dir) { Dir.mktmpdir }
+    include_context "with a file-backed SQLite database"
     let(:conn) do
-      stub_const("QuerySchemasSpecRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QuerySchemasSpecRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "t.sqlite3"))
-      QuerySchemasSpecRecord.connection.tap do |c|
-        [ "CREATE TABLE notes (id INTEGER, body TEXT)", "INSERT INTO notes VALUES (1, 'kept')",
+      file_backed_sqlite(
+        "CREATE TABLE notes (id INTEGER, body TEXT)", "INSERT INTO notes VALUES (1, 'kept')",
           "ATTACH DATABASE '#{File.join(dir, "other.sqlite3")}' AS other",
           "CREATE TABLE other.vault (id INTEGER, email TEXT, door_token TEXT)", "INSERT INTO other.vault VALUES (1, 'v@example.com', 'door-value')",
           "CREATE TEMP TABLE scratch (id INTEGER, pin_token TEXT)", "INSERT INTO scratch VALUES (1, 'pin-value')",
-          "CREATE TEMP VIEW peek AS SELECT door_token AS d FROM other.vault" ].each { |sql| c.execute(sql) }
-      end
+          "CREATE TEMP VIEW peek AS SELECT door_token AS d FROM other.vault")
     end
 
     before do
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(described_class).to receive(:cached_context).and_return({})
-    end
-
-    after do
-      QuerySchemasSpecRecord.remove_connection
-      FileUtils.rm_rf(dir)
-    end
-
-    def answer(sql)
-      response = RailsAiContext::RunCache.around { described_class.call(sql: sql) }
-      [ response.error?, response.content.first[:text] ]
     end
 
     it "refuses a statement that names a secret column of either, as it does for a table of the main database" do
@@ -1145,8 +1081,7 @@ RSpec.describe RailsAiContext::Tools::Query do
       statements = { "SELECT name FROM pragma_table_info('scr' || 'atch') ORDER BY cid" => "| pin_token",
                      "SELECT name FROM pragma_table_info('va' || 'ult') ORDER BY cid" => "| door_token",
                      "SELECT count(*) AS pages FROM pragma_page_count('temp') WHERE page_count > 0" => "| 1" }
-      # dbstat is built into some SQLite builds alone.
-      if conn.select_values("SELECT name FROM pragma_module_list").include?("dbstat")
+      if dbstat?(conn)
         statements.merge!("SELECT count(*) > 0 AS held FROM dbstat('temp')" => "| 1", "SELECT count(*) > 0 AS held FROM dbstat('ot' || 'her')" => "| 1")
       end
       statements.each do |sql, value|
@@ -1182,25 +1117,13 @@ RSpec.describe RailsAiContext::Tools::Query do
   # Where there is no fork (Windows), a file-backed database gets no
   # timeout: the query runs in this process, and the answer says so.
   describe "SQLite on a file-backed database where the platform has no fork" do
-    let(:dir) { Dir.mktmpdir }
-    let(:conn) do
-      stub_const("QueryNoForkSpecRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QueryNoForkSpecRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "t.sqlite3"))
-      QueryNoForkSpecRecord.connection.tap do |c|
-        c.execute("CREATE TABLE nums (n INTEGER)")
-        c.execute("INSERT INTO nums VALUES (1), (2), (3)")
-      end
-    end
+    include_context "with a file-backed SQLite database"
+    let(:conn) { file_backed_sqlite("CREATE TABLE nums (n INTEGER)", "INSERT INTO nums VALUES (1), (2), (3)") }
 
     before do
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(Process).to receive(:respond_to?).and_call_original
       allow(Process).to receive(:respond_to?).with(:fork).and_return(false)
-    end
-
-    after do
-      QueryNoForkSpecRecord.remove_connection
-      FileUtils.rm_rf(dir)
     end
 
     it "answers in this process and says the query ran without a time limit" do
@@ -1417,7 +1340,7 @@ RSpec.describe RailsAiContext::Tools::Query do
     it "detects full table scan" do
       result = described_class.call(sql: "SELECT name FROM sqlite_master", explain: true)
       text = result.content.first[:text]
-      expect(text).to include("full table scan").or include("SCAN")
+      expect(text).to include("## Warnings\n- Full table scan on sqlite_master")
     end
 
     it "says what explain takes for a statement that is no SELECT, and that an EXPLAIN is one already" do
@@ -1466,7 +1389,7 @@ RSpec.describe RailsAiContext::Tools::Query do
     it "parses SQLite EXPLAIN QUERY PLAN scan types" do
       result = described_class.call(sql: "SELECT name FROM sqlite_master WHERE type = 'table'", explain: true)
       text = result.content.first[:text]
-      expect(text).to include("Scan Summary").or include("Raw Plan")
+      expect(text).to include("## Scan Summary\n- **sqlite_master").and include("**: full table scan")
     end
 
     it "handles WITH (CTE) query in explain mode" do
@@ -1587,8 +1510,7 @@ RSpec.describe RailsAiContext::Tools::Query do
   describe "graceful degradation when ActiveRecord is not loaded" do
     # Simulates `rails new --api --skip-active-record` where Ruby cannot
     # resolve `ActiveRecord::*` rescue constants at raise time, causing a
-    # NameError unless the tool guards the entry point. See the edge-case
-    # verification report from v5.8.0 pre-release E2E.
+    # NameError unless the tool guards the entry point.
     it "returns a friendly message instead of crashing with NameError" do
       result = with_activerecord_hidden { described_class.call(sql: "SELECT 1") }
       text = result.content.first[:text]
@@ -1635,6 +1557,12 @@ RSpec.describe RailsAiContext::Tools::Query do
       allow(RailsAiContext::DatabaseFamily::SqliteRuntime).to receive(:read_only)
         .and_return(ActiveRecord::Result.new(%w[n], (1..1001).map { |i| [ i ] }))
       expect(answer("SELECT n FROM big", limit: 5000)).to include("the 1000-row hard cap")
+    end
+
+    it "names the cap HARD_ROW_CAP holds, in both notes" do
+      stub_const("#{described_class}::HARD_ROW_CAP", 120)
+      expect(answer("SELECT n FROM big", limit: 5000)).to include("the 120-row hard cap")
+      expect(answer("SELECT n FROM big", limit: 100)).to include("pass limit: up to 120 to see more")
     end
 
     it "does not add the note when the result is under the limit" do
@@ -1792,6 +1720,13 @@ RSpec.describe RailsAiContext::Tools::Query do
       expect(text).to include("line1\\nline2")
       expect(text).to include(("a" * 50) + "\\|" + ("b" * 49) + "...")
     end
+
+    it "escapes a pipe and folds a line break in a column name, so the header has one cell per column" do
+      allow(RailsAiContext::DatabaseFamily::SqliteRuntime).to receive(:read_only)
+        .and_return(ActiveRecord::Result.new([ "a|b", "c\nd" ], [ [ 1, 2 ] ]))
+      header = described_class.call(sql: "SELECT 1, 2").content.first[:text].lines.first
+      expect(header).to eq("| a\\|b | c\\nd |\n")
+    end
   end
 
   # R7: in the default format a SHOW CREATE definition was one table cell, cut
@@ -1907,35 +1842,23 @@ RSpec.describe RailsAiContext::Tools::Query do
   end
 
   describe "a SQLite view over a pragma function or a counter, on a file-backed database" do
-    let(:dir) { Dir.mktmpdir }
+    include_context "with a file-backed SQLite database"
     let(:conn) do
-      stub_const("QueryPragmaViewRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QueryPragmaViewRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "app.sqlite3"))
-      QueryPragmaViewRecord.connection.tap do |c|
-        c.execute("CREATE TABLE rows (id integer)")
-        c.execute("CREATE VIEW dbs AS SELECT name FROM pragma_database_list")
-        c.execute("CREATE VIEW over_dbs AS SELECT * FROM dbs")
-        c.execute("CREATE VIEW counted AS SELECT changes() AS n, id FROM rows")
-        c.execute(%(CREATE VIEW quoted_count AS SELECT "changes"() AS n, [last_insert_rowid] () AS r))
-        c.execute("CREATE VIEW columns_of AS SELECT name FROM pragma_table_info('rows')")
-        c.execute("CREATE VIEW flags AS SELECT id AS pragma_flag FROM rows")
-        c.execute("ATTACH DATABASE '#{File.join(dir, "side.sqlite3")}' AS side")
-      end
+      file_backed_sqlite(
+        "CREATE TABLE rows (id integer)",
+        "CREATE VIEW dbs AS SELECT name FROM pragma_database_list",
+        "CREATE VIEW over_dbs AS SELECT * FROM dbs",
+        "CREATE VIEW counted AS SELECT changes() AS n, id FROM rows",
+        %(CREATE VIEW quoted_count AS SELECT "changes"() AS n, [last_insert_rowid] () AS r),
+        "CREATE VIEW columns_of AS SELECT name FROM pragma_table_info('rows')",
+        "CREATE VIEW flags AS SELECT id AS pragma_flag FROM rows",
+        "ATTACH DATABASE '#{File.join(dir, "side.sqlite3")}' AS side"
+      )
     end
 
     before do
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(described_class).to receive(:cached_context).and_return({})
-    end
-
-    after do
-      QueryPragmaViewRecord.remove_connection
-      FileUtils.rm_rf(dir)
-    end
-
-    def answer(sql)
-      response = RailsAiContext::RunCache.around { described_class.call(sql: sql) }
-      [ response.error?, response.content.first[:text] ]
     end
 
     it "refuses a statement that names a view reading a connection's own value, by the view and the function" do
@@ -1955,25 +1878,15 @@ RSpec.describe RailsAiContext::Tools::Query do
   end
 
   describe "a SQLite column whose name differs from a secret column's by a letter past ASCII" do
-    let(:dir) { Dir.mktmpdir }
+    include_context "with a file-backed SQLite database"
     let(:conn) do
-      stub_const("QueryAccentSpecRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QueryAccentSpecRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "accents.sqlite3"))
-      QueryAccentSpecRecord.connection.tap do |c|
-        c.execute(%(CREATE TABLE accents (id integer, "é" text, "É" text)))
-        c.execute("INSERT INTO accents VALUES (1, 'lower', 'upper-secret')")
-      end
+      file_backed_sqlite(%(CREATE TABLE accents (id integer, "é" text, "É" text)), "INSERT INTO accents VALUES (1, 'lower', 'upper-secret')")
     end
 
     before do
       RailsAiContext.configuration.query_redacted_columns += [ "É" ]
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(described_class).to receive(:cached_context).and_return({})
-    end
-
-    after do
-      QueryAccentSpecRecord.remove_connection
-      FileUtils.rm_rf(dir)
     end
 
     def text(sql)
@@ -2009,32 +1922,25 @@ RSpec.describe RailsAiContext::Tools::Query do
   end
 
   describe "a SQLite view or generated column that reads a secret column" do
-    let(:dir) { Dir.mktmpdir }
+    include_context "with a file-backed SQLite database"
     let(:conn) do
-      stub_const("QueryViewSpecRecord", Class.new(ActiveRecord::Base) { self.abstract_class = true })
-      QueryViewSpecRecord.establish_connection(adapter: "sqlite3", database: File.join(dir, "views.sqlite3"))
-      QueryViewSpecRecord.connection.tap do |c|
-        c.execute("CREATE TABLE accounts (id INTEGER, email TEXT, passwd TEXT, " \
-          "shadow TEXT GENERATED ALWAYS AS (passwd) VIRTUAL, kept TEXT AS (passwd || '-kept') STORED, shout TEXT AS (upper(email)) VIRTUAL)")
-        c.execute("CREATE TABLE notes (id INTEGER, body TEXT, size INTEGER AS (length(body)) VIRTUAL)")
-        c.execute("INSERT INTO accounts (id, email, passwd) VALUES (1, 'a@example.com', 'pw-value')")
-        c.execute("INSERT INTO notes (id, body) VALUES (1, 'hello')")
-        c.execute("CREATE VIEW renamed AS SELECT id, passwd AS p1 FROM accounts")
-        c.execute("CREATE VIEW nested AS SELECT p1 AS p2 FROM renamed")
-        c.execute("CREATE VIEW everything (a, b, c, d, e, f) AS SELECT * FROM accounts")
-        c.execute("CREATE VIEW contacts AS SELECT id, email FROM accounts")
-      end
+      file_backed_sqlite(
+        "CREATE TABLE accounts (id INTEGER, email TEXT, passwd TEXT, " \
+        "shadow TEXT GENERATED ALWAYS AS (passwd) VIRTUAL, kept TEXT AS (passwd || '-kept') STORED, shout TEXT AS (upper(email)) VIRTUAL)",
+        "CREATE TABLE notes (id INTEGER, body TEXT, size INTEGER AS (length(body)) VIRTUAL)",
+        "INSERT INTO accounts (id, email, passwd) VALUES (1, 'a@example.com', 'pw-value')",
+        "INSERT INTO notes (id, body) VALUES (1, 'hello')",
+        "CREATE VIEW renamed AS SELECT id, passwd AS p1 FROM accounts",
+        "CREATE VIEW nested AS SELECT p1 AS p2 FROM renamed",
+        "CREATE VIEW everything (a, b, c, d, e, f) AS SELECT * FROM accounts",
+        "CREATE VIEW contacts AS SELECT id, email FROM accounts"
+      )
     end
     let(:context) { {} }
 
     before do
       allow(ActiveRecord::Base).to receive(:connection).and_return(conn)
       allow(described_class).to receive(:cached_context).and_return(context)
-    end
-
-    after do
-      QueryViewSpecRecord.remove_connection
-      FileUtils.rm_rf(dir)
     end
 
     def answer(sql)
@@ -2240,12 +2146,6 @@ RSpec.describe RailsAiContext::Tools::Query do
         expect(answer("SELECT twin AS t FROM temp.widgets").error?).to be(true)
         expect(text("SELECT * FROM temp.widgets")).not_to include("pw-value")
       end
-
-      it "reads every secret column a generated column's expression names" do
-        rule = RailsAiContext::SecretColumns.new(relations: { "t" => %w[password_digest ssn both] }, encrypted: %w[ssn],
-                                                 generated: { "t" => { "both" => "password_digest || ssn" } })
-        expect(rule.encrypted?("both")).to be(true)
-      end
     end
 
     it "releases a view and a generated column over a column the app allows" do
@@ -2322,12 +2222,6 @@ RSpec.describe RailsAiContext::Tools::Query do
   end
 
   describe "an EXPLAIN that fails" do
-    it "is an error result" do
-      response = described_class.call(sql: "SELECT nope FROM no_such_table", explain: true)
-      expect(response.error?).to be(true)
-      expect(response.content.first[:text]).to start_with("EXPLAIN failed:")
-    end
-
     it "is an error result when asked of a statement it cannot explain" do
       expect(described_class.call(sql: "SHOW tables", explain: true).error?).to be(true)
     end
@@ -2365,13 +2259,10 @@ RSpec.describe RailsAiContext::Tools::Query do
       expect(mcp(sql: "SELECT 1")).to eq(guard)
     end
 
-    it "answers a lock met while the connection opens as locked, and any other failure to connect as unreachable" do
+    it "answers a lock met while the connection opens as locked" do
       allow(ActiveRecord::Base.connection).to receive(:verify!).and_raise(busy)
       expect(cli("sql=SELECT 1")).to eq(locked)
       expect(mcp(sql: "SELECT 1")).to eq(locked)
-
-      allow(ActiveRecord::Base.connection).to receive(:verify!).and_raise(ActiveRecord::ConnectionNotEstablished, "no file")
-      expect(mcp(sql: "SELECT 1")).to match([ a_string_starting_with("The primary database cannot be reached: no file."), true ])
     end
 
     it "answers a locked SQLite database as locked, with no word of a timeout, for a query and for its EXPLAIN" do

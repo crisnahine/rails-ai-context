@@ -105,18 +105,33 @@ module RailsAiContext
     FORMAT_EXTENSIONS = (RAW_FORMAT_EXTENSIONS + %w[turbo_stream pdf zip]).freeze
     LOCALE = /\A[a-z]{2}(?:[-_][A-Z]{2})?\z/
 
+    # Booted, every type the app registers is a format too (`Mime::Type.register "text/x-amp-html", :amp`):
+    # Rails' path parser reads Mime's set once Action View loads. The static tier never runs the registration.
+    def format_extensions
+      return FORMAT_EXTENSIONS unless app_mime_types?
+
+      FORMAT_EXTENSIONS | Mime::SET.symbols.map(&:to_s)
+    end
+
+    def app_mime_types?
+      return false if RailsAiContext.static_tier?
+
+      !defined?(Mime::SET).nil?
+    end
+
     # @param path [String] a view path such as "posts/show.fr.html+mobile.erb"
-    # @param locales [Array<String>] the app's available locales, which Rails reads in any spelling (`zh-Hant`)
+    # @param locales [Array<String>, #call, nil] the app's available locales, which Rails reads in any
+    #   spelling (`zh-Hant`), or what returns them when first needed; nil when they are unknown
     # @return [String, nil] the locale and variant the file renders for, and the template name it shares
-    def alternate_of(path, locales = nil)
+    def alternate_of(path, locales)
       base = File.basename(path.to_s)
       return nil if base.empty?
 
       rest = base.sub(/\.[^.+]+\z/, "")
       variant = rest[/\+([^.]*)\z/, 1]
       segments = rest.sub(/\+[^.]*\z/, "").split(".")
-      segments.pop if segments.size > 1 && FORMAT_EXTENSIONS.include?(segments.last)
-      locale = segments.pop if segments.size > 1 && (segments.last.match?(LOCALE) || Array(locales).include?(segments.last))
+      segments.pop if segments.size > 1 && format_segment?(segments.last, locales)
+      locale = segments.pop if segments.size > 1 && (segments.last.match?(LOCALE) || app_locale?(segments.last, locales))
       parts = [ ("`#{locale}` locale" if locale), ("`#{variant}` variant" if variant.present?) ].compact
       return nil if parts.empty? || segments.empty?
 
@@ -124,11 +139,24 @@ module RailsAiContext
     end
 
     # @param path [String] a view path such as "posts/_post.json.jbuilder"
+    # @param locales the app's available locales, as for alternate_of
     # @return [String, nil] the format its name renders for ("json"), or nil
     #   for a name that gives none, which Rails serves in any format
-    def format_of(path)
+    def format_of(path, locales)
       segments = File.basename(path.to_s).sub(/\.[^.+]+\z/, "").sub(/\+[^.]*\z/, "").split(".")
-      segments.last if segments.size > 1 && FORMAT_EXTENSIONS.include?(segments.last)
+      segments.last if segments.size > 1 && format_segment?(segments.last, locales)
+    end
+
+    # The one rule format_of and alternate_of read a segment by. Without the app's own Mime registrations, a segment
+    # past the name that is no locale may be a format (`index.xls.erb`); with the locales unknown, every such one is.
+    def format_segment?(segment, locales)
+      return true if format_extensions.include?(segment)
+
+      !app_mime_types? && segment.match?(/\A\w+\z/) && !segment.match?(LOCALE) && !app_locale?(segment, locales)
+    end
+
+    def app_locale?(segment, locales)
+      Array(locales.respond_to?(:call) ? locales.call : locales).include?(segment)
     end
 
     # Labelled by the handler: html, csv and the like render raw, so their tags print as written.
@@ -171,12 +199,12 @@ module RailsAiContext
     # path: relative to app/views, or spelled from the app root.
     # Tried under every views root, so an engine's or plugin's view resolves too. A
     # refusal other than "not here" is the answer wherever it comes from.
-    def locate(root, path)
+    def locate(root, path, locales)
       path = path.to_s.delete_prefix("app/views/")
       refusal = nil
 
       PathResolver.view_dirs(root).each do |views|
-        result = locate_under(views, root, path)
+        result = locate_under(views, root, path, locales)
         return result if result.ok?
 
         refusal ||= result.refusal unless result.refusal == :missing
@@ -185,11 +213,11 @@ module RailsAiContext
       SafePath::Resolution.new(realpath: nil, relative: nil, refusal: refusal || :missing)
     end
 
-    def locate_under(views, root, path)
+    def locate_under(views, root, path, locales)
       guard = SafePath.locate(path, under: views, root: root)
       return SafePath::Resolution.new(realpath: nil, relative: nil, refusal: guard.refusal) if guard.refusal && guard.refusal != :missing
 
-      resolved = guard.ok? && File.file?(guard.realpath) ? path : logical_template(views, path)
+      resolved = guard.ok? && File.file?(guard.realpath) ? path : logical_template(views, path, locales)
       return SafePath::Resolution.new(realpath: nil, relative: nil, refusal: :missing) unless resolved
 
       located = SafePath.locate(resolved, under: views, root: root)
@@ -199,18 +227,19 @@ module RailsAiContext
     end
     private_class_method :locate_under
 
-    def read(root, path)
-      result = locate(root, path)
+    def read(root, path, locales)
+      result = locate(root, path, locales)
       return [ nil, result ] unless result.ok?
 
       [ RailsAiContext::SafeFile.read(result.realpath), result ]
     end
 
     # "posts/index" names posts/index.html.erb: the html format when one
-    # exists, else the first format alphabetically. Only a plain segment
+    # exists, else the first format alphabetically, and a name with no locale
+    # or variant before a copy that has one, as Rails renders by default. Only a plain segment
     # shape reaches the glob, so it stays literal, and a sensitive match is
     # dropped before it can turn a miss into a different answer.
-    def logical_template(views, path)
+    def logical_template(views, path, locales)
       return nil unless path.match?(LOGICAL_PATH)
 
       matches = PathResolver.glob(views, "#{path}.*")
@@ -220,6 +249,8 @@ module RailsAiContext
         .sort
       return nil if matches.empty?
 
+      plain = matches.reject { |m| alternate_of(m, locales) }
+      matches = plain unless plain.empty?
       matches.find { |m| m.include?(".html.") || m.end_with?(".html") } || matches.first
     end
     private_class_method :logical_template

@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require "set"
-
 module RailsAiContext
   module Introspectors
     # One reader for the filter macros a controller body declares.
@@ -101,7 +99,7 @@ module RailsAiContext
         RunCache.fetch([ :controller_declarations, root.to_s, within.to_s, source ]) do
           # A tool reading each route's base controller walks the same concerns for every route.
           cache ||= RunCache.fetch([ :controller_concern_walks ]) { {} }
-          ClassDeclarations.for(within, lookup: ->(name) { base_file(root, name) }, keys: %i[filters settings_calls], listeners: CHAIN_LISTENERS,
+          ClassDeclarations.for(within, keys: %i[filters settings_calls], listeners: CHAIN_LISTENERS,
                                         root: root.to_s, prefer: "controller", source: source, cache: cache, bases: bases(root, within, source))
         end
       end
@@ -114,16 +112,13 @@ module RailsAiContext
         SuperclassChain.superclasses(within.to_s, source, source_of, onward: onward).map { |name| [ name, base_file(root, name) ] }
       end
 
-      # actionpack and actionview declare callbacks only in class macros (allow_browser), so including one of theirs adds none.
-      SILENT_FRAMEWORK = "ActionView::"
-
       # The walk skips a module excluded_concerns names, but a filter one adds
       # (ActiveStorage::SetBlob's set_blob) still runs.
       def outside_modules(mixins, root, within)
         mixins.filter_map do |mixin|
           name = mixin[:name].to_s
           next unless mixin[:ancestor] && !mixin[:inline]
-          next unless ConcernMembership.candidate?(name) && ConcernMembership.excluded?(name) && !name.start_with?(SILENT_FRAMEWORK)
+          next unless ConcernMembership.candidate?(name) && ConcernMembership.excluded?(name)
 
           name unless ConcernPaths.module_source(root.to_s, name, prefer: "controller", within: within, line: mixin[:location])
         end
@@ -258,8 +253,8 @@ module RailsAiContext
         if opts[:if]
           # When the condition compares action_name the AST can say which
           # action it names; that is worth more than the line itself.
-          actions = action_condition(entry[:option_nodes]&.[](:if))
-          out[:if] = actions ? %(action_name == "#{actions.first}") : condition_text(opts[:if], sources[:if])
+          action = action_condition(entry[:option_nodes]&.[](:if))
+          out[:if] = action ? %(action_name == "#{action}") : condition_text(opts[:if], sources[:if])
         end
         out
       end
@@ -287,10 +282,9 @@ module RailsAiContext
         receiver = node.receiver
         return nil unless receiver.is_a?(Prism::CallNode) && receiver.name == :action_name && receiver.receiver.nil?
 
-        case node.arguments&.arguments&.first
-        when Prism::StringNode then [ node.arguments.arguments.first.unescaped ]
-        when Prism::SymbolNode then [ node.arguments.arguments.first.unescaped ]
-        end
+        # Only a string: action_name is a String, so `action_name == :create` is never true and names no action.
+        argument = node.arguments&.arguments&.first
+        argument.unescaped if argument.is_a?(Prism::StringNode)
       end
 
       def lambda_body(node)

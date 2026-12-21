@@ -49,18 +49,26 @@ RSpec.describe RailsAiContext::Introspectors::SchemaIntrospector, skip: (ENV["RA
     conn.execute("DROP TABLE IF EXISTS rac_pg_fk_posts CASCADE; DROP TABLE IF EXISTS rac_pg_fk_users CASCADE")
   end
 
-  # PostgreSQL's connection.indexes lists the index behind a unique or exclusion constraint; the dumper writes the constraint alone.
-  it "lists the constraint and not the index a unique or exclusion constraint owns" do
+  # PostgreSQL's connection.indexes lists the index behind a unique or exclusion constraint. From Rails 7.1 the
+  # dumper writes the constraint alone; Rails 7.0 reads no such constraints and writes each as a t.index.
+  it "lists the constraint and not the index a unique or exclusion constraint owns, as the running Rails dumps it" do
     conn.execute("DROP TABLE IF EXISTS rac_pg_owned")
     conn.execute("CREATE TABLE rac_pg_owned (n integer, m integer, k integer, CONSTRAINT rac_uniq_n UNIQUE (n), CONSTRAINT rac_excl_m EXCLUDE USING btree (m WITH =))")
     conn.execute("CREATE INDEX rac_idx_k ON rac_pg_owned (k)")
 
     entry = introspector.send(:table_entry, "rac_pg_owned")
+    index_names = entry[:indexes].map { |idx| idx[:name] }
 
     expect(conn.indexes("rac_pg_owned").map(&:name)).to include("rac_uniq_n", "rac_excl_m")
-    expect(entry[:indexes].map { |idx| idx[:name] }).to eq(%w[rac_idx_k])
-    expect(entry[:unique_constraints].map { |c| c[:name] }).to eq(%w[rac_uniq_n])
-    expect(entry[:exclusion_constraints].map { |c| c[:name] }).to eq(%w[rac_excl_m])
+    if conn.respond_to?(:unique_constraints)
+      expect(index_names).to eq(%w[rac_idx_k])
+      expect(entry[:unique_constraints].map { |c| c[:name] }).to eq(%w[rac_uniq_n])
+      expect(entry[:exclusion_constraints].map { |c| c[:name] }).to eq(%w[rac_excl_m])
+    else
+      expect(index_names).to eq(%w[rac_excl_m rac_idx_k rac_uniq_n])
+      expect(entry[:indexes].find { |idx| idx[:name] == "rac_uniq_n" }).to include(unique: true)
+      expect(entry.values_at(:unique_constraints, :exclusion_constraints)).to eq([ nil, nil ])
+    end
   ensure
     conn.execute("DROP TABLE IF EXISTS rac_pg_owned")
   end

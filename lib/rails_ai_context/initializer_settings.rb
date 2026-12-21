@@ -63,8 +63,6 @@ module RailsAiContext
     MAX_DEPTH = 1000
     # Rails globs these through a link, which neither search below follows.
     BOOT_GLOBS = %w[config/initializers/**/*.rb config/environments/*.rb].freeze
-    # A block in these runs before .rails-ai-context.yml is read, and a key it assigns keeps the YAML off that key.
-    BEFORE_YAML = %r{\Aconfig/(?:application|environments/[^/]+)\.rb\z}
     MARKERS = %w[RailsAiContext rails_ai_context].freeze
     GEMSPEC = "rails-ai-context.gemspec"
 
@@ -73,14 +71,6 @@ module RailsAiContext
     CONDITIONAL_NODES = %i[if unless case case_match].freeze
 
     module_function
-
-    # Every Ruby file of the app that names the gem, however the boot reaches it.
-    #
-    # @raise [ConfigurationError] naming the first line it could not read
-    def apply!(root, config = RailsAiContext.configuration)
-      refusal = apply(root, config).first
-      raise ConfigurationError, refusal.message if refusal
-    end
 
     # A line this reader cannot follow, which keeps the static tier from serving; `reason` is a refusal's own, which a file
     # that does not parse carries.
@@ -108,7 +98,7 @@ module RailsAiContext
       defaults = Configuration.new
       (KEYS - refused).each do |key|
         added = found.values.flat_map { |each| each.values[key] }
-        added += defaults.public_send(key) if found.any? { |relative, each| relative.match?(BEFORE_YAML) && each.assigned.include?(key) }
+        added += defaults.public_send(key) if found.any? { |relative, each| relative.match?(Configuration::BEFORE_YAML) && each.assigned.include?(key) }
         config.public_send(:"#{key}=", (config.public_send(key) + added.map(&:to_s)).uniq) if added.any?
       end
       refusals
@@ -227,16 +217,11 @@ module RailsAiContext
 
     # An elsif or an else shares its if's end, so prism 1 gives it the empty closing too; the if is the opener.
     def unclosed_line(root)
-      stack = [ root ]
-      lines = []
-      until stack.empty?
-        node = stack.pop
+      Introspectors::AstWalk.each(root).filter_map do |node|
         closing = (node.closing_loc if node.respond_to?(:closing_loc)) || (node.end_keyword_loc if node.respond_to?(:end_keyword_loc))
         branch = node.is_a?(Prism::ElseNode) || (node.respond_to?(:if_keyword_loc) && node.if_keyword_loc&.slice == "elsif")
-        lines << node.location.start_line if closing&.length&.zero? && !branch
-        stack.concat(node.compact_child_nodes)
-      end
-      lines.max
+        node.location.start_line if closing&.length&.zero? && !branch
+      end.max
     end
 
     def too_deep?(node)
@@ -267,7 +252,6 @@ module RailsAiContext
         @config = config
         @methods = 0
         @roots = []
-        @elements = []
         @used = [ false ]
         @consumed = Set.new.compare_by_identity
         @statements = Set.new.compare_by_identity
@@ -290,16 +274,116 @@ module RailsAiContext
       end
 
       # A statement's value goes nowhere, but the last one's is the value of what holds it: a block's, a
-      # method's, the parentheses' or a condition's, kept when that is.
+      # method's, the parentheses' or a condition's, kept when that is. Whatever follows a return, next or
+      # raise that a condition may take runs only when it does not, as the selection reader reads it.
       def visit_statements_node(node)
         @statements.merge(@used.last ? node.body[0...-1] : node.body)
-        super
+        leaving = false
+        node.body.each do |statement|
+          leaving ? uncertain { statement.accept(self) } : statement.accept(self)
+          leaving ||= leaves?(statement)
+        end
       end
+
+      LEAVES = %i[raise exit exit! abort fail].freeze
+      # Where a node sits: inside a loop or not, and the error classes a `rescue` around it catches.
+      OUTSIDE = UnbootedSettings::Walk::OUTSIDE
+
+      # A statement that may end the file, block or method early, apart from one that leaves only where the gem is not
+      # there. A stack and a table of answers per context, so each node is read once and no nesting runs out of stack.
+      def leaves?(node)
+        tables = (@leaves ||= Hash.new { |all, context| all[context] = {}.compare_by_identity })
+        stack = [ [ node, OUTSIDE, false ] ]
+        until stack.empty?
+          current, context, done = stack.pop
+          table = tables[context]
+          next if table.key?(current)
+
+          found, parts = exit_parts(current, context)
+          if found || parts.empty? then table[current] = found
+          elsif done then table[current] = parts.any? { |part, inner| tables[inner][part] }
+          else stack.push([ current, context, true ], *parts.map { |part, inner| [ part, inner, false ] })
+          end
+        end
+        tables[OUTSIDE][node]
+      end
+
+      # Whether the node itself leaves, and the parts that leave when it does. Inside a loop a break or next ends only
+      # the loop, a `case`/`in` with no else raises when nothing matches, and a raise its own `rescue` catches stays.
+      def exit_parts(node, context)
+        looping, caught = context
+        case node
+        when Prism::ReturnNode then [ true, [] ]
+        when Prism::NextNode, Prism::BreakNode then [ !looping, [] ]
+        when Prism::CallNode then [ node.receiver.nil? && leaving_call?(node, caught), [] ]
+        when Prism::WhileNode, Prism::UntilNode, Prism::ForNode then [ false, along([ node.statements ], [ true, caught ]) ]
+        when Prism::CaseMatchNode then [ node.else_clause.nil?, along([ *node.conditions, node.else_clause ], context) ]
+        when Prism::BeginNode
+          inside = [ looping, caught | rescued(node.rescue_clause) ]
+          [ false, along([ node.statements ], inside) + along([ node.rescue_clause, node.else_clause, node.ensure_clause ], context) ]
+        when Prism::RescueModifierNode
+          [ false, along([ node.expression ], [ looping, caught | [ StandardError ] ]) + along([ node.rescue_expression ], context) ]
+        else [ false, along(branches(node), context) ]
+        end
+      end
+
+      # A raise, fail, exit or abort leaves unless a `rescue` around it catches what it raises.
+      def leaving_call?(node, caught)
+        return false unless LEAVES.include?(node.name)
+
+        raised = UnbootedSettings::EXIT_RAISES.fetch(node.name.to_s) { raised_class(node.arguments&.arguments&.first) }
+        raised.nil? || caught.none? { |klass| raised <= klass }
+      end
+
+      # The class `raise "x"`, `raise KeyError` or `raise KeyError.new("x")` raises; nil for a bare raise, which raises
+      # again what a `rescue` holds, and for a class that is not Ruby's own.
+      def raised_class(first)
+        first = first.receiver if first.is_a?(Prism::CallNode) && first.name == :new
+        case first
+        when Prism::StringNode, Prism::InterpolatedStringNode then RuntimeError
+        else error_class(first)
+        end
+      end
+
+      # The classes a chain of `rescue` clauses catches: StandardError for one that names none.
+      def rescued(clause)
+        caught = []
+        while clause
+          caught.concat(clause.exceptions.empty? ? [ StandardError ] : clause.exceptions.filter_map { |name| error_class(name) })
+          clause = clause.subsequent
+        end
+        caught
+      end
+
+      def error_class(node)
+        case node
+        when Prism::ConstantReadNode then UnbootedSettings::ERRORS[node.name.to_s]
+        when Prism::ConstantPathNode then UnbootedSettings::ERRORS[node.name.to_s] if node.parent.nil?
+        end
+      end
+
+      def branches(node)
+        case node
+        when Prism::StatementsNode then node.body
+        when Prism::ParenthesesNode then [ node.body ]
+        when Prism::ElseNode, Prism::WhenNode, Prism::InNode, Prism::EnsureNode then [ node.statements ]
+        when Prism::IfNode
+          absent = node.predicate.is_a?(Prism::CallNode) && node.predicate.name == :! && guard?(node.predicate.receiver)
+          [ (node.statements unless absent), node.subsequent ]
+        when Prism::UnlessNode then [ (node.statements unless guard?(node.predicate)), node.else_clause ]
+        when Prism::CaseNode then [ *node.conditions, node.else_clause ]
+        when Prism::RescueNode then [ node.statements, node.subsequent ]
+        when Prism::AndNode, Prism::OrNode then [ node.left, node.right ]
+        else []
+        end
+      end
+
+      def along(parts, context) = parts.compact.map { |part| [ part, context ] }
 
       %i[parentheses if unless case case_match begin].each do |type|
         define_method(:"visit_#{type}_node") do |node|
           @used.push(!@statements.include?(node))
-          guard = type == :if && node.predicate.is_a?(Prism::DefinedNode)
+          guard = type == :if && guard?(node.predicate)
           CONDITIONAL_NODES.include?(type) && !guard ? uncertain { super(node) } : super(node)
         ensure
           @used.pop
@@ -486,7 +570,7 @@ module RailsAiContext
           refuse(node, root_name(node.receiver)) unless API.include?(node.read_name)
           return node.value.accept(self)
         end
-        return super_write(node) unless root?(node.receiver) && KEYS.include?(node.read_name)
+        return visit_child_nodes(node) unless root?(node.receiver) && KEYS.include?(node.read_name)
 
         @consumed << node.receiver
         case yield
@@ -494,11 +578,7 @@ module RailsAiContext
         when :remove then @found.assigned << node.read_name
         else refuse(node, node.read_name)
         end
-        super_write(node)
-      end
-
-      def super_write(node)
-        node.compact_child_nodes.each { |child| child.accept(self) }
+        visit_child_nodes(node)
       end
 
       # The literals a setter is given, `key = key + [...]` and `key = key | [...]` among them.
@@ -579,11 +659,9 @@ module RailsAiContext
           return refuse(node, key) if param == :unread
 
           frame = [ param, key ]
-          @elements.push(frame)
           @frames[param] << frame
           visit(block)
           @frames[param].pop
-          @elements.pop
           @consumed << block
         end
       end
@@ -627,15 +705,11 @@ module RailsAiContext
         @consumed << node.receiver
         @consumed << unwrap(node.receiver)
         refuse(node, frame.last) if mutator?(node.name) || node.block
-        super_call(node)
+        visit_child_nodes(node)
       end
 
       def mutator?(name)
         name.end_with?("!") || MUTATORS.include?(name)
-      end
-
-      def super_call(node)
-        node.compact_child_nodes.each { |child| child.accept(self) }
       end
 
       def add(node, key, values, assigned: false)
@@ -649,14 +723,9 @@ module RailsAiContext
       # Whether the value written picks among literals at run time (`ENV["X"] ? a : b`).
       def chosen?(node)
         nodes = node.respond_to?(:arguments) ? node.arguments&.arguments : [ (node.value if node.respond_to?(:value)) ]
-        stack = Array(nodes).compact
-        until stack.empty?
-          current = stack.pop
-          return true if current.is_a?(Prism::IfNode) || current.is_a?(Prism::UnlessNode)
-
-          stack.concat(current.compact_child_nodes)
+        Array(nodes).compact.any? do |value|
+          Introspectors::AstWalk.each(value).any? { |current| current.is_a?(Prism::IfNode) || current.is_a?(Prism::UnlessNode) }
         end
-        false
       end
 
       # The strings a value holds, or nil when it is no literal: a string or a symbol, an array of
@@ -704,6 +773,17 @@ module RailsAiContext
         when Prism::CallNode then node.name == :rails_ai_context ? "config.rails_ai_context" : "RailsAiContext.configuration"
         when Prism::ItLocalVariableReadNode then :it
         else node.name
+        end
+      end
+
+      # `defined?(RailsAiContext)`, alone or with `&&` and a `respond_to?` call on the module, as the generated initializer
+      # writes it; the selection reader's guard? reads the same shapes.
+      def guard?(node)
+        case node
+        when Prism::DefinedNode then gem_constant?(node.value)
+        when Prism::AndNode then guard?(node.left) && guard?(node.right)
+        when Prism::CallNode then node.name == :respond_to? && gem_constant?(node.receiver)
+        else false
         end
       end
 

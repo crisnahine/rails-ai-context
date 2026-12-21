@@ -43,6 +43,7 @@ RSpec.describe RailsAiContext::Introspectors::ModuleAliases do
   end
 
   it "reads the alias under resolve, not a plugin's option of the same name" do
+    write("lib/widget.ts", "")
     write("vite.config.ts", %(export default { plugins: [x({ alias: { "~src": "./lib" } })], resolve: { alias: { "~src": "./src" } } }))
 
     expect(resolve("~src/widget")).to eq(File.join(@root, "src/widget.ts"))

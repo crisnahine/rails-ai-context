@@ -21,14 +21,9 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
   describe "what one mailer declares, renders and previews" do
     let(:tmpdir) { Dir.mktmpdir }
 
-    def write(path, body)
-      FileUtils.mkdir_p(File.dirname(File.join(tmpdir, path)))
-      File.write(File.join(tmpdir, path), body)
-    end
-
     before do
-      write("app/mailers/application_mailer.rb", "class ApplicationMailer < ActionMailer::Base\n  layout \"mailer\"\nend\n")
-      write("app/mailers/user_mailer.rb", <<~RUBY)
+      write_file(tmpdir, "app/mailers/application_mailer.rb", "class ApplicationMailer < ActionMailer::Base\n  layout \"mailer\"\nend\n")
+      write_file(tmpdir, "app/mailers/user_mailer.rb", <<~RUBY)
         class UserMailer < ApplicationMailer
           default from: "users@example.com", reply_to: "help@example.com"
           layout "user_mail"
@@ -41,10 +36,10 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
           def log_delivery; end
         end
       RUBY
-      %w[welcome.html.erb welcome.text.erb reset.text.erb].each { |f| write("app/views/user_mailer/#{f}", "hi") }
-      write("test/mailers/previews/user_mailer_preview.rb", "class UserMailerPreview < ActionMailer::Preview\n  def welcome = UserMailer.welcome\nend\n")
-      write("lib/mailer_previews/admin_mailer_preview.rb", "class AdminMailerPreview < ActionMailer::Preview\n  def digest; end\nend\n")
-      write("config/application.rb", <<~RUBY)
+      %w[welcome.html.erb welcome.text.erb reset.text.erb].each { |f| write_file(tmpdir, "app/views/user_mailer/#{f}", "hi") }
+      write_file(tmpdir, "test/mailers/previews/user_mailer_preview.rb", "class UserMailerPreview < ActionMailer::Preview\n  def welcome = UserMailer.welcome\nend\n")
+      write_file(tmpdir, "lib/mailer_previews/admin_mailer_preview.rb", "class AdminMailerPreview < ActionMailer::Preview\n  def digest; end\nend\n")
+      write_file(tmpdir, "config/application.rb", <<~RUBY)
         module App
           class Application < Rails::Application
             config.active_job.queue_name_prefix = "myapp"
@@ -53,7 +48,7 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
           end
         end
       RUBY
-      write("config/initializers/mail.rb", "ActionMailer::Base.register_observer(DeliveryLogObserver)\n")
+      write_file(tmpdir, "config/initializers/mail.rb", "ActionMailer::Base.register_observer(DeliveryLogObserver)\n")
       allow(Rails.application).to receive(:root).and_return(Pathname.new(tmpdir))
       static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
       allow(described_class).to receive(:cached_context).and_return(jobs: static)
@@ -93,11 +88,8 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
         File.write(File.join(outside, "secret_preview.rb"), "class UserMailerPreview < ActionMailer::Preview\n  def leaked; end\nend\n")
         FileUtils.rm(File.join(tmpdir, "test/mailers/previews/user_mailer_preview.rb"))
         File.symlink(File.join(outside, "secret_preview.rb"), File.join(tmpdir, "test/mailers/previews/user_mailer_preview.rb"))
-        write("lib/mailer_previews/broken_preview.rb", "class BrokenPreview < ActionMailer::Preview\n  def x(\n")
-        static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-        allow(described_class).to receive(:cached_context).and_return(jobs: static)
-
-        text = described_class.call(mailer: "UserMailer").content.first[:text]
+        write_file(tmpdir, "lib/mailer_previews/broken_preview.rb", "class BrokenPreview < ActionMailer::Preview\n  def x(\n")
+        text = static_text(mailer: "UserMailer")
         expect(text).not_to include("leaked")
         expect(text).to include("- **Templates:** reset (text), welcome (html, text)")
       end
@@ -110,12 +102,26 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
     end
 
     it "reads the format after a template's locale, and no format from a locale alone" do
-      %w[alert.html.erb alert.es.text.erb notice.es.erb digest.text+phone.erb].each { |f| write("app/views/user_mailer/#{f}", "hi") }
+      %w[alert.html.erb alert.es.text.erb notice.es.erb digest.text+phone.erb].each { |f| write_file(tmpdir, "app/views/user_mailer/#{f}", "hi") }
       expect(static_text(mailer: "UserMailer")).to include("alert (html, text)", "notice (any format)", "digest (text)")
     end
 
+    # Rails reads a template's format only from the mime types it registers, and
+    # reads the app's own locales in any spelling, so zh-Hant is never a format.
+    it "reads no format from a locale outside the two-letter pattern" do
+      %w[hello.zh-Hant.erb hello.html.erb].each { |f| write_file(tmpdir, "app/views/user_mailer/#{f}", "hi") }
+      expect(static_text(mailer: "UserMailer")).to include("hello (any format, html)")
+    end
+
+    it "reads no format from a locale the app declares that the two-letter pattern misses, on the static tier" do
+      allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+      write_file(tmpdir, "config/locales/fil.yml", "fil:\n  hello: Kumusta\n")
+      %w[hello.fil.erb hello.html.erb].each { |f| write_file(tmpdir, "app/views/user_mailer/#{f}", "hi") }
+      expect(static_text(mailer: "UserMailer")).to include("hello (any format, html)")
+    end
+
     it "names the class an interceptor is built from, and says when the argument is not read" do
-      write("config/initializers/mail.rb", <<~RUBY)
+      write_file(tmpdir, "config/initializers/mail.rb", <<~RUBY)
         interceptor = RecipientInterceptor.new(ENV["TO"])
         Mail.register_interceptor(interceptor)
         Mail.register_interceptor(StagingInterceptor.new)
@@ -128,8 +134,8 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
     end
 
     it "names a namespaced constant and the namespaced class a call builds with .new" do
-      write("config/application.rb", "module App\n  class Application < Rails::Application\n    config.action_mailer.interceptors = [Admin::Sandbox]\n  end\nend\n")
-      write("config/initializers/mail.rb", "Mail.register_interceptor(::Admin::Audit.new(ENV[\"TO\"]))\nMail.register_observer(Ops::Log)\n")
+      write_file(tmpdir, "config/application.rb", "module App\n  class Application < Rails::Application\n    config.action_mailer.interceptors = [Admin::Sandbox]\n  end\nend\n")
+      write_file(tmpdir, "config/initializers/mail.rb", "Mail.register_interceptor(::Admin::Audit.new(ENV[\"TO\"]))\nMail.register_observer(Ops::Log)\n")
       text = static_text
 
       expect(text).to include("**Interceptors:** Admin::Sandbox (`config/application.rb`), Admin::Audit (`config/initializers/mail.rb`)")
@@ -137,14 +143,14 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
     end
 
     it "names the class ActionMailer camelizes from a symbol or string, and leaves a computed one unread" do
-      write("config/application.rb", <<~RUBY)
+      write_file(tmpdir, "config/application.rb", <<~RUBY)
         module App
           class Application < Rails::Application
             config.action_mailer.interceptors = [:sandbox_interceptor, "staging_interceptor", interceptor_for(env)]
           end
         end
       RUBY
-      write("config/initializers/mail.rb", <<~RUBY)
+      write_file(tmpdir, "config/initializers/mail.rb", <<~RUBY)
         name = "audit_interceptor"
         ActionMailer::Base.register_interceptor(:audit_interceptor)
         ActionMailer::Base.register_interceptor(name)
@@ -157,14 +163,14 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
     end
 
     it "names the namespaced class a string registers, as ActionMailer constantizes it" do
-      write("config/application.rb", <<~RUBY)
+      write_file(tmpdir, "config/application.rb", <<~RUBY)
         module App
           class Application < Rails::Application
             config.action_mailer.interceptors = ["Admin::Sandbox", "::Top::Guard"]
           end
         end
       RUBY
-      write("config/initializers/mail.rb", <<~RUBY)
+      write_file(tmpdir, "config/initializers/mail.rb", <<~RUBY)
         ActionMailer::Base.register_observers(:audit_observer, "Mail::Logger", Foo::Bar.new)
       RUBY
       text = static_text
@@ -173,7 +179,7 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
     end
 
     it "lists only the class-body declarations, not calls made inside initialize" do
-      write("app/mailers/init_mailer.rb", <<~RUBY)
+      write_file(tmpdir, "app/mailers/init_mailer.rb", <<~RUBY)
         class InitMailer < ApplicationMailer
           default from: "a@b.c"
           def initialize(*)
@@ -190,7 +196,7 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
     end
 
     it "names each constant a config list builds and quotes the rest, never an internal marker" do
-      write("config/application.rb", <<~RUBY)
+      write_file(tmpdir, "config/application.rb", <<~RUBY)
         module App
           class Application < Rails::Application
             config.action_mailer.interceptors = [Admin::Sandbox.new, interceptor_var, "audit_log"]
@@ -212,11 +218,8 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
 
     # load_defaults 6.1 sets deliver_later_queue_name to nil, so mail goes to ActiveJob's default queue.
     it "names ActiveJob's default queue under load_defaults 6.1 or later" do
-      write("config/application.rb", "module App\n  class Application < Rails::Application\n    config.load_defaults 7.1\n  end\nend\n")
-      static = RailsAiContext::Introspectors::JobIntrospector.new(RailsAiContext::StaticApp.new(tmpdir)).static_call
-      allow(described_class).to receive(:cached_context).and_return(jobs: static)
-
-      expect(described_class.call.content.first[:text]).to include("**deliver_later queue:** `default`")
+      write_file(tmpdir, "config/application.rb", "module App\n  class Application < Rails::Application\n    config.load_defaults 7.1\n  end\nend\n")
+      expect(static_text).to include("**deliver_later queue:** `default`")
     end
   end
 
@@ -246,6 +249,15 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
       expect(text).to include("- **SupportMailbox** (`app/mailboxes/support_mailbox.rb`): before_processing :require_user")
     end
 
+    it "shows a block callback with the marker, not as a symbol" do
+      marker = RailsAiContext::Introspectors::Listeners::CallbacksListener::INLINE_BLOCK
+      mailbox_data[:mailboxes].first[:callbacks] = [ { type: "before_processing", method: marker } ]
+      text = described_class.call.content.first[:text]
+
+      expect(text).to include("before_processing #{marker}")
+      expect(text).not_to include(":#{marker}")
+    end
+
     it "leaves mailboxes out of a single mailer's answer" do
       expect(described_class.call(mailer: "UserMailer").content.first[:text]).not_to include("Mailboxes")
     end
@@ -266,6 +278,14 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
       allow(described_class).to receive(:cached_context).and_return({ jobs: { mailers: [] } })
 
       expect(described_class.call.content.first[:text]).to include("_No mailers found._")
+    end
+
+    it "answers a mailer named in an app without mailers as not found, not as an empty list" do
+      allow(described_class).to receive(:cached_context).and_return({ jobs: { mailers: [] } })
+
+      text = described_class.call(mailer: "GhostMailer").content.first[:text]
+      expect(text).to include("Mailer 'GhostMailer' not found.")
+      expect(text).not_to include("No mailers found")
     end
 
     it "says which gem defines a mailer the app does not have, booted, and that a gem may, static" do
@@ -420,45 +440,6 @@ RSpec.describe RailsAiContext::Tools::GetMailers do
         text = described_class.call(mailer: "GhostMailer").content.first[:text]
         expect(text).to include("Mailer 'GhostMailer' not found.")
         expect(text).to include("UserMailer")
-      end
-    end
-
-    context "when the app has no mailers" do
-      before { allow(described_class).to receive(:cached_context).and_return({ jobs: { mailers: [] } }) }
-
-      it "says so plainly" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("_No mailers found._")
-      end
-    end
-
-    context "when introspection failed" do
-      before { allow(described_class).to receive(:cached_context).and_return({ jobs: { error: "boom" } }) }
-
-      it "reports the failure honestly" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Mailer introspection failed: boom")
-      end
-    end
-
-    context "when the jobs introspector is not configured" do
-      before { allow(described_class).to receive(:cached_context).and_return({}) }
-
-      it "says how to enable it" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Add :jobs to introspectors")
-      end
-    end
-
-    context "when running in the static tier" do
-      before do
-        allow(described_class).to receive(:cached_context)
-          .and_return({ jobs: { unavailable: "requires a booted Rails app" } })
-      end
-
-      it "renders the unavailable note" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("[UNAVAILABLE: requires a booted Rails app]")
       end
     end
   end

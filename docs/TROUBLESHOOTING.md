@@ -69,7 +69,8 @@ The guard prevents crashes when the gem isn't loaded. `rails ai:doctor` warns ab
 File system permissions. Check that your user can write to the project directory:
 
 ```bash
-ls -la .mcp.json .cursor/ .vscode/ .github/
+ls -ld .
+ls -la .mcp.json .claude/ .cursor/ .vscode/ .github/ opencode.json .codex/ config/initializers/
 ```
 
 ---
@@ -132,7 +133,7 @@ The Cursor CLI starts a server with only `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TE
 - On Windows, a config that runs `bundle` or `rails-ai-context` itself, without `cmd /d /c`: those are batch files there, which Claude Code, Codex and the other clients that start a server without a shell do not run (`doctor` warns about it). Run the install again; on Windows it writes `cmd /d /c bundle exec rails-ai-context serve`.
 - On Windows, a VS Code entry in a folder of apps whose path holds `&`, `^`, `|`, `<`, `>`, `(` or `)` and no space: VS Code passes `${workspaceFolder}` to cmd unquoted, and cmd reads those characters as its own. Move the folder to a path without them.
 - On macOS or Linux, a config that runs `cmd /d /c ...` or `cmd /c ...`: it was written on Windows, and there is no `cmd` here (`doctor` fails it). Run the install again on this machine, and keep the MCP configs out of git if the team works on both.
-- The Claude Code plugin's server connects with no tools: it tells the session why (no gem for its Ruby, an older one, a Ruby too old, no app, or an app the gem cannot serve) and what to run; `claude --debug` shows the same line as its stderr. With a gem older than 5.38.0 a folder of several apps gets this too; from 5.38.0 the server serves each of them. An engine whose code is all in `lib/` is served through its `test/dummy` or `spec/dummy` app, and with neither it has no app.
+- The Claude Code plugin's server connects with no tools: it tells the session why, naming the Ruby and the folder (no gem for that Ruby, an older one, a Ruby too old, a bundle Claude Code inherited from `bundle exec` that lacks the gem, no app, or an app the gem cannot serve) and what to run; `claude --debug` shows the same line as its stderr. On Windows a folder of several apps gets this too; elsewhere the server serves each of them. An engine whose code is all in `lib/` is served through its `test/dummy` or `spec/dummy` app, and with neither it has no app. From 5.38.0 the gem's own serve refuses the same way whatever stops it, and it keeps an app's bundled copy of any release behind it: a copy that stops before the handshake is answered by the same refusal, with what the copy printed, and one that stops later leaves an error naming that for each request.
 - The Claude Code plugin started in a folder of several apps answers a call with "`app` names the Rails app to answer for, one of: ...": every tool takes `app`, the app's name from that list, which the session-start rules also give. A call whose app's server stops answers with that server's last lines, the same lines `claude --debug` shows; fix what they name, and the app's next call starts its server again. A call to a tool that app's own server does not have names the app and its rails-ai-context version, and one whose Ruby has no copy of the gem names that Ruby and the `gem install` to run with it.
 - The Claude Code plugin's server is listed as failed in `/mcp`, and `claude --debug` shows a `Bundler::GemNotFound` trace in its stderr: Claude Code was started from `bundle exec`, or from a shell holding the `RUBYOPT` or `BUNDLER_SETUP` it sets, for a bundle not installed for the plugin's Ruby, which fails before the plugin runs. Start Claude Code outside `bundle exec`, or unset those two where a shell profile sets them. After a failed start Claude Code skips the server in new sessions for about 15 minutes, so reconnect it in `/mcp` once the cause is fixed.
 
@@ -145,6 +146,16 @@ ruby -v
 ```
 
 For Codex CLI, start `codex` from a shell where `ruby -v` gives the app's Ruby: the server gets `PATH` and the `env_vars` names in `.codex/config.toml` from that shell. A config an earlier release wrote, with this machine's `PATH` saved in its `env` table, goes stale after a Ruby switch; re-run install to replace it.
+
+### What `doctor` reads for the Claude Code plugin
+
+Claude Code starts the plugin's server and one from `.mcp.json` or `claude mcp add`, an HTTP entry under the gem's name included, as two servers and lists every tool twice, so `doctor` looks for both. It reads Claude Code the way a session does, by the folder it started in: that folder's settings and the local settings that reach it (its git repository's, a linked worktree's being its repository's, as [where the plugin runs](GUIDE.md#the-claude-code-plugin) says), every `.mcp.json` from that folder up, the `/mcp` toggles and local servers Claude Code keeps for the repository, the MCP policy in `allowedMcpServers` and `deniedMcpServers` (by name, command or url), and a deployed `managed-mcp.json`, whose servers are then the only ones Claude Code starts, each still subject to `/mcp` and `deniedMcpServers`, and to `allowedMcpServers` where its entry expands a `${VAR}`, and the marketplace policy in `strictKnownMarketplaces` and `blockedMarketplaces`. It follows a `CLAUDE_CONFIG_DIR` set in your settings' `env` block, as Claude Code does.
+
+It does not see settings an organization delivers from the Claude console, through MDM or the Windows registry, and it reads the managed settings files as if all of them were in force; where policy comes that way, its MCP verdicts can be wrong. It checks the shape of `enabledPlugins` only, while Claude Code ignores a whole settings file that breaks its schema elsewhere and says so when it starts: fix such a file first. It looks at the app, the folder `doctor` runs in, the folders above the app that hold it alone, and the folders Claude Code keeps projects for.
+
+The plugin counts where it is enabled, installed for that project, not turned off in `/mcp` and not blocked by policy; then Claude Code's MCP check passes without a `.mcp.json`, and with no AI tools chosen it checks no other tool's config unless that config is broken. Where the plugin runs only for sessions started in another folder, `doctor` names that folder and what turns it on for this one. Where Claude Code never ran, as on CI, what the plugin needs is a warning, not a failure. Where it runs nowhere, `doctor` names why: not installed (with the install that leaves a committed file alone), a local marketplace folder that is gone, its server turned off in `/mcp`, the MCP or marketplace policy, a managed settings file Claude Code cannot read, or a `CLAUDE_CONFIG_DIR` that is empty or not an absolute path, set in the environment or a settings `env` block (`doctor` names which), which leaves each session reading its own folder's.
+
+A second server counts where such a session would start it, and `doctor` names the command that removes it and the folder to run it in: a `.mcp.json` entry comes out where the committed settings turn the plugin on, and is turned off with `/mcp` where only your own settings do.
 
 ### Answers say "Boot did not finish within 20s"
 
@@ -199,7 +210,7 @@ directory. Fixes:
 ### MCP server responds slowly
 
 - Check `config.cache_ttl` - lower values mean more frequent re-introspection
-- Without the `listen` gem, each call first checks the app's files for edits, about 100 ms at 10,000 files; adding `listen` to the development group replaces that check with live reload
+- Each call first checks the app's files for edits, with `listen` or without it: about a millisecond on a small app, about 30 ms at 10,000 files. Adding `listen` does not remove that check; it only lets live reload tell clients when files change
 - Check `config.preset` - `:standard` is faster than `:full`
 - Large schema files (>10MB) slow down schema introspection
 - Run `rails ai:doctor` - it checks schema size and view count
@@ -443,7 +454,7 @@ The gem falls back to Ruby regex if ripgrep isn't available. Search still works,
 
 ## Standalone mode issues
 
-### "Bundler can't find the gem"
+### "Bundler can't find the gem" (`Bundler::GemNotFound` on `rails-ai-context serve`)
 
 Standalone mode boots the app with a small shim, then restores the `$LOAD_PATH` entries `Bundler.setup` stripped and requires the gem. If this fails:
 
@@ -456,9 +467,9 @@ Standalone mode boots the app with a small shim, then restores the `$LOAD_PATH` 
 The file is read from the app root, once, at boot, and an initializer does not replace it: a `configure` block wins only the keys it assigns, key by key ([Precedence](CONFIGURATION.md#precedence)). In standalone mode the initializer contributes nothing at all, since the gem is not loaded while `config/initializers` runs. Check:
 
 1. You are inside the app, or passed `--app-path`. A command run from a subdirectory reads the config of the app root it walks up to, and names it on stderr.
-2. The key is one the gem knows. An unknown key warns on stderr and is ignored.
+2. The key is one the gem knows. An unknown key warns on stderr and is ignored; `custom_tools` is initializer-only.
 3. The file holds `key: value` settings. A file that holds a bare string, a list or a number is ignored with "WARNING: `<path>`: the file holds no `key: value` settings. Ignored."
-4. The file is readable and parses. Corrupted YAML degrades gracefully with a warning.
+4. The file is readable and parses. A directory at that path, an unreadable file or broken YAML warns on stderr and keeps the defaults.
 
 ---
 

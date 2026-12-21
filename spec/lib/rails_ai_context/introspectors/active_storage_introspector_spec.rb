@@ -118,8 +118,9 @@ RSpec.describe RailsAiContext::Introspectors::ActiveStorageIntrospector do
       expect(result[:direct_upload]).to be false
     end
 
-    it "returns installed flag as boolean" do
-      expect(result[:installed]).to be(true).or be(false)
+    # spec_helper boots Combustion without :active_storage.
+    it "returns installed as false when ActiveStorage is not loaded" do
+      expect(result[:installed]).to be false
     end
   end
 
@@ -160,6 +161,48 @@ RSpec.describe RailsAiContext::Introspectors::ActiveStorageIntrospector do
 
         attachments = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:attachments]
         expect(attachments).to eq([ { model: "Widget", name: "photo", type: "has_one_attached" } ])
+      end
+    end
+
+    it "files a nested class's attachment and attachment rules under that class, not the outer model" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "models"))
+        File.write(File.join(dir, "app", "models", "post.rb"), <<~RUBY)
+          class Post < ApplicationRecord
+            has_one_attached :cover
+            class Revision < ApplicationRecord
+              has_one_attached :snapshot
+              validates :snapshot, content_type: [ "image/png" ]
+            end
+            has_many_attached :files
+          end
+        RUBY
+
+        result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
+        expect(result[:attachments].map { |a| [ a[:model], a[:name] ] }).to eq([ %w[Post cover], %w[Post files], %w[Post::Revision snapshot] ])
+        expect(result[:validations]).to eq([ { model: "Post::Revision", attachment: "snapshot", type: "content_type" } ])
+      end
+    end
+
+    it "files a nested class's variants under that class, not the outer model" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "models"))
+        File.write(File.join(dir, "app", "models", "post.rb"), <<~RUBY)
+          class Post < ApplicationRecord
+            has_one_attached :cover do |attachable|
+              attachable.variant :wide, resize_to_limit: [ 1200, 600 ]
+            end
+            class Revision < ApplicationRecord
+              has_one_attached :snapshot do |attachable|
+                attachable.variant :thumb, resize_to_limit: [ 100, 100 ]
+              end
+            end
+            def banner = cover.variant(:banner)
+          end
+        RUBY
+
+        variants = described_class.new(RailsAiContext::StaticApp.new(dir)).call[:variants]
+        expect(variants).to eq([ { model: "Post", name: "wide" }, { model: "Post", name: "banner" }, { model: "Post::Revision", name: "thumb" } ])
       end
     end
 

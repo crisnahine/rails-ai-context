@@ -16,6 +16,15 @@ module RailsAiContext
       # Raw SQL through a connection: a write unless the statement is a literal that only reads.
       CONNECTION_WRITES = %w[execute exec_update exec_insert exec_delete insert update delete].to_set.freeze
       READING_SQL = /\A\s*(?:select|show|pragma|explain|with\b[^;]*\bselect)\b/i
+      # A CTE that deletes (`WITH d AS (DELETE ...) SELECT ...`), `SELECT ... INTO t` and `EXPLAIN ANALYZE DELETE` write too.
+      WRITING_SQL = Regexp.union(SqlGate::BLOCKED_KEYWORDS, /\bINTO\b/i)
+      # EXPLAIN only plans the statement after it unless ANALYZE runs it: `EXPLAIN ANALYZE`, or ANALYZE on in the options
+      # list. PostgreSQL takes the ANALYSE spelling too.
+      EXPLAIN = /\A\s*EXPLAIN\b/i
+      EXPLAIN_RUNS = /\A\s*EXPLAIN\s+ANALY[SZ]E\b/i
+      ANALYZE_OPTION = /(?:\A|,)\s*ANALY[SZ]E(?:\s+(\w+))?\s*(?=,|\z)/i
+      # The app's database is not known here; PostgreSQL's rules read the most quote and comment forms.
+      SQL_FAMILY = DatabaseFamily.of(nil)
       # Rails' own request objects and cache or Redis clients answer these names without touching a record.
       FRAMEWORK_OBJECTS = %w[session cookies flash].to_set.freeze
       CLIENT_NAME = /cache|redis/i
@@ -57,28 +66,33 @@ module RailsAiContext
       end
 
       # What the names in one source stand for: the models, the column names, the instance variables that hold a record
-      # (shared by every method) and the locals that do (per method).
+      # (shared by every method) and the locals that do (per local scope: a def, a class body, a block or a lambda).
       Scope = Struct.new(:models, :columns) do
         def ivars = (@ivars ||= Set.new)
         def locals(owner) = ((@locals ||= {}.compare_by_identity)[owner] ||= Set.new)
       end
 
+      # A def, class or module body starts a fresh set of locals; a block or a lambda also sees the ones around it.
+      HARD_SCOPES = [ Prism::DefNode, Prism::ClassNode, Prism::ModuleNode, Prism::SingletonClassNode ].freeze
+      SOFT_SCOPES = [ Prism::BlockNode, Prism::LambdaNode ].freeze
+
       def database_writes(source, scope)
-        tree = AstCache.parse_string(source).value
+        write_calls(AstCache.parse_string(source).value, scope).map { |node| node.name.to_s }.uniq.sort
+      end
+
+      # The calls in tree that write to the database. context is a larger tree around it (an action's whole
+      # controller), whose assignments name the instance variables that hold a record, as a before_action sets them.
+      def write_calls(tree, scope, context: nil)
+        record_holders(nodes_with_owner(context), scope) if context
         nodes = nodes_with_owner(tree)
         record_holders(nodes, scope)
-        found = Set.new
-        nodes.each do |node, owner|
+        nodes.filter_map do |node, owner|
           next unless node.is_a?(Prism::CallNode) && node.receiver
 
           name = node.name.to_s
-          if connection_write?(node)
-            found << name
-          elsif DATABASE_WRITES.include?(name)
-            found << name if record?(node.receiver, scope, owner) || (!NEEDS_RECORD.include?(name) && !non_record?(node.receiver))
-          end
+          node if connection_write?(node) || (DATABASE_WRITES.include?(name) &&
+            (record?(node.receiver, scope, owner) || (!NEEDS_RECORD.include?(name) && !non_record?(node.receiver))))
         end
-        found.sort
       end
 
       # `connection.execute(sql)` and its siblings, unless the statement is a literal that only reads.
@@ -86,7 +100,24 @@ module RailsAiContext
         return false unless CONNECTION_WRITES.include?(call.name.to_s) && connection?(call.receiver)
 
         sql = call.arguments&.arguments&.first
-        !(sql.is_a?(Prism::StringNode) && sql.unescaped.match?(READING_SQL))
+        !(sql.is_a?(Prism::StringNode) && reading_sql?(sql.unescaped))
+      end
+
+      # Each statement reads, judged with its comments out and its quoted spans blanked, so a keyword in a string
+      # literal, a quoted name or a comment is no write.
+      def reading_sql?(sql)
+        text = SqlScan.mask_quoted(SqlGate.comment_free(sql, SQL_FAMILY), SQL_FAMILY) { true }
+        statements = text.split(";").map(&:strip).reject(&:empty?)
+        statements.any? && statements.all? { |statement| statement.match?(READING_SQL) && (plan_only?(statement) || !statement.match?(WRITING_SQL)) }
+      end
+
+      def plan_only?(statement)
+        return false unless statement.match?(EXPLAIN)
+
+        options = statement[SqlGate::EXPLAIN_OPTIONS, 1]
+        value = options&.scan(ANALYZE_OPTION)&.last
+        analyze = options ? value && (value.first.nil? || !value.first.match?(SqlGate::FALSE_SPELLING)) : statement.match?(EXPLAIN_RUNS)
+        !analyze
       end
 
       def connection?(node)
@@ -97,17 +128,24 @@ module RailsAiContext
         end
       end
 
-      # [node, the def it sits in or nil] for every node.
+      # [node, its scopes] for every node: the local scopes it sits in, innermost last, the tree itself first.
       def nodes_with_owner(tree)
         found = []
-        stack = [ [ tree, nil ] ]
-        while (node, owner = stack.pop)
-          found << [ node, owner ]
-          inner = node.is_a?(Prism::DefNode) ? node : owner
+        stack = [ [ tree, [ tree ].freeze ] ]
+        while (node, scopes = stack.pop)
+          found << [ node, scopes ]
+          inner = case node
+          when *HARD_SCOPES then [ node ].freeze
+          when *SOFT_SCOPES then [ *scopes, node ].freeze
+          else scopes
+          end
           node.compact_child_nodes.each { |child| stack << [ child, inner ] }
         end
         found
       end
+
+      # The scope that declares a local, as prism counts it: depth scopes out from the innermost.
+      def declaring(scopes, depth) = scopes[-1 - depth] || scopes.first
 
       # Locals and ivars assigned a record, block parameters over one, and parameters named for a model.
       def record_holders(nodes, scope)
@@ -116,17 +154,30 @@ module RailsAiContext
           nodes.each do |node, owner|
             case node
             when Prism::LocalVariableWriteNode, Prism::LocalVariableOrWriteNode
-              scope.locals(owner) << node.name if record?(node.value, scope, owner)
+              scope.locals(declaring(owner, node.depth)) << node.name if record?(node.value, scope, owner)
             when Prism::InstanceVariableWriteNode, Prism::InstanceVariableOrWriteNode
               scope.ivars << node.name if record?(node.value, scope, owner)
             when Prism::DefNode
               scope.locals(node).merge(model_named(node.parameters, scope.models))
             when Prism::CallNode
-              params = node.block.is_a?(Prism::BlockNode) && node.block.parameters&.parameters&.requireds
-              scope.locals(owner).merge(params.filter_map { |param| param.name if param.is_a?(Prism::RequiredParameterNode) }) if params && node.receiver && record?(node.receiver, scope, owner)
+              names = block_parameter_names(node.block)
+              scope.locals(node.block).merge(names) if names.any? && node.receiver && record?(node.receiver, scope, owner)
             end
           end
           break if before == scope.ivars.size + scope.instance_variable_get(:@locals).to_h.values.sum(&:size)
+        end
+      end
+
+      # The names a block binds its element to: `|order|`, or `_1` and `it`, which prism reads as locals of those names.
+      def block_parameter_names(block)
+        return [] unless block.is_a?(Prism::BlockNode)
+
+        case (params = block.parameters)
+        when Prism::BlockParametersNode
+          Array(params.parameters&.requireds).filter_map { |param| param.name if param.is_a?(Prism::RequiredParameterNode) }
+        when Prism::NumberedParametersNode then [ :_1 ]
+        when Prism::ItParametersNode then [ :it ]
+        else []
         end
       end
 
@@ -142,7 +193,8 @@ module RailsAiContext
       def record?(node, scope, owner)
         case node
         when Prism::ConstantReadNode, Prism::ConstantPathNode then model?(node.slice.delete_prefix("::"), scope.models)
-        when Prism::LocalVariableReadNode then scope.locals(owner).include?(node.name)
+        when Prism::LocalVariableReadNode then scope.locals(declaring(owner, node.depth)).include?(node.name)
+        when Prism::ItLocalVariableReadNode then scope.locals(owner.last).include?(:it)
         when Prism::InstanceVariableReadNode then scope.ivars.include?(node.name)
         when Prism::CallNode then !node.receiver.nil? && !returns_value?(node, scope) && record?(node.receiver, scope, owner)
         when Prism::OrNode then record?(node.left, scope, owner) || record?(node.right, scope, owner)

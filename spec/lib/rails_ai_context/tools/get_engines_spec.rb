@@ -103,43 +103,14 @@ RSpec.describe RailsAiContext::Tools::GetEngines do
       end
     end
 
-    context "when the introspector is not configured" do
-      before { allow(described_class).to receive(:cached_context).and_return({}) }
-
-      it "says how to enable it" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Add :engines to introspectors")
-      end
-    end
-
-    context "when introspection failed" do
-      before { allow(described_class).to receive(:cached_context).and_return({ engines: { error: "boom" } }) }
-
-      it "reports the failure honestly" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("Engine introspection failed: boom")
-      end
-    end
-
-    context "when running in the static tier without route data" do
-      before do
-        allow(described_class).to receive(:cached_context)
-          .and_return({ engines: { unavailable: "requires a booted Rails app" } })
-      end
-
-      it "renders the unavailable note" do
-        text = described_class.call.content.first[:text]
-        expect(text).to include("[UNAVAILABLE: requires a booted Rails app]")
-      end
-    end
-
     # Which engines a process loaded is unknowable without that process. The
     # empty array it used to return rendered as "no loaded Rails::Engine
     # subclasses detected" for an app that loads eight of them.
     context "when the loaded-engine list is unavailable but routes parsed" do
       before do
         allow(described_class).to receive(:cached_context).and_return(
-          { engines: { mounted_engines: [], rails_engines: { unavailable: "requires a booted Rails app" } } }
+          { engines: { mounted_engines: [ { engine: "Sidekiq::Web", path: "/sidekiq" } ],
+                       rails_engines: { unavailable: "requires a booted Rails app" } } }
         )
       end
 
@@ -152,6 +123,8 @@ RSpec.describe RailsAiContext::Tools::GetEngines do
       it "still reports the mounted engines it read from routes" do
         text = described_class.call.content.first[:text]
         expect(text).to include("## Mounted Apps (config/routes.rb)")
+        expect(text).to include("- **Sidekiq::Web** at `/sidekiq`")
+        expect(text).not_to include("_Nothing mounted in config/routes.rb._")
       end
     end
   end

@@ -249,6 +249,16 @@ RSpec.describe RailsAiContext::ConcernPaths do
       expect(described_class.type_for("/app/app/concerns")).to eq("other")
       expect(described_class.type_for("/srv/app/app/models/concerns")).to eq("model")
     end
+
+    # The root's own name is no app/ folder: lib/concerns is other wherever the app is checked out.
+    it "types a folder the same under an app root named app as anywhere else" do
+      expect(described_class.type_for("/app/lib/concerns", "/app")).to eq("other")
+      expect(described_class.type_for("/srv/x/lib/concerns", "/srv/x")).to eq("other")
+      expect(described_class.type_for("/app/app/mailers/concerns", "/app")).to eq("mailer")
+      expect(described_class.type_for("/app/packs/billing/app/models/concerns", "/app")).to eq("model")
+      expect(described_class.send(:root_type, "/app/extras", "/app")).to eq("extras")
+      expect(described_class.send(:root_type, "/app/app/services", "/app")).to eq("service")
+    end
   end
 
   describe ".names_in" do
@@ -743,14 +753,14 @@ end
     it "reads a declared root or a path gem's lib under excluded vendor again in each run, as the fingerprint does not watch it" do
       Dir.mktmpdir do |dir|
         root = File.realpath(dir)
-        {
+        write_files(root, {
           "config/application.rb" => "module Shop\n  class Application < Rails::Application\n    config.autoload_paths << Rails.root.join(\"vendor/engines/billing/lib\")\n  end\nend\n",
           "Gemfile.lock" => "PATH\n  remote: vendor/engines/shared\n  specs:\n    shared (0.1)\n\n",
           "vendor/engines/shared/shared.gemspec" => "Gem::Specification.new { |s| s.name = 'shared' }\n",
           "vendor/engines/shared/lib/shared/tools.rb" => "module Shared\n  module Tools\n  end\nend\nmodule SharedHelper\nend\n",
           "vendor/engines/billing/lib/billing/chargeable.rb" => "module Billing\n  module Chargeable\n  end\nend\nmodule BillingHelper\nend\n",
           "app/models/post.rb" => "class Post\nend\n"
-        }.each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+        })
         app = Struct.new(:root).new(Pathname.new(root))
         snapshot = RailsAiContext::Fingerprinter::Snapshot.new(root)
         snapshot.changed?
@@ -773,12 +783,12 @@ end
     it "reads no file under sensitive_patterns, however the constant reaches it", :aggregate_failures do
       Dir.mktmpdir do |dir|
         root = File.realpath(dir)
-        {
+        write_files(root, {
           "config/application.rb" => "module Shop\n  class Application < Rails::Application\n    config.autoload_lib(ignore: %w[assets tasks])\n  end\nend\n",
           "app/models/post.rb" => "class Post\n  include Vault::Keys\nend\n",
           "lib/vault/keys.rb" => "module Vault\n  module Keys\n    TOKEN = \"planted\"\n  end\nend\n",
           "lib/plain.rb" => "module Plain\nend\n"
-        }.each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+        })
         allow(RailsAiContext.configuration).to receive(:sensitive_patterns).and_return(RailsAiContext.configuration.sensitive_patterns + [ "lib/vault" ])
         RailsAiContext::Tools::BaseTool.reset_all_caches!
 
@@ -809,8 +819,7 @@ end
       }.each do |lines, names|
         Dir.mktmpdir do |dir|
           root = File.realpath(dir)
-          files.merge("config/application.rb" => "module Shop\n  class Application < Rails::Application\n#{lines.map { |line| "    #{line}\n" }.join}  end\nend\n")
-               .each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+          write_files(root, files.merge("config/application.rb" => "module Shop\n  class Application < Rails::Application\n#{lines.map { |line| "    #{line}\n" }.join}  end\nend\n"))
           RailsAiContext::Tools::BaseTool.reset_all_caches!
           found = RailsAiContext::RunCache.around { names.to_h { |name| [ name, described_class.find_file(root, name, within: "Post")&.delete_prefix("#{root}/") ] } }
 
@@ -824,7 +833,7 @@ end
         root = File.realpath(dir)
         lines = [ 'config.autoload_paths << "#{root}/frontend"', 'config.autoload_paths << "#{root}/lib_static"', "config.autoload_lib(ignore: %w[tasks])",
                   'config.autoload_paths << "#{root}/lib/vendor"', 'config.autoload_paths << Rails.root.join("vendor")' ]
-        {
+        write_files(root, {
           "config/application.rb" => "module Shop\n  class Application < Rails::Application\n#{lines.map { |line| "    #{line}\n" }.join}  end\nend\n",
           "frontend/thing.rb" => "module Thing\nend\nmodule Seen\nend\n",
           "frontend/node_modules/pkg/lib/k.rb" => "module Kk\nend\nmodule Hidden\nend\n",
@@ -835,7 +844,7 @@ end
           "vendor/engines/billing/billing.rb" => "module Billing\nend\nmodule BillingHelper\nend\n",
           "app/models/node_modules/pkg/k.rb" => "module Kk\nend\nmodule AppHidden\nend\n",
           "app/models/post.rb" => "class Post\nend\n"
-        }.each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+        })
         RailsAiContext.configuration.excluded_paths |= [ "lib_static/generated" ]
         app = Struct.new(:root).new(Pathname.new(root))
         snapshot = RailsAiContext::Fingerprinter::Snapshot.new(root)
@@ -865,7 +874,7 @@ end
     it "reads a Vendor::Bundle namespace under a root and prunes only an installed bundle", :aggregate_failures do
       Dir.mktmpdir do |dir|
         root = File.realpath(dir)
-        {
+        write_files(root, {
           "app/models/post.rb" => "class Post\nend\n",
           "app/models/vendor/bundle/item.rb" => "module Vendor\n  module Bundle\n    class Item\n    end\n  end\nend\n",
           "app/models/tools/vendor/bundle/ruby/3.3.0/gems/x/lib/x.rb" => "module Xx\nend\nmodule Installed\nend\n",
@@ -875,7 +884,7 @@ end
           "app/models/jr/vendor/bundle/jruby/9.4.0/specifications/x.gemspec" => "",
           "app/models/tr/vendor/bundle/truffleruby/24.1.0/gems/x/lib/x.rb" => "module Tx\nend\nmodule InstalledTruffle\nend\n",
           "app/models/tr/vendor/bundle/truffleruby/24.1.0/specifications/x.gemspec" => ""
-        }.each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+        })
         find = ->(name) { RailsAiContext::RunCache.around { described_class.find_file(root, name, within: "Post")&.delete_prefix("#{root}/") } }
 
         expect(find.("Vendor::Bundle::Item")).to eq("app/models/vendor/bundle/item.rb")
@@ -887,7 +896,7 @@ end
     it "is dropped when a file moves in any dir it searches, a declared root and a path gem's lib among them" do
       Dir.mktmpdir do |dir|
         root = File.realpath(dir)
-        {
+        write_files(root, {
           "config/application.rb" => "module Shop\n  class Application < Rails::Application\n    config.autoload_paths << \"\#{root}/lib_static\"\n" \
                                      "    config.eager_load_paths << Rails.root.join(\"extras\")\n  end\nend\n",
           "Gemfile.lock" => "PATH\n  remote: gems/shared\n  specs:\n    shared (0.1)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n\nDEPENDENCIES\n  shared!\n",
@@ -896,7 +905,7 @@ end
           "lib_static/thing.rb" => "module Thing\nend\nmodule Other\nend\n",
           "extras/e.rb" => "module E\nend\nmodule E2\nend\n",
           "app/models/post.rb" => "class Post\nend\n"
-        }.each { |path, source| FileUtils.mkdir_p(File.dirname(File.join(root, path))) && File.write(File.join(root, path), source) }
+        })
         app = Struct.new(:root).new(Pathname.new(root))
         snapshot = RailsAiContext::Fingerprinter::Snapshot.new(root)
         snapshot.changed?
@@ -957,11 +966,11 @@ end
       Dir.mktmpdir do |root|
         FileUtils.mkdir_p(File.join(root, "app", "models", "concerns", "billing"))
         File.write(File.join(root, "app", "models", "concerns", "billing", "taxable.rb"), "module Billing::Taxable; end\n")
-        allow(File).to receive(:exist?).and_call_original
+        allow(File).to receive(:file?).and_call_original
 
         RailsAiContext::RunCache.around do
           3.times { expect(described_class.find_file(root, "Shipping::Trackable")).to be_nil }
-          expect(File).not_to have_received(:exist?)
+          expect(File).not_to have_received(:file?).with(a_string_including("/app/models/"))
           expect(described_class.find_file(root, "Billing::Taxable")).to end_with("concerns/billing/taxable.rb")
         end
       end

@@ -11,6 +11,27 @@ require "fileutils"
 RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
   let(:introspector) { described_class.new(Rails.application) }
 
+  # The twin walk in ClassDeclarations names a base it could not read under DEBUG; this one does too.
+  it "names an STI base it could not walk, under DEBUG" do
+    path = Rails.root.join("app/models/post.rb").to_s
+    allow(introspector).to receive(:source_walk).and_raise(RuntimeError, "boom")
+
+    errors = StringIO.new
+    original = $stderr
+    $stderr = errors
+    original_debug = ENV["DEBUG"]
+    ENV["DEBUG"] = "1"
+    begin
+      walked = introspector.send(:sti_base_source, path)
+    ensure
+      $stderr = original
+      original_debug.nil? ? ENV.delete("DEBUG") : ENV["DEBUG"] = original_debug
+    end
+
+    expect(walked).to be_nil
+    expect(errors.string).to include("boom", path)
+  end
+
   describe "#call" do
     subject(:result) { introspector.call }
 
@@ -22,6 +43,13 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     it "extracts User associations" do
       assocs = result["User"][:associations]
       expect(assocs).to include(a_hash_including(name: "posts", type: "has_many"))
+    end
+
+    # The booted tier reads dependent: from reflection; the static tier specs
+    # cover the other side, so this is the only check on this one.
+    it "extracts User associations with their dependent option" do
+      posts = result["User"][:associations].find { |a| a[:name] == "posts" }
+      expect(posts[:dependent]).to eq("destroy")
     end
 
     it "extracts Post associations" do
@@ -181,6 +209,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
   describe "AST-based macro extraction via #call" do
     let(:fixture_model) { File.join(Rails.root, "app/models/employee.rb") }
+    let(:data) { RailsAiContext::Introspectors::SourceIntrospector.from_source(File.read(fixture_model)) }
+
+    subject(:result) { introspector.send(:extract_macros_from_ast, data, fixture_model) }
 
     after { FileUtils.rm_f(fixture_model) }
 
@@ -202,13 +233,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
             delegate_missing_to :profile
           end
         RUBY
-      end
-
-      subject(:result) do
-        # Use SourceIntrospector directly on the fixture file
-        source = File.read(fixture_model)
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(source)
-        introspector.send(:extract_macros_from_ast, data, fixture_model)
       end
 
       it "detects has_secure_password" do
@@ -275,12 +299,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         RUBY
       end
 
-      subject(:result) do
-        source = File.read(fixture_model)
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(source)
-        introspector.send(:extract_macros_from_ast, data, fixture_model)
-      end
-
       it "extracts constants with value lists" do
         expect(result[:constants]).to be_an(Array)
         statuses = result[:constants].find { |c| c[:name] == "STATUSES" }
@@ -311,11 +329,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         RUBY
       end
 
-      subject(:result) do
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(File.read(fixture_model))
-        introspector.send(:extract_macros_from_ast, data, fixture_model)
-      end
-
       it "carries each gem macro as written and the aasm states and events" do
         expect(result[:gem_macros]).to eq([ { text: "has_paper_trail" }, { text: "monetize :salary_cents", adds: %w[salary] } ])
         expect(result[:state_machines]).to eq([ {
@@ -335,12 +348,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         RUBY
       end
 
-      subject(:result) do
-        source = File.read(fixture_model)
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(source)
-        introspector.send(:extract_macros_from_ast, data, fixture_model)
-      end
-
       it "handles single normalizes attribute" do
         expect(result[:normalizes]).to eq([ "email" ])
       end
@@ -356,12 +363,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
           class Employee < ApplicationRecord
           end
         RUBY
-      end
-
-      subject(:result) do
-        source = File.read(fixture_model)
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(source)
-        introspector.send(:extract_macros_from_ast, data, fixture_model)
       end
 
       it "returns empty hash" do
@@ -383,7 +384,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
 
       it "carries each password attribute and every option as written" do
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(File.read(fixture_model))
         result = introspector.send(:extract_macros_from_ast, data, fixture_model).merge(introspector.send(:extract_detailed_macros_from_ast, data))
 
         expect(result[:secure_passwords]).to eq([ { attribute: "password", options: {} },
@@ -395,10 +395,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
 
     context "when source file does not exist" do
-      subject(:result) do
-        data = { associations: [], validations: [], scopes: [], enums: [], callbacks: [], macros: [], methods: [] }
-        introspector.send(:extract_macros_from_ast, data, fixture_model)
-      end
+      let(:data) { { associations: [], validations: [], scopes: [], enums: [], callbacks: [], macros: [], methods: [] } }
 
       it "returns empty hash" do
         expect(result).to eq({})
@@ -408,6 +405,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
   describe "AST-based detailed macro extraction" do
     let(:fixture_model) { File.join(Rails.root, "app/models/employee.rb") }
+    let(:data) { RailsAiContext::Introspectors::SourceIntrospector.from_source(File.read(fixture_model)) }
+
+    subject(:result) { introspector.send(:extract_detailed_macros_from_ast, data) }
 
     after { FileUtils.rm_f(fixture_model) }
 
@@ -419,12 +419,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
             encrypts :secret_code
           end
         RUBY
-      end
-
-      subject(:result) do
-        source = File.read(fixture_model)
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(source)
-        introspector.send(:extract_detailed_macros_from_ast, data)
       end
 
       it "extracts field name and options for encrypted attributes" do
@@ -450,12 +444,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         RUBY
       end
 
-      subject(:result) do
-        source = File.read(fixture_model)
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(source)
-        introspector.send(:extract_detailed_macros_from_ast, data)
-      end
-
       it "extracts normalizes details" do
         expect(result[:normalizes_details]).to be_an(Array)
         email_entry = result[:normalizes_details].find { |e| e[:field] == "email" }
@@ -474,12 +462,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         RUBY
       end
 
-      subject(:result) do
-        source = File.read(fixture_model)
-        data = RailsAiContext::Introspectors::SourceIntrospector.from_source(source)
-        introspector.send(:extract_detailed_macros_from_ast, data)
-      end
-
       it "extracts purpose and expiry" do
         expect(result[:token_generation]).to be_an(Array)
         email_token = result[:token_generation].find { |t| t[:purpose] == "email_verification" }
@@ -494,11 +476,8 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
-    context "when source file does not exist" do
-      subject(:result) do
-        data = { associations: [], validations: [], scopes: [], enums: [], callbacks: [], macros: [], methods: [] }
-        introspector.send(:extract_detailed_macros_from_ast, data)
-      end
+    context "when the model declares no macros" do
+      let(:data) { { associations: [], validations: [], scopes: [], enums: [], callbacks: [], macros: [], methods: [] } }
 
       it "returns empty hash" do
         expect(result).to eq({})
@@ -508,36 +487,26 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
   describe "#static_call" do
     it "finds a model under another app/ root or a root config/application.rb adds, and nothing else there" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "config/application.rb" => "module X\n  class Application < Rails::Application\n    config.eager_load_paths << Rails.root.join(\"enterprise/app/models\")\n  end\nend\n",
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/domain/invoice.rb" => "class Invoice < ApplicationRecord\n  self.table_name = \"notes\"\nend\n",
-          "app/domain/special_invoice.rb" => "class SpecialInvoice < Invoice\nend\n",
-          "app/domain/plain.rb" => "class Plain\nend\n",
-          "app/domain/concerns/billable.rb" => "module Billable\nend\n",
-          "app/controllers/invoices_controller.rb" => "class InvoicesController < ApplicationController\nend\n",
-          "enterprise/app/models/enterprise_thing.rb" => "class EnterpriseThing < ApplicationRecord\n  self.table_name = \"teams\"\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "config/application.rb" => "module X\n  class Application < Rails::Application\n    config.eager_load_paths << Rails.root.join(\"enterprise/app/models\")\n  end\nend\n",
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/domain/invoice.rb" => "class Invoice < ApplicationRecord\n  self.table_name = \"notes\"\nend\n",
+        "app/domain/special_invoice.rb" => "class SpecialInvoice < Invoice\nend\n",
+        "app/domain/plain.rb" => "class Plain\nend\n",
+        "app/domain/concerns/billable.rb" => "module Billable\nend\n",
+        "app/controllers/invoices_controller.rb" => "class InvoicesController < ApplicationController\nend\n",
+        "enterprise/app/models/enterprise_thing.rb" => "class EnterpriseThing < ApplicationRecord\n  self.table_name = \"teams\"\nend\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models.keys).to contain_exactly("Invoice", "SpecialInvoice", "EnterpriseThing")
-        expect(models["Invoice"]).to include(file: "app/domain/invoice.rb", table_name: "notes")
-        expect(models["EnterpriseThing"][:file]).to eq("enterprise/app/models/enterprise_thing.rb")
-      end
+      expect(models.keys).to contain_exactly("Invoice", "SpecialInvoice", "EnterpriseThing")
+      expect(models["Invoice"]).to include(file: "app/domain/invoice.rb", table_name: "notes")
+      expect(models["EnterpriseThing"][:file]).to eq("enterprise/app/models/enterprise_thing.rb")
     end
 
     def static_models(files)
       Dir.mktmpdir do |dir|
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+        write_files(dir, files)
         described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
       end
     end
@@ -588,95 +557,67 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     # Rails keeps one reflection per name, the last declared, in the order the body runs: Post's tags are
     # the concern's (included after them), Note's its own (declared after the include).
     it "lists associations as reflection does, a name declared twice once, where and as last declared" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/concerns/taggable.rb" => "module Taggable\n  extend ActiveSupport::Concern\n  included do\n    has_many :tags, dependent: :destroy\n    has_many :marks\n  end\nend\n",
-          "app/models/post.rb" => "class Post < ApplicationRecord\n  has_many :tags\n  belongs_to :author\n  include Taggable\n  has_many :comments\nend\n",
-          "app/models/note.rb" => "class Note < ApplicationRecord\n  include Taggable\n  has_many :tags\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/concerns/taggable.rb" => "module Taggable\n  extend ActiveSupport::Concern\n  included do\n    has_many :tags, dependent: :destroy\n    has_many :marks\n  end\nend\n",
+        "app/models/post.rb" => "class Post < ApplicationRecord\n  has_many :tags\n  belongs_to :author\n  include Taggable\n  has_many :comments\nend\n",
+        "app/models/note.rb" => "class Note < ApplicationRecord\n  include Taggable\n  has_many :tags\nend\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models["Post"][:associations].map { |a| [ a[:name], a[:options] ] })
-          .to eq([ [ "author", {} ], [ "tags", { dependent: :destroy } ], [ "marks", {} ], [ "comments", {} ] ])
-        expect(models["Note"][:associations].map { |a| [ a[:name], a[:options] ] }).to eq([ [ "marks", {} ], [ "tags", {} ] ])
-      end
+      expect(models["Post"][:associations].map { |a| [ a[:name], a[:options] ] })
+        .to eq([ [ "author", {} ], [ "tags", { dependent: :destroy } ], [ "marks", {} ], [ "comments", {} ] ])
+      expect(models["Note"][:associations].map { |a| [ a[:name], a[:options] ] }).to eq([ [ "marks", {} ], [ "tags", {} ] ])
     end
 
     # Eager loading loads both classes from the one file, and each keeps its own declarations.
     it "lists a second model class in a model file with its own declarations" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/payment.rb" => "class Payment < ApplicationRecord\n  has_many :payment_refunds\n  enum :state, { open: 0 }\n" \
-                                     "  class Error < StandardError; end\nend\n\n" \
-                                     "class PaymentRefund < ApplicationRecord\n  belongs_to :payment\n  validates :payment, presence: true\n" \
-                                     "  enum :kind, { full: 0 }\nend\n",
-          "app/models/entry.rb" => "module Entry\n  class Delegator < ApplicationRecord\n    self.abstract_class = true\n  end\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/payment.rb" => "class Payment < ApplicationRecord\n  has_many :payment_refunds\n  enum :state, { open: 0 }\n" \
+                                   "  class Error < StandardError; end\nend\n\n" \
+                                   "class PaymentRefund < ApplicationRecord\n  belongs_to :payment\n  validates :payment, presence: true\n" \
+                                   "  enum :kind, { full: 0 }\nend\n",
+        "app/models/entry.rb" => "module Entry\n  class Delegator < ApplicationRecord\n    self.abstract_class = true\n  end\nend\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models.keys).to contain_exactly("Payment", "PaymentRefund")
-        expect(models["Payment"][:associations].map { |a| a[:name] }).to eq([ "payment_refunds" ])
-        expect(models["Payment"][:validations]).to be_empty
-        expect(models["Payment"][:enums].keys).to eq([ "state" ])
-        expect(models["PaymentRefund"]).to include(file: "app/models/payment.rb", table_name: "payment_refunds")
-        expect(models["PaymentRefund"][:associations].map { |a| a[:name] }).to eq([ "payment" ])
-        expect(models["PaymentRefund"][:validations].map { |v| v[:attributes] }).to eq([ [ "payment" ] ])
-        expect(models["PaymentRefund"][:enums].keys).to eq([ "kind" ])
-        expect(models["Payment"][:associations].first).not_to have_key(:owner)
-      end
+      expect(models.keys).to contain_exactly("Payment", "PaymentRefund")
+      expect(models["Payment"][:associations].map { |a| a[:name] }).to eq([ "payment_refunds" ])
+      expect(models["Payment"][:validations]).to be_empty
+      expect(models["Payment"][:enums].keys).to eq([ "state" ])
+      expect(models["PaymentRefund"]).to include(file: "app/models/payment.rb", table_name: "payment_refunds")
+      expect(models["PaymentRefund"][:associations].map { |a| a[:name] }).to eq([ "payment" ])
+      expect(models["PaymentRefund"][:validations].map { |v| v[:attributes] }).to eq([ [ "payment" ] ])
+      expect(models["PaymentRefund"][:enums].keys).to eq([ "kind" ])
+      expect(models["Payment"][:associations].first).not_to have_key(:owner)
     end
 
     it "lists a model a model file assigns with Class.new beside its own class" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/thing.rb" => "class Thing < ApplicationRecord\nend\n\nGadget = Class.new(ApplicationRecord) do\n  belongs_to :thing\nend\n" \
-                                   "Oops = Class.new(StandardError)\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/thing.rb" => "class Thing < ApplicationRecord\nend\n\nGadget = Class.new(ApplicationRecord) do\n  belongs_to :thing\nend\n" \
+                                 "Oops = Class.new(StandardError)\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models.keys).to contain_exactly("Thing", "Gadget")
-        expect(models["Gadget"][:associations].map { |a| a[:name] }).to eq([ "thing" ])
-        expect(Array(models["Thing"][:associations])).to be_empty
-      end
+      expect(models.keys).to contain_exactly("Thing", "Gadget")
+      expect(models["Gadget"][:associations].map { |a| a[:name] }).to eq([ "thing" ])
+      expect(Array(models["Thing"][:associations])).to be_empty
     end
 
     it "keeps a model's own file over a copy another model's file declares, and an abstract neighbour hides nothing" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/payment.rb" => "class Payment < ApplicationRecord\nend\n\nclass Tracker < ApplicationRecord\n  has_many :payments\nend\n",
-          "app/models/tracker.rb" => "class Tracker < ApplicationRecord\n  self.table_name = \"payouts\"\n  has_many :audits\nend\n",
-          "app/models/ledger.rb" => "class Ledger < ApplicationRecord\nend\n\nclass LedgerBase < ApplicationRecord\n  self.abstract_class = true\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/payment.rb" => "class Payment < ApplicationRecord\nend\n\nclass Tracker < ApplicationRecord\n  has_many :payments\nend\n",
+        "app/models/tracker.rb" => "class Tracker < ApplicationRecord\n  self.table_name = \"payouts\"\n  has_many :audits\nend\n",
+        "app/models/ledger.rb" => "class Ledger < ApplicationRecord\nend\n\nclass LedgerBase < ApplicationRecord\n  self.abstract_class = true\nend\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models.keys).to contain_exactly("Payment", "Tracker", "Ledger")
-        expect(models["Tracker"]).to include(file: "app/models/tracker.rb", table_name: "payouts")
-        expect(models["Tracker"][:associations].map { |a| a[:name] }).to eq([ "audits" ])
-      end
+      expect(models.keys).to contain_exactly("Payment", "Tracker", "Ledger")
+      expect(models["Tracker"]).to include(file: "app/models/tracker.rb", table_name: "payouts")
+      expect(models["Tracker"][:associations].map { |a| a[:name] }).to eq([ "audits" ])
     end
 
     it "keeps a model whose heredoc text reads like an abstract class line" do
@@ -690,256 +631,177 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
 
     it "lists a class that shares a model file only when it reaches a record base through the app" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "db/schema.rb" => "ActiveRecord::Schema.define do\n  create_table \"payments\"\n  create_table \"payment_refunds\"\n  create_table \"errors\"\nend\n",
-          "app/models/payment.rb" => "class Payment < Vendor::Base\n  has_many :payment_refunds\nend\n\n" \
-                                     "class PaymentRefund < Vendor::Base\nend\n\nclass Error < StandardError\nend\n\n" \
-                                     "class Refund < Payment\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "db/schema.rb" => "ActiveRecord::Schema.define do\n  create_table \"payments\"\n  create_table \"payment_refunds\"\n  create_table \"errors\"\nend\n",
+        "app/models/payment.rb" => "class Payment < Vendor::Base\n  has_many :payment_refunds\nend\n\n" \
+                                   "class PaymentRefund < Vendor::Base\nend\n\nclass Error < StandardError\nend\n\n" \
+                                   "class Refund < Payment\nend\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models.keys).to contain_exactly("Payment", "Refund")
-      end
+      expect(models.keys).to contain_exactly("Payment", "Refund")
     end
 
     it "names a module nested in the model's file by the constant Ruby reaches" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/payment.rb" => "class Payment < ApplicationRecord\n  module Trackable\n    extend ActiveSupport::Concern\n  end\n" \
-                                     "  include Trackable\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        expect(described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Payment"][:concerns]).to eq([ "Payment::Trackable" ])
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/payment.rb" => "class Payment < ApplicationRecord\n  module Trackable\n    extend ActiveSupport::Concern\n  end\n" \
+                                   "  include Trackable\nend\n"
+      }
+      expect(static_models(files)["Payment"][:concerns]).to eq([ "Payment::Trackable" ])
     end
 
     # Zeitwerk loads shop/draft.rb for Shop::Draft, and `class Shop::Draft` inside `module Shop` defines it.
     it "names a class whose compact path starts at the module around it" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/shop/draft.rb" => "module Shop\n  class Shop::Draft < ApplicationRecord\n    has_many :lines\n  end\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        expect(models.keys).to eq([ "Shop::Draft" ])
-        expect(models["Shop::Draft"][:associations].map { |a| a[:name] }).to eq([ "lines" ])
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/shop/draft.rb" => "module Shop\n  class Shop::Draft < ApplicationRecord\n    has_many :lines\n  end\nend\n"
+      }
+      models = static_models(files)
+      expect(models.keys).to eq([ "Shop::Draft" ])
+      expect(models["Shop::Draft"][:associations].map { |a| a[:name] }).to eq([ "lines" ])
     end
 
     # Module.nesting in `module Shop; class ::Order` is [Order, Shop], so `include Trackable` reaches Shop::Trackable.
     it "names a module beside a root-opened class by the constant its nesting reaches" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/order.rb" => "module Shop\n  module Trackable\n    extend ActiveSupport::Concern\n  end\n\n" \
-                                   "  class ::Order < ApplicationRecord\n    include Trackable\n  end\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        expect(described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Order"][:concerns]).to eq([ "Shop::Trackable" ])
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/order.rb" => "module Shop\n  module Trackable\n    extend ActiveSupport::Concern\n  end\n\n" \
+                                 "  class ::Order < ApplicationRecord\n    include Trackable\n  end\nend\n"
+      }
+      expect(static_models(files)["Order"][:concerns]).to eq([ "Shop::Trackable" ])
     end
 
     # Booted, this Order reflects tracks and lines: `Trackable = Module.new do` is a module as `module Trackable` is.
     it "gives a class the associations of a Module.new concern its file assigns and it includes" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/order.rb" => "class Order < ApplicationRecord\n  Trackable = Module.new do\n    extend ActiveSupport::Concern\n" \
-                                   "    included do\n      has_many :tracks\n    end\n  end\n  include Trackable\n  has_many :lines\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        expect(described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Order"][:associations].map { |a| a[:name] }).to contain_exactly("tracks", "lines")
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/order.rb" => "class Order < ApplicationRecord\n  Trackable = Module.new do\n    extend ActiveSupport::Concern\n" \
+                                 "    included do\n      has_many :tracks\n    end\n  end\n  include Trackable\n  has_many :lines\nend\n"
+      }
+      expect(static_models(files)["Order"][:associations].map { |a| a[:name] }).to contain_exactly("tracks", "lines")
     end
 
     # Booted, Shop::Draft reflects lines and tracks: shop.rb defines Shop::Trackable before the model includes it.
     it "gives a class the associations of a Module.new concern its namespace's file assigns" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/shop.rb" => "module Shop\nend\n\nShop::Trackable = Module.new do\n  extend ActiveSupport::Concern\n" \
-                                  "  included do\n    has_many :tracks\n  end\nend\n",
-          "app/models/shop/draft.rb" => "class Shop::Draft < ApplicationRecord\n  include Shop::Trackable\n  has_many :lines\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        expect(described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Shop::Draft"][:associations].map { |a| a[:name] }).to contain_exactly("lines", "tracks")
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/shop.rb" => "module Shop\nend\n\nShop::Trackable = Module.new do\n  extend ActiveSupport::Concern\n" \
+                                "  included do\n    has_many :tracks\n  end\nend\n",
+        "app/models/shop/draft.rb" => "class Shop::Draft < ApplicationRecord\n  include Shop::Trackable\n  has_many :lines\nend\n"
+      }
+      expect(static_models(files)["Shop::Draft"][:associations].map { |a| a[:name] }).to contain_exactly("lines", "tracks")
     end
 
     # Rails keeps one reflection per name: booted, Gkid reflects posts and belongs_to :avatar only.
     it "keeps a child's association in place of a base's of the same name whatever its macro" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/gbase.rb" => "class Gbase < ApplicationRecord\n  has_many :avatar\n  has_many :posts\nend\n",
-          "app/models/gmid.rb" => "class Gmid < Gbase\n  has_one :avatar\nend\n",
-          "app/models/gkid.rb" => "class Gkid < Gmid\n  belongs_to :avatar\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        expect(models["Gmid"][:associations].map { |a| [ a[:type], a[:name] ] }).to contain_exactly([ "has_many", "posts" ], [ "has_one", "avatar" ])
-        expect(models["Gkid"][:associations].map { |a| [ a[:type], a[:name] ] }).to contain_exactly([ "has_many", "posts" ], [ "belongs_to", "avatar" ])
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/gbase.rb" => "class Gbase < ApplicationRecord\n  has_many :avatar\n  has_many :posts\nend\n",
+        "app/models/gmid.rb" => "class Gmid < Gbase\n  has_one :avatar\nend\n",
+        "app/models/gkid.rb" => "class Gkid < Gmid\n  belongs_to :avatar\nend\n"
+      }
+      models = static_models(files)
+      expect(models["Gmid"][:associations].map { |a| [ a[:type], a[:name] ] }).to contain_exactly([ "has_many", "posts" ], [ "has_one", "avatar" ])
+      expect(models["Gkid"][:associations].map { |a| [ a[:type], a[:name] ] }).to contain_exactly([ "has_many", "posts" ], [ "belongs_to", "avatar" ])
     end
 
     # Booted, Rchild reflects has_one :avatar (the base method runs after its has_many) and Qchild has_many :avatar.
     it "keeps the association a base's class method declares when the child calls it after its own" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/rbase.rb" => "class Rbase < ApplicationRecord\n  def self.with_avatar\n    has_one :avatar\n  end\nend\n",
-          "app/models/rchild.rb" => "class Rchild < Rbase\n  has_many :avatar\n  with_avatar\nend\n",
-          "app/models/qchild.rb" => "class Qchild < Rbase\n  with_avatar\n  has_many :avatar\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        expect(models["Rchild"][:associations].map { |a| [ a[:type], a[:name] ] }).to eq([ [ "has_one", "avatar" ] ])
-        expect(models["Qchild"][:associations].map { |a| [ a[:type], a[:name] ] }).to eq([ [ "has_many", "avatar" ] ])
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/rbase.rb" => "class Rbase < ApplicationRecord\n  def self.with_avatar\n    has_one :avatar\n  end\nend\n",
+        "app/models/rchild.rb" => "class Rchild < Rbase\n  has_many :avatar\n  with_avatar\nend\n",
+        "app/models/qchild.rb" => "class Qchild < Rbase\n  with_avatar\n  has_many :avatar\nend\n"
+      }
+      models = static_models(files)
+      expect(models["Rchild"][:associations].map { |a| [ a[:type], a[:name] ] }).to eq([ [ "has_one", "avatar" ] ])
+      expect(models["Qchild"][:associations].map { |a| [ a[:type], a[:name] ] }).to eq([ [ "has_many", "avatar" ] ])
     end
 
     # A subclass's reflections start as a copy of its base's, and each declaration is moved to the end (add_reflection,
     # Rails 7.0 to 8.1). Booted: Kchild [zs, xs, ys (has_one), ws, vs]; Tchild [as, tags, bs], tags where it calls taggable.
     it "orders associations across a class and its bases as reflection lists them" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/kbase.rb" => "class Kbase < ApplicationRecord\n  has_many :ys\n  has_many :zs\nend\n",
-          "app/models/kchild.rb" => "class Kchild < Kbase\n  has_many :xs\n  has_one :ys\n  def self.extra\n    has_many :ws\n  end\n  extra\n  has_many :vs\nend\n",
-          "app/models/tbase.rb" => "class Tbase < ApplicationRecord\n  def self.taggable\n    has_many :tags\n  end\nend\n",
-          "app/models/tchild.rb" => "class Tchild < Tbase\n  has_many :as\n  taggable\n  has_many :bs\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        expect(models["Kchild"][:associations].map { |a| [ a[:type], a[:name] ] })
-          .to eq([ %w[has_many zs], %w[has_many xs], %w[has_one ys], %w[has_many ws], %w[has_many vs] ])
-        expect(models["Tchild"][:associations].map { |a| a[:name] }).to eq(%w[as tags bs])
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/kbase.rb" => "class Kbase < ApplicationRecord\n  has_many :ys\n  has_many :zs\nend\n",
+        "app/models/kchild.rb" => "class Kchild < Kbase\n  has_many :xs\n  has_one :ys\n  def self.extra\n    has_many :ws\n  end\n  extra\n  has_many :vs\nend\n",
+        "app/models/tbase.rb" => "class Tbase < ApplicationRecord\n  def self.taggable\n    has_many :tags\n  end\nend\n",
+        "app/models/tchild.rb" => "class Tchild < Tbase\n  has_many :as\n  taggable\n  has_many :bs\nend\n"
+      }
+      models = static_models(files)
+      expect(models["Kchild"][:associations].map { |a| [ a[:type], a[:name] ] })
+        .to eq([ %w[has_many zs], %w[has_many xs], %w[has_one ys], %w[has_many ws], %w[has_many vs] ])
+      expect(models["Tchild"][:associations].map { |a| a[:name] }).to eq(%w[as tags bs])
     end
 
     # Module.nesting in `class Admin::Billing` is [Admin::Billing], so its `include Helper` is the top-level Helper.
     it "resolves a compact class's include from its own nesting, never its namespace" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/concerns/admin/helper.rb" => "module Admin::Helper\n  extend ActiveSupport::Concern\n  included do\n    has_many :admin_things\n  end\nend\n",
-          "app/models/concerns/helper.rb" => "module Helper\n  extend ActiveSupport::Concern\n  included do\n    has_many :things\n  end\nend\n",
-          "app/models/admin/billing.rb" => "class Admin::Billing < ApplicationRecord\n  include Helper\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/concerns/admin/helper.rb" => "module Admin::Helper\n  extend ActiveSupport::Concern\n  included do\n    has_many :admin_things\n  end\nend\n",
+        "app/models/concerns/helper.rb" => "module Helper\n  extend ActiveSupport::Concern\n  included do\n    has_many :things\n  end\nend\n",
+        "app/models/admin/billing.rb" => "class Admin::Billing < ApplicationRecord\n  include Helper\nend\n"
+      }
+      billing = static_models(files)["Admin::Billing"]
 
-        billing = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Admin::Billing"]
-
-        expect(billing[:concerns]).to eq([ "Helper" ])
-        expect(billing[:associations].map { |a| a[:name].to_s }).to eq([ "things" ])
-      end
+      expect(billing[:concerns]).to eq([ "Helper" ])
+      expect(billing[:associations].map { |a| a[:name].to_s }).to eq([ "things" ])
     end
 
     # Inner is read from its slice of outer/sub.rb, where Module.nesting is [Outer::Sub::Inner, Outer::Sub].
     it "resolves a nested module's include from the nesting of the file it is read from" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/concerns/outer/sub.rb" => "module Outer::Sub\n  module Inner\n    extend ActiveSupport::Concern\n    include Tools\n    include Kit\n  end\nend\n",
-          "app/models/concerns/outer/tools.rb" => "module Outer::Tools\n  extend ActiveSupport::Concern\n  included do\n    has_many :outer_tools\n  end\nend\n",
-          "app/models/concerns/tools.rb" => "module Tools\n  extend ActiveSupport::Concern\n  included do\n    has_many :tools\n  end\nend\n",
-          "app/models/concerns/outer/sub/kit.rb" => "module Outer::Sub::Kit\n  extend ActiveSupport::Concern\n  included do\n    has_many :sub_kits\n  end\nend\n",
-          "app/models/concerns/kit.rb" => "module Kit\n  extend ActiveSupport::Concern\n  included do\n    has_many :kits\n  end\nend\n",
-          "app/models/widget.rb" => "class Widget < ApplicationRecord\n  include Outer::Sub::Inner\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/concerns/outer/sub.rb" => "module Outer::Sub\n  module Inner\n    extend ActiveSupport::Concern\n    include Tools\n    include Kit\n  end\nend\n",
+        "app/models/concerns/outer/tools.rb" => "module Outer::Tools\n  extend ActiveSupport::Concern\n  included do\n    has_many :outer_tools\n  end\nend\n",
+        "app/models/concerns/tools.rb" => "module Tools\n  extend ActiveSupport::Concern\n  included do\n    has_many :tools\n  end\nend\n",
+        "app/models/concerns/outer/sub/kit.rb" => "module Outer::Sub::Kit\n  extend ActiveSupport::Concern\n  included do\n    has_many :sub_kits\n  end\nend\n",
+        "app/models/concerns/kit.rb" => "module Kit\n  extend ActiveSupport::Concern\n  included do\n    has_many :kits\n  end\nend\n",
+        "app/models/widget.rb" => "class Widget < ApplicationRecord\n  include Outer::Sub::Inner\nend\n"
+      }
+      widget = static_models(files)["Widget"]
 
-        widget = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Widget"]
-
-        expect(widget[:associations].map { |a| a[:name].to_s }).to contain_exactly("tools", "sub_kits")
-      end
+      expect(widget[:associations].map { |a| a[:name].to_s }).to contain_exactly("tools", "sub_kits")
     end
 
     # Ruby has not reached a module written below the include, so the include finds the top-level one.
     it "takes a top-level concern over a same-named module the file defines below the include" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/concerns/auditable.rb" => "module Auditable\n  extend ActiveSupport::Concern\n  included do\n    scope :audited, -> { all }\n  end\nend\n",
-          "app/models/order.rb" => "class Order < ApplicationRecord\n  include Auditable\nend\n\nmodule Order::Auditable\n  extend ActiveSupport::Concern\n" \
-                                   "  included do\n    scope :order_audited, -> { all }\n  end\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/concerns/auditable.rb" => "module Auditable\n  extend ActiveSupport::Concern\n  included do\n    scope :audited, -> { all }\n  end\nend\n",
+        "app/models/order.rb" => "class Order < ApplicationRecord\n  include Auditable\nend\n\nmodule Order::Auditable\n  extend ActiveSupport::Concern\n" \
+                                 "  included do\n    scope :order_audited, -> { all }\n  end\nend\n"
+      }
+      order = static_models(files)["Order"]
 
-        order = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Order"]
-
-        expect(order[:concerns]).to eq([ "Auditable" ])
-        expect(order[:scopes].map { |sc| sc[:name] }).to eq([ "audited" ])
-      end
+      expect(order[:concerns]).to eq([ "Auditable" ])
+      expect(order[:scopes].map { |sc| sc[:name] }).to eq([ "audited" ])
     end
 
     it "keeps two classes of one short name in a file apart" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/payment.rb" => "class Payment < ApplicationRecord\n  has_many :lines\n  validates :amount, presence: true\nend\n\n" \
-                                     "module Legacy\n  class Payment < ApplicationRecord\n    has_many :entries\n  end\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/payment.rb" => "class Payment < ApplicationRecord\n  has_many :lines\n  validates :amount, presence: true\nend\n\n" \
+                                   "module Legacy\n  class Payment < ApplicationRecord\n    has_many :entries\n  end\nend\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
+      expect(models["Legacy::Payment"][:associations].map { |a| a[:name] }).to eq([ "entries" ])
+      expect(models["Legacy::Payment"][:validations]).to be_empty
+      expect(models["Payment"][:associations].map { |a| a[:name] }).to eq([ "lines" ])
+    end
 
-        expect(models["Legacy::Payment"][:associations].map { |a| a[:name] }).to eq([ "entries" ])
-        expect(models["Legacy::Payment"][:validations]).to be_empty
-        expect(models["Payment"][:associations].map { |a| a[:name] }).to eq([ "lines" ])
-      end
+    it "keeps a nested class's validations off the top-level class of its short name" do
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/payment.rb" => "class Payment < ApplicationRecord\n  has_many :lines\nend\n\n" \
+                                   "module Legacy\n  class Payment < ApplicationRecord\n    validates :amount, presence: true\n  end\nend\n"
+      }
+      models = static_models(files)
+
+      expect(models["Payment"][:validations]).to be_empty
+      expect(models["Legacy::Payment"][:validations].map { |v| v[:attributes] }).to eq([ [ "amount" ] ])
     end
 
     # With no schema, an outside base counts as a record's when the class declares associations.
@@ -951,10 +813,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
           "app/models/invoice.rb" => "class Invoice < RaisingVendorBase\n  has_many :lines\nend\n",
           "lib/raising_vendor_base.rb" => "raise \"loaded app code\"\n"
         }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+        write_files(dir, files)
         Object.autoload(:RaisingVendorBase, File.join(dir, "lib", "raising_vendor_base.rb"))
 
         models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
@@ -967,178 +826,126 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
 
     it "reads what a module nested in the model's file declares when the model includes it" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/nest.rb" => "class Nest < ApplicationRecord\n  module Inner\n    extend ActiveSupport::Concern\n    included do\n" \
-                                  "      scope :recent, -> { order(:id) }\n      has_many :items\n      validates :title, presence: true\n" \
-                                  "      enum :state, { open: 0 }\n    end\n  end\n  include Inner\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/nest.rb" => "class Nest < ApplicationRecord\n  module Inner\n    extend ActiveSupport::Concern\n    included do\n" \
+                                "      scope :recent, -> { order(:id) }\n      has_many :items\n      validates :title, presence: true\n" \
+                                "      enum :state, { open: 0 }\n    end\n  end\n  include Inner\nend\n"
+      }
+      nest = static_models(files)["Nest"]
 
-        nest = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Nest"]
-
-        expect(nest[:scopes].map { |s| s[:name] }).to eq([ "recent" ])
-        expect(nest[:associations].map { |a| a[:name] }).to eq([ "items" ])
-        expect(nest[:validations].map { |v| v[:attributes] }).to eq([ [ "title" ] ])
-        expect(nest[:enums].keys).to eq([ "state" ])
-      end
+      expect(nest[:scopes].map { |s| s[:name] }).to eq([ "recent" ])
+      expect(nest[:associations].map { |a| a[:name] }).to eq([ "items" ])
+      expect(nest[:validations].map { |v| v[:attributes] }).to eq([ [ "title" ] ])
+      expect(nest[:enums].keys).to eq([ "state" ])
     end
 
     it "finds a model assigned Class.new of a record base, with what its block declares" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/note.rb" => "class Note < ApplicationRecord\nend\n",
-          "app/models/admin_note.rb" => "AdminNote = Class.new(ApplicationRecord) do\n  belongs_to :note\nend\n",
-          "app/models/admin/flag.rb" => "module Admin\n  Flag = Class.new(::ApplicationRecord)\nend\n",
-          "app/models/plain.rb" => "Plain = Class.new\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/note.rb" => "class Note < ApplicationRecord\nend\n",
+        "app/models/admin_note.rb" => "AdminNote = Class.new(ApplicationRecord) do\n  belongs_to :note\nend\n",
+        "app/models/admin/flag.rb" => "module Admin\n  Flag = Class.new(::ApplicationRecord)\nend\n",
+        "app/models/plain.rb" => "Plain = Class.new\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models.keys).to contain_exactly("Note", "AdminNote", "Admin::Flag")
-        expect(models["AdminNote"]).to include(table_name: "admin_notes")
-        expect(models["AdminNote"][:associations].map { |a| [ a[:type], a[:name] ] }).to eq([ %w[belongs_to note] ])
-        expect(models["Admin::Flag"]).to include(table_name: "flags")
-      end
+      expect(models.keys).to contain_exactly("Note", "AdminNote", "Admin::Flag")
+      expect(models["AdminNote"]).to include(table_name: "admin_notes")
+      expect(models["AdminNote"][:associations].map { |a| [ a[:type], a[:name] ] }).to eq([ %w[belongs_to note] ])
+      expect(models["Admin::Flag"]).to include(table_name: "flags")
     end
 
     it "credits what an `||=` Class.new block declares to the constant it assigns, and to no model when it assigns nothing" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/outer.rb" => <<~RUBY
-            class Outer < ApplicationRecord
-              Fresh ||= Class.new(ApplicationRecord) do
-                has_many :fresh_items
-              end
-              Fresh ||= Class.new(ApplicationRecord) do
-                has_many :unrun_items
-              end
-              has_many :parts
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/outer.rb" => <<~RUBY
+          class Outer < ApplicationRecord
+            Fresh ||= Class.new(ApplicationRecord) do
+              has_many :fresh_items
             end
-          RUBY
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+            Fresh ||= Class.new(ApplicationRecord) do
+              has_many :unrun_items
+            end
+            has_many :parts
+          end
+        RUBY
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models["Outer"][:associations].map { |a| a[:name] }).to eq([ "parts" ])
-        # Booted: Outer::Fresh.reflect_on_all_associations names fresh_items alone.
-        expect(models["Outer::Fresh"][:associations].map { |a| a[:name] }).to eq([ "fresh_items" ])
-      end
+      expect(models["Outer"][:associations].map { |a| a[:name] }).to eq([ "parts" ])
+      # Booted: Outer::Fresh.reflect_on_all_associations names fresh_items alone.
+      expect(models["Outer::Fresh"][:associations].map { |a| a[:name] }).to eq([ "fresh_items" ])
     end
 
     it "credits a nested class's settings and gem macros to the nested class, not the model around it" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/gadget.rb" => <<~RUBY
-            class Gadget < ApplicationRecord
-              encrypts :serial
-              def self.with_lock
-                self.locking_column = :temp_lock
-              end
-              class Part < ApplicationRecord
-                self.implicit_order_column = "made_at"
-                has_paper_trail
-              end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/gadget.rb" => <<~RUBY
+          class Gadget < ApplicationRecord
+            encrypts :serial
+            def self.with_lock
+              self.locking_column = :temp_lock
             end
-          RUBY
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+            class Part < ApplicationRecord
+              self.implicit_order_column = "made_at"
+              has_paper_trail
+            end
+          end
+        RUBY
+      }
+      models = static_models(files)
+      gadget = models["Gadget"]
 
-        gadget = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Gadget"]
-
-        expect(gadget[:model_settings]).to be_nil
-        expect(gadget[:gem_macros]).to be_nil
-        expect(gadget[:encryption_details].map { |m| m[:field] }).to eq([ "serial" ])
-      end
+      expect(gadget[:model_settings]).to be_nil
+      expect(gadget[:gem_macros]).to be_nil
+      expect(gadget[:encryption_details].map { |m| m[:field] }).to eq([ "serial" ])
+      expect(models["Gadget::Part"][:model_settings]).to eq("implicit_order_column" => "\"made_at\"")
+      expect(models["Gadget::Part"][:gem_macros]).to eq([ { text: "has_paper_trail" } ])
     end
 
     it "says which models Apartment keeps in the shared schema and which per tenant" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "config/initializers/apartment.rb" => "Apartment.configure do |config|\n  config.excluded_models = %w[Organization]\nend\n",
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/organization.rb" => "class Organization < ApplicationRecord\nend\n",
-          "app/models/partner.rb" => "class Partner < Organization\nend\n",
-          "app/models/ticket.rb" => "class Ticket < ApplicationRecord\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "config/initializers/apartment.rb" => "Apartment.configure do |config|\n  config.excluded_models = %w[Organization]\nend\n",
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/organization.rb" => "class Organization < ApplicationRecord\nend\n",
+        "app/models/partner.rb" => "class Partner < Organization\nend\n",
+        "app/models/ticket.rb" => "class Ticket < ApplicationRecord\nend\n"
+      }
+      models = static_models(files)
+      shared = { gem: "apartment", scope: "shared", declared_in: "config/initializers/apartment.rb" }
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-        shared = { gem: "apartment", scope: "shared", declared_in: "config/initializers/apartment.rb" }
-
-        expect(models["Organization"][:tenancy]).to eq(shared)
-        expect(models["Partner"][:tenancy]).to eq(shared)
-        expect(models["Ticket"][:tenancy]).to eq(shared.merge(scope: "per_tenant"))
-      end
+      expect(models["Organization"][:tenancy]).to eq(shared)
+      expect(models["Partner"][:tenancy]).to eq(shared)
+      expect(models["Ticket"][:tenancy]).to eq(shared.merge(scope: "per_tenant"))
     end
 
     it "merges a prepend written after the class" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/concerns/flaggable.rb" => "module Flaggable\n  extend ActiveSupport::Concern\n  prepended do\n    has_many :flags\n  end\nend\n",
-          "app/models/post.rb" => "class Post < ApplicationRecord\nend\nPost.prepend(Flaggable)\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/concerns/flaggable.rb" => "module Flaggable\n  extend ActiveSupport::Concern\n  prepended do\n    has_many :flags\n  end\nend\n",
+        "app/models/post.rb" => "class Post < ApplicationRecord\nend\nPost.prepend(Flaggable)\n"
+      }
+      models = static_models(files)
 
-        models = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call
-
-        expect(models["Post"][:associations].map { |a| a[:name] }).to eq([ "flags" ])
-        expect(models["Post"][:concerns]).to eq([ "Flaggable" ])
-        expect(models["Post"]).not_to have_key(:concerns_unread)
-      end
+      expect(models["Post"][:associations].map { |a| a[:name] }).to eq([ "flags" ])
+      expect(models["Post"][:concerns]).to eq([ "Flaggable" ])
+      expect(models["Post"]).not_to have_key(:concerns_unread)
     end
 
     # `Post.prepend` in Blog::Post's body resolves Post through [Blog::Post, Blog]: Blog::Post::Post is not there, Blog::Post is.
     it "merges a prepend whose receiver resolves through the nesting it is written in" do
-      Dir.mktmpdir do |dir|
-        files = {
-          "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-          "app/models/concerns/flaggable.rb" => "module Flaggable\n  extend ActiveSupport::Concern\n  prepended do\n    has_many :flags\n  end\nend\n",
-          "app/models/blog/post.rb" => "module Blog\n  class Post < ApplicationRecord\n    Post.prepend(Flaggable)\n  end\nend\n"
-        }
-        files.each do |name, source|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-          File.write(File.join(dir, name), source)
-        end
-
-        expect(described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Blog::Post"][:concerns]).to eq([ "Flaggable" ])
-      end
+      files = {
+        "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        "app/models/concerns/flaggable.rb" => "module Flaggable\n  extend ActiveSupport::Concern\n  prepended do\n    has_many :flags\n  end\nend\n",
+        "app/models/blog/post.rb" => "module Blog\n  class Post < ApplicationRecord\n    Post.prepend(Flaggable)\n  end\nend\n"
+      }
+      expect(static_models(files)["Blog::Post"][:concerns]).to eq([ "Flaggable" ])
     end
 
     describe "pluralize_table_names" do
       def tables_with(files)
-        Dir.mktmpdir do |dir|
-          files.each do |path, body|
-            FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-            File.write(File.join(dir, path), body)
-          end
-          described_class.new(RailsAiContext::StaticApp.new(dir)).static_call.transform_values { |m| m[:table_name] }
-        end
+        static_models(files).transform_values { |m| m[:table_name] }
       end
 
       it "keeps a singular table for a class that turns it off, and its STI child and nested class follow" do
@@ -1182,13 +989,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
-    # An app can mix Acts::Journalized into ActiveRecord::Base from a
-    # plugin's init.rb, and the module lives in the file that init requires.
-    # Every model has the module; a model whose concern's `included do` calls
-    # acts_as_journalized has what the method declares, and no other does.
     # One app declares DefineAttributeMethods in a 2300-line initializer full
     # of other patches; the module is its own body, not the file's.
-    it "reads a base mixin declared in a longer file as its own body, and hides none of the model's" do
+    it "reads a base mixin declared in a longer file as its own body, the reopened base's macros as every model's, and hides none of the model's" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
         FileUtils.mkdir_p(File.join(dir, "app", "models"))
@@ -1212,8 +1015,8 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
         color = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Color"]
 
-        expect(Array(color[:associations])).to be_empty
-        expect(Array(color[:delegations])).to be_empty
+        expect(Array(color[:associations]).map { |assoc| assoc[:name].to_s }).to eq([ "everything" ])
+        expect(Array(color[:delegations]).map { |delegation| delegation[:methods] }).to eq([ [ "distinct_on" ] ])
         expect(color).not_to have_key(:concerns_hidden)
         expect(color).not_to have_key(:concerns_unread)
       end
@@ -1483,6 +1286,10 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    # An app can mix Acts::Journalized into ActiveRecord::Base from a
+    # plugin's init.rb, and the module lives in the file that init requires.
+    # Every model has the module; a model whose concern's `included do` calls
+    # acts_as_journalized has what the method declares, and no other does.
     it "reads a module the app includes into ActiveRecord::Base as every model's mixin" do
       Dir.mktmpdir do |dir|
         plugin = File.join(dir, "lib_static", "plugins", "acts_as_journalized")
@@ -1562,10 +1369,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
-    # An ApplicationRecord can include Acts::Watchable, whose
-    # associations sit inside `def acts_as_watchable ... class_eval do`. A
-    # model that calls it has them, whether it calls it itself or its base
-    # does; every other model of the app does not.
     # A User can include Users::Avatars, whose `included do` calls
     # an acts_as_* method a mixin of ApplicationRecord defines: the call runs
     # in User, so User has what the method declares.
@@ -1610,6 +1413,10 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    # An ApplicationRecord can include Acts::Watchable, whose
+    # associations sit inside `def acts_as_watchable ... class_eval do`. A
+    # model that calls it has them, whether it calls it itself or its base
+    # does; every other model of the app does not.
     it "gives a mixin's in-method macros to the models that call the method, and to no others" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "models", "concerns"))
@@ -1798,8 +1605,8 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
         expect(result["Post"][:error]).to include("Permission denied")
         # What the unreadable branch keeps: both are known here too, and
-        # without them a consumer derives app/models/<name>.rb, which the
-        # walk stopped doing two commits ago.
+        # without them a consumer derives app/models/<name>.rb, a guess the
+        # walk no longer makes: it names the file it read.
         expect(result["Post"][:file]).to eq("app/models/post.rb")
         expect(result["Post"][:table_name]).to eq("posts")
         expect(result["Tag"][:confidence]).to eq(RailsAiContext::Confidence::STATIC)
@@ -2751,7 +2558,23 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       Comment.validates_with QaShapeValidator
     end
 
-    after { Comment.clear_validators! }
+    # Comment is the shared Combustion model: take back only the validator
+    # added above, so its own `validates :body` and belongs_to checks stay
+    # for every example that runs later.
+    def remove_qa_shape_validator
+      Comment._validators[nil].select { |v| v.is_a?(QaShapeValidator) }.each do |validator|
+        Comment._validators[nil].delete(validator)
+        Comment.skip_callback(:validate, validator)
+      end
+    end
+
+    after { remove_qa_shape_validator }
+
+    it "takes back only its own validator, leaving the model's" do
+      remove_qa_shape_validator
+      expect(Comment.validators.grep(QaShapeValidator)).to be_empty
+      expect(Comment.validators_on(:body).map(&:kind)).to include(:presence)
+    end
 
     it "still returns the model instead of one error line" do
       result = described_class.new(Rails.application).call
@@ -3369,14 +3192,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
   end
 
-  # Both tiers read the callbacks off the model's own source. The booted tier
-  # used to answer off Rails' event chains, which carry the framework's own
-  # registrations and drop every block callback.
-  # Reflection dropped every `if:` (a Proc has no text) and rendered
-  # `validates_with RecordValidator` as a kind with no subject,
-  # while the walk dropped `validates_with` and `validates_date` entirely.
-  # A Chat::NullUser < User: a subclass of a concrete model, with
-  # no type column, so no STI entry either.
   describe "a booted model's concerns" do
     it "are resolved once for both the list and its sources" do
       Dir.mktmpdir do |dir|
@@ -3392,6 +3207,8 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
   end
 
+  # A Chat::NullUser < User: a subclass of a concrete model, with
+  # no type column, so no STI entry either.
   describe "the parent model a subclass names" do
     it "is the concrete parent in both tiers, and absent under an abstract base" do
       Dir.mktmpdir do |dir|
@@ -3483,12 +3300,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
   # Rails adds a presence validator for a required belongs_to; no line of the
   # model declares it, and the booted tier had dropped it.
   describe "the implicit presence of a required belongs_to" do
-    def write_app(dir, application: "config.load_defaults 7.1")
-      FileUtils.mkdir_p(File.join(dir, "app", "models"))
-      FileUtils.mkdir_p(File.join(dir, "config"))
-      File.write(File.join(dir, "config", "application.rb"),
-                 "module Demo\n  class Application < Rails::Application\n    #{application}\n  end\nend\n")
-      File.write(File.join(dir, "app", "models", "comment.rb"), <<~RUBY)
+    def comment_app(dir, application: "config.load_defaults 7.1")
+      write_files(dir, "config/application.rb" => "module Demo\n  class Application < Rails::Application\n    #{application}\n  end\nend\n",
+                       "app/models/comment.rb" => <<~RUBY)
         class Comment < ApplicationRecord
           belongs_to :post
           belongs_to :user, optional: true
@@ -3504,7 +3318,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
     it "lists it in both tiers, marked, ahead of the declared ones" do
       Dir.mktmpdir do |dir|
-        write_app(dir)
+        comment_app(dir)
         model = Class.new(ApplicationRecord) do
           self.table_name = "comments"
           self.belongs_to_required_by_default = true
@@ -3530,7 +3344,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       [ "config.load_defaults 7.1\n    config.active_record.belongs_to_required_by_default = false",
         "config.load_defaults 4.2", "" ].each do |application|
         Dir.mktmpdir do |dir|
-          write_app(dir, application: application)
+          comment_app(dir, application: application)
 
           static = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Comment"][:validations]
 
@@ -3539,23 +3353,30 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
-    # `optional: !Rails.env.test?` is decided when the class loads; statically
-    # the presence holds only when that expression is false.
     it "leaves out an excluded association in both tiers" do
       Dir.mktmpdir do |dir|
-        write_app(dir)
+        comment_app(dir)
         allow(RailsAiContext.configuration).to receive(:excluded_association_names).and_return(%w[post])
+        model = Class.new(ApplicationRecord) do
+          self.table_name = "comments"
+          self.belongs_to_required_by_default = true
+          belongs_to :post
+        end
+        model.define_singleton_method(:name) { "Comment" }
+        introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
 
-        static = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Comment"][:validations]
+        static = introspector.static_call["Comment"][:validations]
+        booted = introspector.send(:extract_model_details, model)[:validations]
 
         expect(implicit(static)).to eq([])
+        expect(implicit(booted)).to eq([])
       end
     end
 
     # A Subscription can write `self.belongs_to_required_by_default = false`.
     it "follows a class's own setting, and its parent's in a subclass" do
       Dir.mktmpdir do |dir|
-        write_app(dir)
+        comment_app(dir)
         File.write(File.join(dir, "app", "models", "comment.rb"),
                    "class Comment < ApplicationRecord\n  self.belongs_to_required_by_default = false\n  belongs_to :post\nend\n")
         File.write(File.join(dir, "app", "models", "reply.rb"), "class Reply < Comment\n  belongs_to :author\nend\n")
@@ -3571,7 +3392,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     # so `required: nil` is optional; `optional: nil` falls back to the default.
     it "reads required: nil as optional and lets required: decide over optional:" do
       Dir.mktmpdir do |dir|
-        write_app(dir)
+        comment_app(dir)
         File.write(File.join(dir, "app", "models", "comment.rb"), <<~RUBY)
           class Comment < ApplicationRecord
             belongs_to :post, required: nil
@@ -3597,9 +3418,11 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    # `optional: !Rails.env.test?` is decided when the class loads; statically
+    # the presence holds only when that expression is false.
     it "is conditional on an optional: the source cannot evaluate" do
       Dir.mktmpdir do |dir|
-        write_app(dir)
+        comment_app(dir)
         File.write(File.join(dir, "app", "models", "comment.rb"),
                    "class Comment < ApplicationRecord\n  belongs_to :maybe, optional: !Rails.env.test?\nend\n")
 
@@ -3610,14 +3433,14 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       end
     end
 
+    # load_defaults 7.1 turns it on, so an unread receiver or a read comment
+    # leaves it on: each part of the name decides the answer.
     it "reads the setting from any initializer, on any receiver, and skips comments" do
       Dir.mktmpdir do |dir|
-        write_app(dir, application: "config.load_defaults 7.1\n    # config.active_record.belongs_to_required_by_default = true")
+        comment_app(dir)
         FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
         File.write(File.join(dir, "config", "initializers", "active_record.rb"),
-                   "ActiveRecord::Base.belongs_to_required_by_default = true\n")
-        File.write(File.join(dir, "config", "initializers", "zz_late.rb"),
-                   "Rails.application.config.active_record.belongs_to_required_by_default = false\n")
+                   "ActiveRecord::Base.belongs_to_required_by_default = false\n# ActiveRecord::Base.belongs_to_required_by_default = true\n")
 
         static = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Comment"][:validations]
 
@@ -3634,7 +3457,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
           "Rails.application.config.active_record.belongs_to_required_by_default = false" ] => []
       }.each do |(application, initializer), expected|
         Dir.mktmpdir do |dir|
-          write_app(dir, application: application)
+          comment_app(dir, application: application)
           if initializer
             FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
             File.write(File.join(dir, "config", "initializers", "defaults.rb"), "#{initializer}\n")
@@ -3657,7 +3480,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
                                         "belongs_to_required_by_default = strict? is true" ]
       }.each do |application, (class_line, condition)|
         Dir.mktmpdir do |dir|
-          write_app(dir, application: application)
+          comment_app(dir, application: application)
           File.write(File.join(dir, "app", "models", "comment.rb"),
                      "class Comment < ApplicationRecord\n  #{class_line}\n  belongs_to :post\n  belongs_to :user, optional: true\nend\n")
 
@@ -3676,7 +3499,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         "config.load_defaults 7.1" => "self.belongs_to_required_by_default = nil"
       }.each do |application, class_line|
         Dir.mktmpdir do |dir|
-          write_app(dir, application: application)
+          comment_app(dir, application: application)
           File.write(File.join(dir, "app", "models", "comment.rb"),
                      "class Comment < ApplicationRecord\n  #{class_line}\n  belongs_to :post\nend\n")
 
@@ -3689,7 +3512,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
     it "is on for load_defaults written as the running version" do
       Dir.mktmpdir do |dir|
-        write_app(dir, application: "config.load_defaults Rails::VERSION::STRING.to_f")
+        comment_app(dir, application: "config.load_defaults Rails::VERSION::STRING.to_f")
 
         static = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Comment"][:validations]
 
@@ -3699,7 +3522,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
     it "is on when a new_framework_defaults file turns it on" do
       Dir.mktmpdir do |dir|
-        write_app(dir, application: "")
+        comment_app(dir, application: "")
         FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
         File.write(File.join(dir, "config", "initializers", "new_framework_defaults.rb"),
                    "Rails.application.config.active_record.belongs_to_required_by_default = true\n")
@@ -3731,18 +3554,34 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       Dir.mktmpdir do |dir|
         lock_rails(dir, "7.0.8")
         expect(secure_password_validations(dir)).to eq([ [ "length", { maximum: 72 }, "has_secure_password" ],
-                                                         [ "confirmation", {}, "has_secure_password" ] ])
+                                                         [ "confirmation", { allow_blank: true }, "has_secure_password" ] ])
       end
-      Dir.mktmpdir do |dir|
-        lock_rails(dir, "7.1.3")
-        expect(secure_password_validations(dir)).to eq([ [ "confirmation", {}, "has_secure_password" ] ])
+      %w[7.1.0.beta1 7.1.3].each do |rails|
+        Dir.mktmpdir do |dir|
+          lock_rails(dir, rails)
+          expect([ rails, secure_password_validations(dir) ]).to eq([ rails, [ [ "confirmation", { allow_blank: true }, "has_secure_password" ] ] ])
+        end
+      end
+    end
+
+    # activemodel changed `validates_confirmation_of attribute, allow_blank: true` to allow_nil on two
+    # release lines, in 7.2.3 and in 8.0.3, so 8.0.0 to 8.0.2.1 still set allow_blank, as do 8.0.0's prereleases.
+    it "reads has_secure_password's confirmation options as the locked Rails sets them" do
+      { "7.2.2" => { allow_blank: true }, "7.2.3" => { allow_nil: true }, "7.2.4" => { allow_nil: true },
+        "8.0.0.beta1" => { allow_blank: true }, "8.0.0.rc1" => { allow_blank: true },
+        "8.0.0" => { allow_blank: true }, "8.0.2" => { allow_blank: true }, "8.0.2.1" => { allow_blank: true },
+        "8.0.3" => { allow_nil: true }, "8.1.0" => { allow_nil: true } }.each do |rails, options|
+        Dir.mktmpdir do |dir|
+          lock_rails(dir, rails)
+          expect([ rails, secure_password_validations(dir) ]).to eq([ rails, [ [ "confirmation", options, "has_secure_password" ] ] ])
+        end
       end
     end
 
     it "says which Rails it assumes when no lockfile names one" do
       Dir.mktmpdir do |dir|
         expect(secure_password_validations(dir)).to eq([
-          [ "confirmation", {}, "has_secure_password, assuming Rails 7.1+ as Gemfile.lock names no Rails version" ]
+          [ "confirmation", { allow_nil: true }, "has_secure_password, assuming Rails 8.0.3+ as Gemfile.lock names no Rails version" ]
         ])
       end
     end
@@ -4225,6 +4064,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
   end
 
+  # Reflection dropped every `if:` (a Proc has no text) and rendered
+  # `validates_with RecordValidator` as a kind with no subject,
+  # while the walk dropped `validates_with` and `validates_date` entirely.
   describe "validations in both tiers" do
     let(:source) do
       <<~RUBY
@@ -4313,6 +4155,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
   end
 
+  # Both tiers read the callbacks off the model's own source. The booted tier
+  # used to answer off Rails' event chains, which carry the framework's own
+  # registrations and drop every block callback.
   describe "callbacks in both tiers" do
     def write_model(dir, class_name, source)
       path = File.join(dir, "app", "models", "#{class_name.underscore}.rb")
@@ -4802,6 +4647,8 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
           static = static_save(dir)
 
+          expect(static.slice("T3child", "T4child", "HkC")).to eq("T3child" => %w[bl tb c], "T4child" => %w[bl tb c], "HkC" => %w[hb hc])
+
           write_model(dir, "Concerns::Tb", "module Tb\n  extend ActiveSupport::Concern\n  included do\n    before_save :tb\n  end\nend\n")
           write_model(dir, "Concerns::Tblk", "module Tblk\n  extend ActiveSupport::Concern\n  included do\n    before_save { }\n  end\nend\n")
           write_model(dir, "TwSetup", "class TwSetup < ApplicationRecord\n  def self.setup\n    include Tb\n  end\n  setup\n  before_save :first\n  setup\nend\n")
@@ -4813,7 +4660,6 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
           write_model(dir, "VbChild", "class VbChild < VbBase\n  include Tblk\n  before_save :first\n  setup\nend\n")
           static = static_save(dir)
 
-          expect(static.slice("T3child", "T4child", "HkC")).to eq("T3child" => %w[bl tb c], "T4child" => %w[bl tb c], "HkC" => %w[hb hc])
           expect(static.slice("TwSetup", "VtChild", "VlChild", "TwBlk", "VbChild")).to eq(
             "TwSetup" => %w[tb first], "VtChild" => %w[tb first], "VlChild" => %w[tb first],
             "TwBlk" => %w[[inline_block] first], "VbChild" => %w[[inline_block] first]
@@ -6222,8 +6068,8 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "models"))
         # Outside the app entirely, the way an installed gem is.
-        FileUtils.mkdir_p(File.join(dir, "..", "gemmy"))
-        gem_base = File.expand_path(File.join(dir, "..", "gemmy_base.rb"))
+        gem_dir = Dir.mktmpdir("gemmy")
+        gem_base = File.join(gem_dir, "gemmy_base.rb")
         File.write(gem_base, <<~RUBY)
           class GemmyBase < ActiveRecord::Base
             self.abstract_class = true
@@ -6251,7 +6097,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         expect(introspector.static_call["Widget"][:scopes].map { |s| s[:name] }).to eq([ "from_the_app" ])
       ensure
         Object.send(:remove_const, :GemmyBase) if defined?(GemmyBase)
-        File.delete(gem_base) if gem_base && File.exist?(gem_base)
+        FileUtils.rm_rf(gem_dir) if gem_dir
       end
     end
 
@@ -6552,16 +6398,13 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     end
 
     def other_roots_app(dir)
-      {
+      write_files(dir, {
         "config/application.rb" => "module X\n  class Application < Rails::Application\n    config.eager_load_paths << Rails.root.join(\"enterprise/app/models\")\n  end\nend\n",
         "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         "app/domain/concerns/ledger_entry.rb" => "class LedgerEntry < ApplicationRecord\n  self.table_name = \"posts\"\nend\n",
         "app/domain/concerns/billable.rb" => "module Billable\nend\n",
         "enterprise/app/models/concerns/audit_row.rb" => "module Concerns\n  class AuditRow < ApplicationRecord\n    self.table_name = \"posts\"\n  end\nend\n"
-      }.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      })
     end
 
     it "is listed from a concerns directory of another root, by the constant its file declares, on the static tier" do
@@ -6959,7 +6802,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         end
 
         introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
-        allow(introspector).to receive(:model_source_path).and_return(model_path)
+        allow(introspector).to receive(:model_source_path) { |klass| model_path if klass.name == "Gadget" }
 
         expect(introspector.send(:extract_model_details, model)[:concerns_unread]).to eq([ "Elsewhere" ])
       end
@@ -7113,7 +6956,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         end
 
         introspector = described_class.new(RailsAiContext::StaticApp.new(dir))
-        allow(introspector).to receive(:model_source_path).and_return(path)
+        allow(introspector).to receive(:model_source_path) { |klass| path if klass.name == "Post" }
         allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(max_file_size) if max_file_size
 
         begin
@@ -7514,14 +7357,19 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
         expect(options).to eq("level" => { prefix: true })
       end
     end
+
+    it "keeps instance_methods: from Rails 7.1.0.beta1, whose _enum takes it" do
+      Dir.mktmpdir do |dir|
+        _, options = ticket(dir, "  enum :level, { low: 0, high: 1 }, instance_methods: false, prefix: true\n", rails: "7.1.0.beta1")
+
+        expect(options).to eq("level" => { prefix: true, instance_methods: false })
+      end
+    end
   end
   describe "the table and the record, read the way Rails reads them" do
     def static_app(dir, files)
       files = { "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n" }.merge(files)
-      files.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
+      write_files(dir, files)
       described_class.new(RailsAiContext::StaticApp.new(dir))
     end
 
@@ -7582,7 +7430,7 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
     # ActiveRecord 7.0.10 passes validate: on to the attribute and adds no validator; 7.1 adds the inclusion.
     it "lists the inclusion validator of `enum ..., validate: true` only from Rails 7.1, and says so when no Rails is locked" do
       assumed = "enum validate: true, assuming Rails 7.1+ as Gemfile.lock names no Rails version"
-      [ [ "7.0.10", [] ], [ "7.1.6", [ "enum validate: true" ] ], [ nil, [ assumed ] ] ].each do |rails, labels|
+      [ [ "7.0.10", [] ], [ "7.1.0.beta1", [ "enum validate: true" ] ], [ "7.1.6", [ "enum validate: true" ] ], [ nil, [ assumed ] ] ].each do |rails, labels|
         Dir.mktmpdir do |dir|
           lock = rails ? { "Gemfile" => "gem \"rails\"\n", "Gemfile.lock" => "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (#{rails})\n\nDEPENDENCIES\n  rails\n" } : {}
           models = static_app(dir, lock.merge("app/models/user.rb" => "class User < ApplicationRecord\n  enum :name, { draft: \"draft\" }, validate: true\nend\n")).static_call
@@ -7618,16 +7466,9 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
   end
 
   describe "macros_unread" do
-    def write_models(dir, files)
-      files.each do |name, source|
-        FileUtils.mkdir_p(File.dirname(File.join(dir, name)))
-        File.write(File.join(dir, name), source)
-      end
-    end
-
     it "names an unread macro on a booted model, and none on the fixture models, whose every call is read" do
       Dir.mktmpdir do |dir|
-        write_models(dir, "app/models/listed.rb" => "class Listed < ApplicationRecord\n  acts_as_list scope: :user\n  has_many :comments\nend\n")
+        write_files(dir, "app/models/listed.rb" => "class Listed < ApplicationRecord\n  acts_as_list scope: :user\n  has_many :comments\nend\n")
         model = Class.new(ApplicationRecord) { self.table_name = "posts" }
         model.define_singleton_method(:name) { "Listed" }
 
@@ -7640,8 +7481,8 @@ RSpec.describe RailsAiContext::Introspectors::ModelIntrospector do
 
     it "counts define_model_callbacks as read, since the callbacks listener reads the chains it makes" do
       Dir.mktmpdir do |dir|
-        write_models(dir, "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-                          "app/models/report.rb" => "class Report < ApplicationRecord\n  define_model_callbacks :publish\n  after_publish :notify\nend\n")
+        write_files(dir, "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+                         "app/models/report.rb" => "class Report < ApplicationRecord\n  define_model_callbacks :publish\n  after_publish :notify\nend\n")
 
         report = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call["Report"]
 

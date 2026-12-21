@@ -17,7 +17,8 @@ module RailsAiContext
 
       class RailsSemanticVisitor < Prism::Visitor
         attr_reader :render_calls, :route_helper_calls, :validates_calls,
-                    :permit_calls, :callback_registrations, :virtual_attributes
+                    :permit_calls, :callback_registrations, :virtual_attributes, :encrypted_attributes,
+                    :broadcast_streams
 
         TOP_LEVEL_SCOPE = "__top_level__"
         CALLBACK_NAMES = %i[
@@ -34,12 +35,20 @@ module RailsAiContext
           @permit_calls = []
           @callback_registrations = []
           @virtual_attributes = Set.new
+          @encrypted_attributes = Set.new
+          @broadcast_streams = []
           @local_method_names_by_scope = Hash.new { |hash, key| hash[key] = Set.new }
           @singleton_method_names_by_scope = Hash.new { |hash, key| hash[key] = Set.new }
           @scope_stack = [ TOP_LEVEL_SCOPE ]
           @method_context_stack = []
           @uncertain_blocks = 0
           @hook_params = []
+        end
+
+        # Turbo's stream_name_from joins the parts with ":"; nil when one is
+        # an expression or the parts are unknown.
+        def self.stream_name(parts)
+          parts.map { |part| part[:literal] or return nil }.join(":") if parts
         end
 
         def local_route_method_defined?(helper, scope, method_kind)
@@ -78,10 +87,14 @@ module RailsAiContext
           when :validates  then extract_validates(node) if @uncertain_blocks.zero?
           when :permit     then extract_permit(node)
           when :expect     then extract_expect(node)
-          # An encrypted attribute (Lockbox's has_encrypted keeps `<name>_ciphertext`)
-          # and a store key are attributes with no column of their own name.
-          when :attribute, :attr_accessor, :attr_reader, :attr_writer, :has_encrypted, :encrypts, :attr_encrypted
+          # An encrypted attribute (Lockbox's has_encrypted keeps `<name>_ciphertext`,
+          # attr_encrypted `encrypted_<name>`) and a store key are attributes with no
+          # column of their own name. Rails' `encrypts` keeps the ciphertext in the
+          # column of the name, so that column must exist.
+          when :attribute, :attr_accessor, :attr_reader, :attr_writer, :has_encrypted, :attr_encrypted
             extract_virtual_attributes(node)
+          when :encrypts
+            @encrypted_attributes.merge(node.arguments.arguments.grep(Prism::SymbolNode).map(&:unescaped)) if node.receiver.nil? && node.arguments
           # `alias_attribute :name, :lastname` reads the second name's column.
           when :alias_attribute then extract_virtual_attributes(node, only: 1)
           when :store_accessor then extract_virtual_attributes(node, skip: 1)
@@ -102,6 +115,8 @@ module RailsAiContext
               }
             elsif CALLBACK_NAMES.include?(node.name) && node.receiver.nil? && @uncertain_blocks.zero?
               extract_callback(node)
+            elsif node.name.match?(Introspectors::TurboIntrospector::BROADCAST_CALL)
+              @broadcast_streams << self.class.stream_name(Introspectors::TurboIntrospector.call_stream_parts(node))
             end
           end
           uncertain = Introspectors::Listeners::WithOptionsScope.uncertain_block?(node) { |name| @hook_params.include?(name) }
@@ -263,7 +278,14 @@ module RailsAiContext
       def self.check_rails_semantics(file, full_path)
         warnings = []
 
-        context = begin; cached_context; rescue; return warnings; end
+        # A context that cannot be built skips every check below; saying so
+        # keeps the file from reading as checked and clean.
+        context = begin
+          cached_context
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, nil, label: "validate context")
+          return [ "Rails checks skipped - the app's context could not be built (#{e.message})" ]
+        end
         return warnings unless context
 
         content = RailsAiContext::SafeFile.read(full_path)
@@ -296,16 +318,16 @@ module RailsAiContext
           else
             warnings.concat(check_route_helpers_regex(file, content, context))
             warnings.concat(check_column_references_regex(file, content, context, methods))
-            # Three AST checks have no regex twin. Saying so keeps a partial
+            # These AST checks have no regex twin. Saying so keeps a partial
             # answer from reading as "checked and clean".
-            warnings << "AST parse failed - strong_params, callback and partial checks skipped for this file"
+            warnings << "AST parse failed - strong_params, callback, partial and broadcast checks skipped for this file"
           end
           # Cache-only checks (no AST needed)
           warnings.concat(check_has_many_dependent(file, context, content))
           warnings.concat(check_missing_fk_index(file, context))
           warnings.concat(check_route_action_consistency(file, context))
-          warnings.concat(check_turbo_stream_channels(file, content, context))
-          warnings.concat(check_memory_loading(file, content)) if file.start_with?("app/controllers/")
+          warnings.concat(check_turbo_stream_channels(file, visitor.broadcast_streams, context)) if visitor
+          warnings.concat(check_memory_loading(content)) if file.start_with?("app/controllers/")
         end
 
         # Performance checks from performance introspector
@@ -390,7 +412,9 @@ module RailsAiContext
 
       # ── CHECK 2: Route helpers (AST) ─────────────────────────────────
 
-      ASSET_HELPER_PREFIXES = %w[image asset font stylesheet javascript audio video file compute_asset auto_discovery_link favicon].freeze
+      # The *_path/*_url helpers Action View's AssetUrlHelper and sprockets-rails
+      # define, by name: a route such as videos_path only shares a prefix.
+      ASSET_HELPERS = %w[image asset font stylesheet javascript audio video compute_asset public_compute_asset asset_digest].to_set.freeze
       # Devise's view helpers take the scope as an argument (session_path(resource_name)) and are no route of the app.
       DEVISE_VIEW_HELPERS = %w[
         session new_session destroy_session password new_password edit_password
@@ -420,7 +444,7 @@ module RailsAiContext
         return nil if methods.include?(helper)
 
         name = helper.sub(/_(path|url)\z/, "")
-        return nil if ASSET_HELPER_PREFIXES.any? { |p| name.start_with?(p) }
+        return nil if ASSET_HELPERS.include?(name)
         return nil if %w[edit new polymorphic].include?(name)
         return nil if valid_names.include?(name) || url_helper?(helper) || view_helper?(helper, name, argued)
 
@@ -428,10 +452,14 @@ module RailsAiContext
       end
 
       # Static, a Devise name passes only when called with the scope it takes; bare, it may be a missing route.
+      # A helper a locked gem ships, such as Shakapacker's asset_pack_path, passes by its name.
       private_class_method def self.view_helper?(helper, name, argued)
         return !runtime_helper_path(helper).nil? unless RailsAiContext.static_tier?
 
-        argued && DEVISE_VIEW_HELPERS.include?(name) && RailsAiContext::GemLock.for(rails_app.root).present?("devise")
+        root = rails_app.root
+        return true if RunCache.fetch([ :locked_gem_helper_names, root.to_s ]) { GetHelperMethods.locked_gem_helper_names(root) }.include?(helper)
+
+        argued && DEVISE_VIEW_HELPERS.include?(name) && RailsAiContext::GemLock.for(root).present?("devise")
       end
 
       # Booted, the app's url_helpers answer for every helper its routes
@@ -563,10 +591,16 @@ module RailsAiContext
         return warnings unless valid
 
         unread = NegativeClaim.clause(NegativeClaim.macros(valid[:model_data]), "a macro may add the column")
+        encrypted = visitor.encrypted_attributes | live_encrypted_attributes(valid[:model])
         visitor.validates_calls.each do |vc|
           vc[:columns].each do |col|
-            next if visitor.virtual_attributes.include?(col) || methods.include?(col) || valid[:columns].include?(col)
-            live = live_method_defined?(valid[:model], col)
+            next if valid[:columns].include?(col)
+
+            # An `encrypts` attribute is a reader with no column behind it until the column exists.
+            secret = encrypted.include?(col)
+            next if !secret && (visitor.virtual_attributes.include?(col) || methods.include?(col))
+
+            live = secret ? false : live_method_defined?(valid[:model], col)
             next if live
 
             missing = "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table"
@@ -590,21 +624,39 @@ module RailsAiContext
         return warnings unless valid
 
         unread = NegativeClaim.clause(NegativeClaim.macros(valid[:model_data]), "a macro may add the column")
+        encrypted = live_encrypted_attributes(valid[:model])
         content.each_line do |line|
           next unless line.match?(/\A\s*validates\s+:/)
           after = line.sub(/\A\s*validates\s+/, "")
           next if after.include?("acceptance:")
-          after.scan(/:(\w+)/).each do |m|
-            col = m[0]
-            break if after.include?("#{col}:")
-            next if col == col.capitalize || methods.include?(col) || valid[:columns].include?(col)
-            live = live_method_defined?(valid[:model], col)
+          # The leading symbols name attributes, as extract_validates reads them;
+          # a symbol after the first option (on: :create) is the option's value.
+          names = after.split(",").map { |arg| arg[/\A\s*:(\w+)\s*(?:#.*)?\s*\z/, 1] }.take_while(&:itself)
+          names.each do |col|
+            next if col == col.capitalize || valid[:columns].include?(col)
+
+            secret = encrypted.include?(col)
+            next if !secret && methods.include?(col)
+
+            live = secret ? false : live_method_defined?(valid[:model], col)
             next if live
 
             warnings << "validates :#{col} - column \"#{col}\" not found in #{valid[:table]} table#{unread if live.nil?}"
           end
         end
         warnings
+      end
+
+      # Booted, the attributes the class encrypts with Rails' `encrypts`, a concern's included.
+      private_class_method def self.live_encrypted_attributes(model)
+        return Set.new if RailsAiContext.static_tier? || !defined?(ActiveRecord::Base)
+
+        klass = Introspectors::EagerLoad.constant(model)
+        return Set.new unless klass.is_a?(Class) && klass < ActiveRecord::Base && klass.respond_to?(:encrypted_attributes)
+
+        Array(klass.encrypted_attributes).to_set(&:to_s)
+      rescue StandardError, ScriptError => e
+        RailsAiContext.debug_fail(e, Set.new, label: "live_encrypted_attributes")
       end
 
       # A dump names a view or a skipped table without its columns; only a connection lists them.
@@ -678,8 +730,6 @@ module RailsAiContext
           pc[:params].each do |param|
             next if param.end_with?("_attributes") # nested attributes
             next if valid.include?(param)
-            # When JSONB columns exist, only flag _id params (FKs must be real columns)
-            # Plain-word params could be keys inside JSONB columns
             next if has_json_columns && !param.end_with?("_id")
             warnings << "permits :#{param} - not a column in #{table_name} table (check virtual attributes or add migration)"
           end
@@ -914,7 +964,9 @@ module RailsAiContext
             warnings << "#{Introspectors::SchemaConventions.key_text(col)} in #{table_name} - foreign key without an index leading with its columns (slow queries). " \
                         "Fix: `add_index #{Introspectors::SchemaConventions.source_symbol(table_name)}, [#{col.map { |c| Introspectors::SchemaConventions.source_symbol(c) }.join(", ")}]`"
           elsif !indexed.include?(col)
-            warnings << "#{col} in #{table_name} - foreign key without index (slow queries). Fix: `rails g migration AddIndexTo#{table_name.camelize} #{col}:index`"
+            # Not `rails g migration AddIndexTo... col:index`: the generator reads Add...To... as new columns and writes add_column first.
+            warnings << "#{col} in #{table_name} - foreign key without index (slow queries). " \
+                        "Fix: `add_index #{Introspectors::SchemaConventions.source_symbol(table_name)}, #{Introspectors::SchemaConventions.source_symbol(col)}`"
           end
         end
         warnings
@@ -937,23 +989,12 @@ module RailsAiContext
 
         # Build known controller names (normalize: both dash and underscore forms)
         known = Set.new
-        if stimulus.is_a?(Hash) && stimulus[:controllers]
-          stimulus[:controllers].each do |ctrl|
-            name = ctrl.is_a?(Hash) ? (ctrl[:name] || ctrl["name"]) : ctrl.to_s
-            if name
-              known << name
-              known << name.tr("_", "-")  # underscore → dash
-              known << name.tr("-", "_")  # dash → underscore
-            end
-          end
-        elsif stimulus.is_a?(Array)
-          stimulus.each do |s|
-            name = s.is_a?(Hash) ? (s[:name] || s["name"]) : s.to_s
-            if name
-              known << name
-              known << name.tr("_", "-")
-              known << name.tr("-", "_")
-            end
+        Array(stimulus[:controllers]).each do |ctrl|
+          name = ctrl.is_a?(Hash) ? (ctrl[:name] || ctrl["name"]) : ctrl.to_s
+          if name
+            known << name
+            known << name.tr("_", "-")  # underscore → dash
+            known << name.tr("-", "_")  # dash → underscore
           end
         end
         return warnings if known.empty?
@@ -1026,48 +1067,67 @@ module RailsAiContext
 
       # ── CHECK 11: Turbo Stream channel matching ────────────────────
 
-      private_class_method def self.check_turbo_stream_channels(file, content, context)
-        warnings = []
-        return warnings unless file.start_with?("app/")
+      # A broadcast is heard by a subscription of the same name, built as
+      # Turbo builds both. A subscription named from an expression (`@room,
+      # "messages"` streams to the room's GlobalID and messages) has no name
+      # here, so it hears nothing; the warning names the ones its shape fits.
+      private_class_method def self.check_turbo_stream_channels(file, broadcast_streams, context)
+        return [] unless file.start_with?("app/")
 
-        # Detect broadcasts in Ruby files
-        return warnings unless content.include?("broadcast_")
+        channels = broadcast_streams.compact.uniq
+        return [] if channels.empty?
 
-        code = RailsAiContext::RubySource.code_only(content)
-        broadcasts = []
-        RailsAiContext::RubySource.without_comments(content).scan(/broadcast_(?:replace|append|prepend|remove|update|action)_to\s*\(\s*["']([^"']+)["']/) do
-          broadcasts << Regexp.last_match(1) unless code[Regexp.last_match.begin(0)] == " "
+        subscriptions = view_stream_subscriptions(context)
+        return [] unless subscriptions
+
+        named = subscriptions.filter_map { |sub| RailsSemanticVisitor.stream_name(sub[:parts]) }.to_set
+        unread = subscriptions.reject { |sub| RailsSemanticVisitor.stream_name(sub[:parts]) }.map { |sub| [ sub, stream_shape(sub[:parts]) ] }
+        channels.reject { |channel| named.include?(channel) }.map do |channel|
+          fits = unread.filter_map { |sub, shape| sub if shape.match?(channel) }
+          note = fits.any? ? "; #{fits.size} named from an expression this check cannot read: #{fits.first(3).map { |sub| "#{sub[:file]}:#{sub[:line]}" }.join(', ')}" : ""
+          "broadcast to \"#{channel}\" - no matching turbo_stream_from found in views#{note}"
         end
-        return warnings if broadcasts.empty?
-
-        # Scan views for turbo_stream_from subscriptions
-        views_dir = rails_app.root.join("app", "views")
-        return warnings unless Dir.exist?(views_dir)
-
-        subscriptions = Set.new
-        RailsAiContext::FileWalk.glob(views_dir.to_s, "**/*.{erb,html.erb}", root: rails_app.root.to_s).each do |path|
-          view_content = RailsAiContext::SafeFile.read(path) or next
-          RailsAiContext::ErbSource.tag_bodies(view_content).scan(/turbo_stream_from\s+["']([^"']+)["']/).each do |match|
-            subscriptions << match[0]
-          end
-        end
-
-        broadcasts.each do |channel|
-          # Skip dynamic channels (containing interpolation)
-          next if channel.include?("#") || channel.include?("{")
-          unless subscriptions.any? { |s| s == channel || channel.include?(s) || s.include?(channel) }
-            warnings << "broadcast to \"#{channel}\" - no matching turbo_stream_from found in views"
-          end
-        end
-        warnings
       rescue => e
         RailsAiContext.debug_fail(e, [], label: "check_turbo_stream_channels")
+      end
+
+      # The names a subscription could have: an expression is any text,
+      # since a record's GlobalID or a string's own text is only known at run time.
+      private_class_method def self.stream_shape(parts)
+        return /./m unless parts
+
+        /\A#{parts.map { |part| part[:literal] ? Regexp.escape(part[:literal]) : ".*" }.join(":")}\z/m
+      end
+
+      # The views' `turbo_stream_from` calls as { parts:, file:, line: }, read
+      # by the turbo section from erb, haml and slim. Without that section,
+      # from the ERB views alone.
+      private_class_method def self.view_stream_subscriptions(context)
+        return Payload.stream_subscriptions(context) if Payload.section(context, :turbo)
+
+        views_dir = rails_app.root.join("app", "views")
+        return nil unless Dir.exist?(views_dir)
+
+        root = rails_app.root.to_s
+        RailsAiContext::FileWalk.glob(views_dir.to_s, "**/*.erb", root: root).flat_map do |path|
+          view_content = RailsAiContext::SafeFile.read(path)
+          next [] unless view_content&.include?("turbo_stream_from")
+
+          src = RailsAiContext::ErbSource.compiled(view_content)
+          header = RailsAiContext::ErbSource.compiled_header_lines(src)
+          relative = path.delete_prefix("#{root}/")
+          Introspectors::AstWalk.each(AstCache.parse_string(src).value).filter_map do |node|
+            next unless node.is_a?(Prism::CallNode) && node.name == :turbo_stream_from && node.receiver.nil?
+
+            { parts: Introspectors::TurboIntrospector.call_stream_parts(node), file: relative, line: node.location.start_line - header }
+          end
+        end
       end
 
       # ── CHECK: Memory-loading anti-pattern ───────────────────────────
       MEMORY_LOAD_METHODS = %w[map filter_map flat_map select reject collect reduce inject each_with_object].freeze
 
-      private_class_method def self.check_memory_loading(file, content)
+      private_class_method def self.check_memory_loading(content)
         warnings = {}
         Introspectors::AstWalk.each(AstCache.parse_string(content).value) do |node|
           next unless node.is_a?(Prism::CallNode) && MEMORY_LOAD_METHODS.include?(node.name.to_s)

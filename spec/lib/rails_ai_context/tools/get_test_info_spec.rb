@@ -8,7 +8,7 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
 
   let(:test_data) do
     {
-      framework: "RSpec",
+      framework: "rspec",
       factories: { location: "spec/factories", count: 5 },
       factory_names: { "spec/factories/users.rb" => %w[user admin_user], "spec/factories/posts.rb" => %w[post published_post] },
       factory_traits: { "spec/factories/users.rb" => %w[admin with_posts], "spec/factories/posts.rb" => %w[published] },
@@ -81,8 +81,15 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
       result = described_class.call
       text = result.content.first[:text]
       expect(text).to include("Test Infrastructure")
-      expect(text).to include("RSpec")
+      expect(text).to include("**Framework:** rspec")
       expect(text).to include("spec/factories")
+    end
+
+    it "gives the RSpec template for the framework value TestFramework.for reports" do
+      text = described_class.call.content.first[:text]
+
+      expect(text).to include("RSpec.describe ModelName, type: :model do")
+      expect(text).not_to include("class ModelNameTest < ActiveSupport::TestCase")
     end
 
     it "shows test file categories" do
@@ -192,6 +199,17 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
       expect(text).to include("# TODO: sign in a user built from this app's own test data")
     end
 
+    it "leaves a sign-in TODO in the signed-in test when no test calls sign_in" do
+      File.write(File.join(@root, "test", "controllers", "posts_controller_test.rb"),
+                 "class PostsControllerTest < ActionDispatch::IntegrationTest\n" \
+                 "  include Devise::Test::IntegrationHelpers\n" \
+                 "  test \"x\" do\n    get posts_path\n  end\nend\n")
+
+      text = call_with(minitest_data)
+
+      expect(text).to include("test \"shows page for signed in user\" do\n    # TODO: sign in a user built from this app's own test data\n    get feature_path")
+    end
+
     it "does not read the app's own sign_in_as as Devise's sign_in" do
       File.write(File.join(@root, "test", "controllers", "posts_controller_test.rb"),
                  "class PostsControllerTest < ActionDispatch::IntegrationTest\n" \
@@ -222,6 +240,17 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
       expect(text).not_to include("sign_in users(")
     end
 
+    it "gives the controller pattern when only test_helper.rb includes the Devise helpers" do
+      File.write(File.join(@root, "test", "controllers", "posts_controller_test.rb"),
+                 "class PostsControllerTest < ActionDispatch::IntegrationTest\n" \
+                 "  test \"x\" do\n    sign_in users(:admin)\n  end\nend\n")
+
+      text = call_with(minitest_data.merge(test_helper_setup: [ "Devise::Test::IntegrationHelpers" ]))
+
+      expect(text).to include("# Controller test pattern")
+      expect(text).to include("sign_in users(:admin)")
+    end
+
     it "does not hand fixture syntax to an app with no fixtures" do
       text = call_with(minitest_data.merge(fixtures: nil, fixture_names: nil))
 
@@ -235,7 +264,7 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
       result = described_class.call(detail: "summary")
       text = result.content.first[:text]
       expect(text).to include("Test Infrastructure")
-      expect(text).to include("RSpec")
+      expect(text).to include("**Framework:** rspec")
       expect(text).to include("5 files")
     end
 
@@ -250,7 +279,15 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     it "shows factory names when available" do
       result = described_class.call(detail: "full")
       text = result.content.first[:text]
-      expect(text).to include("Factories")
+      expect(text).to include("## Factories\n- **spec/factories/users.rb** → `:user`")
+      expect(text).to include("- **spec/factories/posts.rb** → `:post`")
+    end
+
+    it "names the factories of a file it cannot read for details" do
+      test_data[:factory_names] = test_data[:factory_names].merge("spec/factories/admins.rb" => %w[admin super_admin])
+      text = described_class.call(detail: "full").content.first[:text]
+
+      expect(text).to include("- **spec/factories/admins.rb:** admin, super_admin")
     end
 
     it "reads each factory file at its path under the suite root, for its attributes and traits" do
@@ -388,12 +425,6 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
   describe "fixtures at full detail" do
     around { |example| Dir.mktmpdir { |dir| @root = dir; example.run } }
 
-    def write(rel, body)
-      path = File.join(@root, rel)
-      FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, body)
-    end
-
     def full_text
       tests = RailsAiContext::Introspectors::TestIntrospector.new(double("app", root: @root)).call
       allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(@root)))
@@ -402,15 +433,15 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "reads a set whose first line is an ERB tag beside one that is plain YAML" do
-      write("test/fixtures/users.yml", <<~YAML)
+      write_file(@root, "test/fixtures/users.yml", <<~YAML)
         <% password_digest = BCrypt::Password.create("password") %>
 
         one:
           email_address: one@example.com
           password_digest: <%= password_digest %>
       YAML
-      write("test/fixtures/posts.yml", "one: { title: A, user: one }\n")
-      write("test/fixtures/admin/notes.yml", "<% 2.times do |i| %>\nnote_<%= i %>:\n  title: T<%= i %>\n<% end %>\n")
+      write_file(@root, "test/fixtures/posts.yml", "one: { title: A, user: one }\n")
+      write_file(@root, "test/fixtures/admin/notes.yml", "<% 2.times do |i| %>\nnote_<%= i %>:\n  title: T<%= i %>\n<% end %>\n")
 
       text = full_text
 
@@ -421,9 +452,9 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "follows DEFAULTS, keeps subfolder sets apart and leaves out _fixture and ignored labels" do
-      write("test/fixtures/users.yml", "DEFAULTS: &DEFAULTS\n  name: Default\nalice:\n  <<: *DEFAULTS\n  email: alice@example.com\n")
-      write("test/fixtures/admin/posts.yml", "pinned:\n  title: Admin pinned\n")
-      write("test/fixtures/posts.yml", "_fixture:\n  model_class: Post\n  ignore: base\nbase:\n  title: Base\nfirst:\n  title: Hello\n")
+      write_file(@root, "test/fixtures/users.yml", "DEFAULTS: &DEFAULTS\n  name: Default\nalice:\n  <<: *DEFAULTS\n  email: alice@example.com\n")
+      write_file(@root, "test/fixtures/admin/posts.yml", "pinned:\n  title: Admin pinned\n")
+      write_file(@root, "test/fixtures/posts.yml", "_fixture:\n  model_class: Post\n  ignore: base\nbase:\n  title: Base\nfirst:\n  title: Hello\n")
 
       text = full_text
 
@@ -435,14 +466,14 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "picks no label _fixture ignores when it reads the file itself" do
-      write("test/fixtures/posts.yml", "_fixture:\n  ignore: base\nbase:\n  title: Base\nfirst:\n  title: Hello\n")
+      write_file(@root, "test/fixtures/posts.yml", "_fixture:\n  ignore: base\nbase:\n  title: Base\nfirst:\n  title: Hello\n")
       allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(@root)))
 
       expect(described_class.send(:fixture_key_for, "posts", {})).to eq("first")
     end
 
     it "shows a value or label that only spells the ERB placeholder word as written" do
-      write("test/fixtures/users.yml", "erb_value_one:\n  kind: erb_value_v2\n")
+      write_file(@root, "test/fixtures/users.yml", "erb_value_one:\n  kind: erb_value_v2\n")
       text = full_text
 
       expect(text).to include("- **users:**\n  - `erb_value_one`: kind: erb_value_v2")
@@ -450,7 +481,7 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "never offers a label ERB computes as a fixture key, and shows it as ERB in the listing" do
-      write("test/fixtures/users.yml", "<% 2.times do |i| %>\nuser_<%= i %>:\n  n: <%= i %>\n<% end %>\n")
+      write_file(@root, "test/fixtures/users.yml", "<% 2.times do |i| %>\nuser_<%= i %>:\n  n: <%= i %>\n<% end %>\n")
       text = full_text
 
       expect(described_class.send(:fixture_key_for, "users", { fixture_names: { "users" => [ "user_#{RailsAiContext::ConfigYaml::ERB_OUTPUT}" ] } })).to be_nil
@@ -459,14 +490,21 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "lists a label that starts with an underscore as written, with no ERB note" do
-      write("test/fixtures/unders.yml", "_draft:\n  n: 1\nplain:\n  n: 2\n")
+      write_file(@root, "test/fixtures/unders.yml", "_draft:\n  n: 1\nplain:\n  n: 2\n")
 
       expect(full_text).to include("- **unders:**\n  - `_draft`: n: 1\n  - `plain`: n: 2")
     end
 
+    it "links a belongs_to written as the association name and a label" do
+      write_file(@root, "test/fixtures/users.yml", "alice:\n  name: A\n")
+      write_file(@root, "test/fixtures/posts.yml", "first:\n  title: T\n  user: alice\n")
+
+      expect(full_text).to include("## Fixture Relationships\n- **users (alice)** ← posts.first")
+    end
+
     it "lists the labels of a set it cannot parse and says so" do
-      write("test/fixtures/users.yml", "bob:\n  name: B\n")
-      write("test/fixtures/broken.yml", "one:\n  title: [unclosed\n")
+      write_file(@root, "test/fixtures/users.yml", "bob:\n  name: B\n")
+      write_file(@root, "test/fixtures/broken.yml", "one:\n  title: [unclosed\n")
 
       text = full_text
 
@@ -475,14 +513,14 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "says a set past the read limit was too large, not that it does not parse" do
-      write("test/fixtures/users.yml", "bob:\n  name: #{"B" * 50}\n")
+      write_file(@root, "test/fixtures/users.yml", "bob:\n  name: #{"B" * 50}\n")
       allow(RailsAiContext.configuration).to receive(:max_test_file_size).and_return(20)
 
       expect(full_text).to include("- **users:** bob _(over the 20 byte read limit; labels only)_")
     end
 
     it "shows a label ERB computes as ERB in the labels-only line" do
-      write("test/fixtures/widgets.yml", "<% 3.times do |i| %>\nuser_<%= i %>:\n  name: \"U<%= i %>\"\n<% end %>\nadmin:\n  name: boss\n")
+      write_file(@root, "test/fixtures/widgets.yml", "<% 3.times do |i| %>\nuser_<%= i %>:\n  name: \"U<%= i %>\"\n<% end %>\nadmin:\n  name: boss\n")
       allow(RailsAiContext.configuration).to receive(:max_test_file_size).and_return(40)
 
       text = full_text
@@ -491,8 +529,8 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "draws no relationship from an id or a label ERB computes" do
-      write("test/fixtures/users.yml", "one:\n  name: A\n")
-      write("test/fixtures/posts.yml", "first:\n  user_id: one\n<% 2.times do |i| %>\nrow_<%= i %>:\n  title: <%= \"T\#{i}\" %>\n  user_id: <%= ActiveRecord::FixtureSet.identify(:one) %>\n  author_id: one\n<% end %>\n")
+      write_file(@root, "test/fixtures/users.yml", "one:\n  name: A\n")
+      write_file(@root, "test/fixtures/posts.yml", "first:\n  user_id: one\n<% 2.times do |i| %>\nrow_<%= i %>:\n  title: <%= \"T\#{i}\" %>\n  user_id: <%= ActiveRecord::FixtureSet.identify(:one) %>\n  author_id: one\n<% end %>\n")
 
       text = full_text
       expect(text).to include("- **users (one)** \u2190 posts.first, posts.row_<%= ... %>")
@@ -503,7 +541,7 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     it "prints no label from a fixture file that links out of the app" do
       Dir.mktmpdir do |outside|
         File.write(File.join(outside, "leak.yml"), "secret_label:\n  key: x\n")
-        write("test/fixtures/users.yml", "bob:\n  name: B\n")
+        write_file(@root, "test/fixtures/users.yml", "bob:\n  name: B\n")
         File.symlink(File.join(outside, "leak.yml"), File.join(@root, "test", "fixtures", "leak.yml"))
 
         text = full_text
@@ -519,7 +557,7 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
       levels = ("a".."j").to_a
       levels.each_cons(2) { |prev, cur| laughs << "#{cur}: &#{cur} [*#{prev}, *#{prev}, *#{prev}, *#{prev}, *#{prev}, *#{prev}, *#{prev}, *#{prev}, *#{prev}]\n" }
       body = "bomb:\n  title: Short\n" + laughs.lines.map { |line| "  #{line}" }.join + "  tags: [one, two]\n"
-      write("test/fixtures/posts.yml", body)
+      write_file(@root, "test/fixtures/posts.yml", body)
 
       text = nil
       expect { Timeout.timeout(5) { text = full_text } }.not_to raise_error
@@ -569,18 +607,11 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
   end
 
   describe ".call with model filter" do
+    # spec/internal has no model tests, so the answer is the paths searched.
     it "searches for model test file" do
-      result = described_class.call(model: "User")
-      text = result.content.first[:text]
-      # Should either find a test file or report not found with searched paths
-      expect(text).to match(/user_spec\.rb|user_test\.rb|No test file found/)
-    end
+      text = described_class.call(model: "User").content.first[:text]
 
-    it "handles model filter with controller-style name" do
-      result = described_class.call(model: "Nonexistent")
-      text = result.content.first[:text]
-      expect(text).to include("No test file found")
-      expect(text).to include("Searched:")
+      expect(text).to include("No test file found for User. Searched: spec/models/user_spec.rb, test/models/user_test.rb")
     end
 
     # An app can file controller tests under test/functional and model tests
@@ -642,13 +673,10 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     # answered the serializer spec for the User model.
     it "looks for a model's test only where the app keeps model tests, in its own naming" do
       Dir.mktmpdir do |root|
-        { "spec/models/user_model_spec.rb" => "describe User do\n  it \"is a model\" do\n  end\nend\n",
+        write_files(root, { "spec/models/user_model_spec.rb" => "describe User do\n  it \"is a model\" do\n  end\nend\n",
           "spec/models/invoice_spec.rb" => "describe Invoice do\nend\n",
           "spec/models/order_model_spec.rb" => "describe Order do\nend\n",
-          "spec/services/serializers/api/v1/admin/user_spec.rb" => "describe UserSerializer do\n  it \"serializes\" do\n  end\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(root, rel)))
-          File.write(File.join(root, rel), body)
-        end
+          "spec/services/serializers/api/v1/admin/user_spec.rb" => "describe UserSerializer do\n  it \"serializes\" do\n  end\nend\n" })
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
         allow(described_class).to receive(:cached_context).and_return({
           tests: test_data, models: { "User" => {}, "Invoice" => {}, "Order" => {} }
@@ -666,10 +694,7 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     # negative about a controller the app does test.
     describe "specs that exercise a controller from outside its controller spec" do
       def app_with(root, files)
-        files.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(root, rel)))
-          File.write(File.join(root, rel), body)
-        end
+        write_files(root, files)
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
         allow(described_class).to receive(:cached_context).and_return({
           tests: test_data,
@@ -898,10 +923,12 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
   end
 
   describe ".call with controller filter" do
+    # spec/internal has no controller tests, so the answer is the paths searched.
     it "searches for controller test file" do
-      result = described_class.call(controller: "Posts")
-      text = result.content.first[:text]
-      expect(text).to match(/posts_controller_spec\.rb|posts_spec\.rb|posts_controller_test\.rb|No test file found/)
+      text = described_class.call(controller: "Posts").content.first[:text]
+
+      expect(text).to include("No test file found for Posts. Searched: spec/controllers/posts_spec.rb")
+      expect(text).to include("spec/requests/posts_spec.rb", "test/controllers/posts_controller_test.rb")
     end
 
     # `spec/requests/posts_spec.rb` is the top-level PostsController's spec.
@@ -922,9 +949,16 @@ RSpec.describe RailsAiContext::Tools::GetTestInfo do
     end
 
     it "returns not found with nearby files hint for missing controller test" do
-      result = described_class.call(controller: "Nonexistent")
-      text = result.content.first[:text]
-      expect(text).to include("No test file found")
+      Dir.mktmpdir do |root|
+        FileUtils.mkdir_p(File.join(root, "spec", "controllers"))
+        File.write(File.join(root, "spec", "controllers", "posts_controller_spec.rb"), "describe PostsController do\nend\n")
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(root))
+
+        text = described_class.call(controller: "Nonexistent").content.first[:text]
+
+        expect(text).to include("No test file found for Nonexistent")
+        expect(text).to include("Files in test directory: spec/controllers/posts_controller_spec.rb")
+      end
     end
   end
 

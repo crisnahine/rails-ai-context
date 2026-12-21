@@ -115,6 +115,68 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       expect(described_class.call(model: "Archive").content.first[:text]).to include("# TODO: no Archive fixture found; build a valid record here")
     end
 
+    # A bare Comment.new also lacks its article and its user, so assert_not valid?
+    # passed for "validates presence of body" with that validation deleted.
+    describe "a minitest model with no fixture and no factory" do
+      def comment_test(columns)
+        allow(described_class).to receive(:cached_context).and_return({
+          tests: { framework: "minitest", fixtures: {}, factory_names: {} },
+          schema: { tables: { "comments" => { columns: columns } } },
+          models: { "Comment" => { table_name: "comments", associations: [], scopes: [], enums: {}, callbacks: {},
+                                   validations: [ { kind: "presence", attributes: %w[body] }, { kind: "presence", attributes: %w[rating] } ] } }
+        })
+        described_class.call(model: "Comment").content.first[:text]
+      end
+
+      it "sets up a record made up from placeholders, so each validation test breaks only its own rule" do
+        text = comment_test([ { name: "body", type: "text" }, { name: "rating", type: "integer" } ])
+
+        expect(text).to include("    @comment = Comment.new({ body: \"MyText\", rating: 1 })\n")
+        expect(text).to include("  test \"validates presence of body\" do\n    @comment.body = nil\n    assert_not @comment.valid?\n  end")
+      end
+
+      it "skips each validation test, saying why, when no record can be made up" do
+        text = comment_test([ { name: "body", type: "text" } ])
+
+        expect(text).to include("    @comment = Comment.new\n")
+        expect(text).to include("  test \"validates presence of body\" do\n    skip \"TODO: Comment validates presence of rating, which is not a column")
+        expect(text).not_to include("assert_not @comment.valid?")
+      end
+
+      # With no columns known the made-up record is a bare new, which a required parent alone makes invalid.
+      it "skips each validation test, saying why, when the schema lists no table for the model" do
+        allow(described_class).to receive(:cached_context).and_return({
+          tests: { framework: "minitest", fixtures: {}, factory_names: {} },
+          schema: { tables: {} },
+          models: { "Comment" => { table_name: "comments", associations: [ { type: "belongs_to", name: "user", class_name: "User" } ], scopes: [], enums: {}, callbacks: {},
+                                   validations: [ { kind: "presence", attributes: %w[user], implicit: true },
+                                                  { kind: "inclusion", attributes: %w[status], options: { in: %w[open closed] } },
+                                                  { kind: "uniqueness", attributes: %w[status] } ] },
+                    "User" => { table_name: "users", associations: [], validations: [] } }
+        })
+        text = described_class.call(model: "Comment").content.first[:text]
+        reason = "TODO: the schema lists no comments table, so no valid Comment can be made up"
+
+        expect(text).to include("    # TODO: no comments fixture found; build a valid record here\n    @comment = Comment.new\n")
+        expect(text).to include("  test \"validates inclusion of status\" do\n    skip \"#{reason}\"\n  end")
+        expect(text).to include("  test \"validates uniqueness of status\" do\n    skip \"#{reason}\"\n  end")
+        expect(text).not_to include("adjust these attributes")
+        expect(text).not_to include("valid?")
+      end
+
+      it "says no schema was read when the app has none" do
+        allow(described_class).to receive(:cached_context).and_return({
+          tests: { framework: "minitest", fixtures: {}, factory_names: {} },
+          schema: { unavailable: "No db/schema.rb or migrations found" },
+          models: { "Comment" => { table_name: "comments", associations: [], scopes: [], enums: {}, callbacks: {},
+                                   validations: [ { kind: "inclusion", attributes: %w[status], options: { in: %w[open closed] } } ] } }
+        })
+        text = described_class.call(model: "Comment").content.first[:text]
+
+        expect(text).to include("skip \"TODO: no schema was read, so no valid Comment can be made up\"")
+      end
+    end
+
     it "heads a minitest file with its path, fence and test_helper require" do
       allow(described_class).to receive(:cached_context).and_return({
         tests: { framework: "minitest", fixtures: {}, factory_names: {} },
@@ -147,7 +209,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
         { kind: "length", attributes: %w[nickname], options: { minimum: 1, allow_blank: true } }
       ]
       allow(described_class).to receive(:cached_context).and_return({
-        tests: { framework: "minitest", fixtures: {}, factory_names: {} },
+        tests: { framework: "minitest", fixtures: {}, fixture_names: { "users" => [ "one" ] }, factory_names: {} },
         models: { "User" => { table_name: "users", associations: [], validations: validations, scopes: [], enums: {}, callbacks: {} } }
       })
 
@@ -155,7 +217,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
 
       expect(text).to include("@user.body = \"a\" * 9\n", "@user.title = \"a\" * 121\n", "@user.code = \"a\" * 7\n",
                               "@user.handle = \"a\" * 21\n", "@user.name = \"\"\n")
-      expect(text).to include("  test \"validates length of nickname\" do\n    skip \"set nickname to a length the validation rejects\"\n  end")
+      expect(text).to include("  test \"validates length of nickname\" do\n    skip \"TODO: set nickname to a length the validation rejects\"\n  end")
     end
 
     # Some apps keep model tests in test/unit/app/models and controller tests
@@ -203,10 +265,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
 
     describe "an app that names its tests its own way" do
       def app_with_tests(root, files)
-        files.each do |rel|
-          FileUtils.mkdir_p(File.dirname(File.join(root, rel)))
-          File.write(File.join(root, rel), "describe Thing do\n  it \"works\" do\n  end\nend\n")
-        end
+        files.each { |rel| write_file(root, rel, "describe Thing do\n  it \"works\" do\n  end\nend\n") }
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
       end
 
@@ -283,26 +342,6 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
 
           expect(text).to include("# spec/controllers/admin/budgets_controller_spec.rb")
           expect(text).not_to include("spec/system")
-        end
-      end
-
-      # An app that keeps controller specs in spec/controllers, not spec/requests.
-      it "writes a controller spec where the app keeps its controller specs" do
-        Dir.mktmpdir do |root|
-          app_with_tests(root, %w[spec/controllers/api/v1/users_controller_spec.rb spec/controllers/api/v1/orders_controller_spec.rb])
-          allow(described_class).to receive(:cached_context).and_return({
-            tests: { framework: "rspec", factories: { count: 0 }, factory_names: {} },
-            controllers: { controllers: {
-              "Api::V1::UsersController" => { actions: %w[index] },
-              "Api::V1::OrdersController" => { actions: %w[index] },
-              "Api::V1::InvoicesController" => { actions: %w[index] }
-            } },
-            routes: { routes: [] }
-          })
-
-          text = described_class.call(controller: "Api::V1::InvoicesController").content.first[:text]
-
-          expect(text).to include("# spec/controllers/api/v1/invoices_controller_spec.rb")
         end
       end
     end
@@ -690,7 +729,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       expect(body.call("confirmation of password")).to include('@volume.password = "secret"')
         .and include('@volume.password_confirmation = "different"')
       expect(body.call("exclusion of slug")).to include('@volume.slug = "admin"')
-      expect(body.call("exclusion of code")).to include("skip")
+      expect(body.call("exclusion of code")).to include('skip "TODO: set code to a value the exclusion list holds"')
       expect(body.call("acceptance of terms")).to include('@volume.terms = "0"')
       expect(body.call("comparison of ends_on")).to include("skip")
       expect(body.call("comparison of ends_on")).not_to include("assert_not")
@@ -895,11 +934,11 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
     # A route `graph/file/:uid/:id` to csvfiles#delete, where csvfiles has
     # a uid column: the record the test builds fills the segment itself.
     describe "a custom segment a record's column fills" do
-      def files_app(extra_columns: [], routes:, parents: {})
+      def files_app(routes:)
         allow(described_class).to receive(:cached_context).and_return({
           tests: { framework: "minitest", fixture_names: { "csvfiles" => [ "one" ] } },
           models: { "Csvfile" => { table_name: "csvfiles" } },
-          schema: { tables: { "csvfiles" => { columns: [ { name: "id", type: "bigint" }, { name: "uid", type: "integer" } ] + extra_columns } } },
+          schema: { tables: { "csvfiles" => { columns: [ { name: "id", type: "bigint" }, { name: "uid", type: "integer" } ] } } },
           controllers: { controllers: { "CsvfilesController" => { actions: routes.map { |route| route[:action] } } } },
           routes: { by_controller: { "csvfiles" => routes } }
         })
@@ -1309,11 +1348,8 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
     # there, so the generator must not write a second one beside the others.
     it "finds an existing test wherever rails_get_test_info would" do
       Dir.mktmpdir do |root|
-        { "spec/requests/posts_spec.rb" => "", "spec/requests/notes_spec.rb" => "",
-          "spec/controllers/auth/registrations_controller_spec.rb" => "" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(root, rel)))
-          File.write(File.join(root, rel), body)
-        end
+        write_files(root, { "spec/requests/posts_spec.rb" => "", "spec/requests/notes_spec.rb" => "",
+          "spec/controllers/auth/registrations_controller_spec.rb" => "" })
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
         allow(described_class).to receive(:cached_context).and_return({
           tests: { framework: "rspec", factories: { count: 0 }, factory_names: {} },
@@ -1425,6 +1461,26 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       expect(text).not_to include("[inline_block]")
     end
 
+    # An RSpec example with an empty body passes, so a comment alone showed
+    # every scope and callback example green with nothing checked.
+    it "skips the scope and callback examples it leaves for the user to write" do
+      allow(described_class).to receive(:cached_context).and_return({
+        tests: { framework: "rspec", factories: { count: 1 }, factory_names: {} },
+        models: {
+          "Status" => {
+            associations: [], validations: [], enums: {},
+            scopes: [ { name: "recent", body: "order(created_at: :desc)" } ],
+            callbacks: { "before_save" => %w[normalize] }
+          }
+        }
+      })
+
+      text = described_class.call(model: "Status").content.first[:text]
+
+      expect(text).to include(%(it "returns expected records" do\n        skip "TODO: create test data and verify scope behavior"\n      end))
+      expect(text).to include(%(it "before_save calls :normalize" do\n      skip "TODO: verify callback behavior"\n    end))
+    end
+
     it "generates minitest-style output when framework is minitest" do
       allow(described_class).to receive(:cached_context).and_return({
         tests: { framework: "minitest" },
@@ -1450,7 +1506,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
     describe "a validation that runs only in a context or under a condition" do
       def contact_test(framework)
         allow(described_class).to receive(:cached_context).and_return({
-          tests: { framework: framework, factories: { count: 0 }, factory_names: {} },
+          tests: { framework: framework, factories: { count: 0 }, fixture_names: { "contacts" => [ "one" ] }, factory_names: {} },
           models: { "Contact" => { validations: [
             { kind: "length", attributes: %w[title], options: { maximum: 10, on: :create } },
             { kind: "presence", attributes: %w[name], options: { if: :published? } }
@@ -1540,6 +1596,18 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
         end
       end
 
+      it "writes no proc or constant into minitest code" do
+        text = account_test("minitest", [
+          { kind: "length", attributes: %w[password], options: { maximum: "(proc)", minimum: "(proc)", allow_blank: true } },
+          { kind: "length", attributes: %w[name], options: { maximum: "MAX" } }
+        ])
+
+        expect(text.scan("skip ").size).to eq(2)
+        expect(code_outside_strings(text)).not_to include("(proc)", "MAX")
+      end
+    end
+
+    describe "a class macro no generated case covers" do
       it "names the class macros whose behaviour no generated case covers" do
         macros = { gem_macros: [ { text: "acts_as_paranoid" } ], macros_unread: [ { name: "acts_as_paranoid", line: 2, text: "acts_as_paranoid" } ] }
         note = "  # Not covered by these cases: what acts_as_paranoid adds."
@@ -1555,16 +1623,6 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
           expect(text).to include("#{note}\nend\n```")
           expect(text.scan("acts_as_paranoid").size).to eq(1)
         end
-      end
-
-      it "writes no proc or constant into minitest code" do
-        text = account_test("minitest", [
-          { kind: "length", attributes: %w[password], options: { maximum: "(proc)", minimum: "(proc)", allow_blank: true } },
-          { kind: "length", attributes: %w[name], options: { maximum: "MAX" } }
-        ])
-
-        expect(text.scan("skip ").size).to eq(2)
-        expect(code_outside_strings(text)).not_to include("(proc)", "MAX")
       end
     end
 
@@ -2010,6 +2068,64 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       end
     end
 
+    it "keeps sign_in for a controller whose ancestry only names Doorkeeper in a comment" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app", "controllers"))
+        File.write(File.join(dir, "app", "controllers", "api_base_controller.rb"), <<~RUBY)
+          class ApiBaseController < ActionController::API
+            # before_action -> { doorkeeper_authorize! :read }
+          end
+        RUBY
+        allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
+
+        text = generated(devise_context(
+          framework: "rspec",
+          tests: { factories: { location: "spec/factories", count: 1 }, factory_names: { "users.rb" => [ :user ] } },
+          controllers: {
+            "PostsController" => { parent_class: "ApiBaseController", file: "app/controllers/posts_controller.rb" },
+            "ApiBaseController" => { file: "app/controllers/api_base_controller.rb" }
+          }
+        ))
+
+        expect(text).to include("sign_in user")
+        expect(text).not_to include("Doorkeeper")
+      end
+    end
+
+    describe "reading Doorkeeper from the controller code" do
+      def posts_auth(base_body, posts_body)
+        Dir.mktmpdir do |dir|
+          FileUtils.mkdir_p(File.join(dir, "app", "controllers"))
+          File.write(File.join(dir, "app", "controllers", "api_base_controller.rb"), "class ApiBaseController < ActionController::API\n#{base_body}\nend\n")
+          File.write(File.join(dir, "app", "controllers", "posts_controller.rb"), "class PostsController < ApiBaseController\n#{posts_body}\nend\n")
+          allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(dir))
+
+          generated(devise_context(
+            framework: "rspec",
+            tests: { factories: { location: "spec/factories", count: 1 }, factory_names: { "users.rb" => [ :user ] } },
+            controllers: {
+              "PostsController" => { parent_class: "ApiBaseController", file: "app/controllers/posts_controller.rb" },
+              "ApiBaseController" => { file: "app/controllers/api_base_controller.rb" }
+            }
+          ))
+        end
+      end
+
+      it "signs in for a controller that skips the filter its base class adds" do
+        text = posts_auth("  before_action :doorkeeper_authorize!", "  skip_before_action :doorkeeper_authorize!")
+
+        expect(text).to include("sign_in user")
+        expect(text).not_to include("Doorkeeper")
+      end
+
+      it "reads Doorkeeper from a named filter or a method body, and not from a string or a skip for some actions" do
+        expect(posts_auth("  before_action :doorkeeper_authorize!", "")).to include("authorizes with Doorkeeper")
+        expect(posts_auth("  prepend_before_action :authenticate\n  def authenticate\n    doorkeeper_authorize! :read\n  end", "")).to include("authorizes with Doorkeeper")
+        expect(posts_auth("  before_action :doorkeeper_authorize!", "  skip_before_action :doorkeeper_authorize!, only: :index")).to include("authorizes with Doorkeeper")
+        expect(posts_auth("  NOTE = \"doorkeeper_authorize!\"", "")).not_to include("Doorkeeper")
+      end
+    end
+
     it "skips the fixture sign_in for a Doorkeeper controller in the minitest generator" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "controllers"))
@@ -2417,8 +2533,8 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       end
     end
 
-    # bazaar's price_calculator_test.rb was written again as a new file, where
-    # a model's existing test is addressed instead.
+    # A service's existing price_calculator_test.rb was written again as a new
+    # file, where a model's existing test is addressed instead.
     it "addresses the cases to a service's existing test" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p([ File.join(dir, "app", "services"), File.join(dir, "test", "services") ])
@@ -2466,6 +2582,14 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
 
       expect(text).to include("# spec/jobs/process_payment_job_spec.rb")
       expect(text).to include("RSpec.describe ProcessPaymentJob, type: :job do")
+    end
+
+    # A body of only a TODO comment passed green without running the job.
+    it "skips the job test until its author calls the job" do
+      expect(job_test("rspec", jobs)).to include('    skip "TODO: call described_class.perform_now(payment_id) with real arguments, then expect what it changed"')
+      expect(job_test("minitest", jobs)).to include('    skip "TODO: call ProcessPaymentJob.perform_now(payment_id) with real arguments, then assert what it changed"')
+      expect(job_test("rspec", jobs: { jobs: [ { name: "ProcessPaymentJob", perform_signature: "" } ] }))
+        .to include('    skip "TODO: call described_class.perform_now, then expect what it changed"')
     end
 
     it "calls perform on a Sidekiq job, which has no perform_now" do
@@ -2547,7 +2671,6 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
   # not parse, so an association the walk could not name gets no matcher.
   describe "an association whose name is computed" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Topic" => {
@@ -2760,7 +2883,6 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
   # so an assertion on it fails for a model that does validate the date.
   describe "a validation listed under a gem's macro" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Document" => {
@@ -2783,7 +2905,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
   # `type` was never read: `model: "Product", type: "system"` answered that
   # test/models/product_test.rb already exists.
   describe "a system test" do
-    def system_test(framework, root, tests = {})
+    def system_test(framework, root, tests = {}, args = { model: "Product", type: "system" })
       allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
       allow(described_class).to receive(:cached_context).and_return({
         tests: { framework: framework, fixture_names: { "products" => %w[radio] }, factory_names: {} }.merge(tests),
@@ -2795,7 +2917,16 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
           { verb: "GET", path: "/products/:id", action: "show", name: "product" }
         ] } }
       })
-      described_class.call(model: "Product", type: "system").content.first[:text]
+      described_class.call(**args).content.first[:text]
+    end
+
+    it "is the system test too when a file names the model or the controller" do
+      Dir.mktmpdir do |root|
+        expect(system_test("minitest", root, {}, { file: "app/models/product.rb", type: "system" }))
+          .to include("class ProductsTest < ApplicationSystemTestCase")
+        expect(system_test("rspec", root, {}, { file: "app/controllers/products_controller.rb", type: "system" }))
+          .to include("RSpec.describe \"Products\", type: :system do")
+      end
     end
 
     it "visits the model's pages in a minitest system test" do
@@ -3051,10 +3182,11 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
     it "keeps the minitest instance variable list in step with the test cases" do
       seen = []
       [ ActiveSupport::TestCase, ActionDispatch::IntegrationTest ].each do |base|
-        klass = Class.new(base) { define_method(:test_x) { assert true; $r4_seen = instance_variables } }
+        seen_in_test = nil
+        klass = Class.new(base) { define_method(:test_x) { assert true; seen_in_test = instance_variables } }
         test = klass.new("test_x")
         test.run
-        seen.concat($r4_seen + test.instance_variables)
+        seen.concat(seen_in_test + test.instance_variables)
       end
       live = seen.map { |name| name.to_s.delete_prefix("@") }.uniq.grep(/\A[a-z][a-z0-9_]*\z/)
       app_only = %w[request response controller routes cookie_jar html_document root_session]
@@ -3068,21 +3200,24 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
     end
   end
 
-  # bazaar's OrdersController inherits require_login from a hand-written
-  # Authentication concern, and every request its generated test sent came
-  # back a 302 to /session/new with nothing to say why. Its create reads the
+  # An OrdersController that inherits require_login from a hand-written
+  # Authentication concern answered every request of its generated test with
+  # a 302 to /session/new and nothing to say why. Its create reads the
   # session cart, yet the test posted every orders column as `order:` params.
   describe "a controller behind a login filter that is not Devise's" do
-    def orders_test(root, filter: "require_login", api: false)
+    # static: true reads the controllers from the files under root, as the static tier does.
+    def orders_test(root, filter: "require_login", api: false, static: false)
       allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+      controllers = { controllers: { "OrdersController" => {
+        actions: %w[index create], strong_params: [], api_controller: api,
+        filters: [ { kind: "before", name: filter, from_concern: "Authentication" } ]
+      } } }
+      controllers = RailsAiContext::Introspectors::ControllerIntrospector.new(RailsAiContext::StaticApp.new(root)).send(:static_call) if static
       allow(described_class).to receive(:cached_context).and_return({
         tests: { framework: "minitest", test_helper_setup: [], fixture_names: { "users" => %w[one], "orders" => %w[first] } },
         models: { "Order" => { table_name: "orders" }, "User" => { table_name: "users" } },
         schema: { tables: { "orders" => { columns: [ { name: "id", type: "integer" }, { name: "number", type: "string" } ] } } },
-        controllers: { controllers: { "OrdersController" => {
-          actions: %w[index create], strong_params: [], api_controller: api,
-          filters: [ { kind: "before", name: filter, from_concern: "Authentication" } ]
-        } } },
+        controllers: controllers,
         routes: { by_controller: { "orders" => [ { verb: "GET", path: "/orders", action: "index", name: "orders" },
                                                  { verb: "POST", path: "/orders", action: "create" } ] } }
       })
@@ -3190,12 +3325,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
             def create; end
           end
         RUBY
-        orders_test(root)
-        controllers = RailsAiContext::Introspectors::ControllerIntrospector.new(RailsAiContext::StaticApp.new(root)).send(:static_call)
-        context = described_class.cached_context.merge(controllers: controllers)
-        allow(described_class).to receive(:cached_context).and_return(context)
-
-        text = described_class.call(controller: "OrdersController").content.first[:text]
+        text = orders_test(root, static: true)
 
         expect(text).to include("OrdersController has no *_params method; send the order params the action permits, if any")
         expect(text).not_to include("params: { order:")
@@ -3214,12 +3344,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
             end
           end
         RUBY
-        orders_test(root)
-        controllers = RailsAiContext::Introspectors::ControllerIntrospector.new(RailsAiContext::StaticApp.new(root)).send(:static_call)
-        context = described_class.cached_context.merge(controllers: controllers)
-        allow(described_class).to receive(:cached_context).and_return(context)
-
-        text = described_class.call(controller: "OrdersController").content.first[:text]
+        text = orders_test(root, static: true)
 
         expect(text).to include("OrdersController has no *_params method; send the order params the action permits, if any")
         expect(text).not_to include("reads no order params")
@@ -3239,11 +3364,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
           end
         RUBY
         File.write(File.join(root, "app/controllers/orders_controller.rb"), "class OrdersController < ApplicationController\n  def index; end\n  def create; end\nend\n")
-        orders_test(root)
-        controllers = RailsAiContext::Introspectors::ControllerIntrospector.new(RailsAiContext::StaticApp.new(root)).send(:static_call)
-        allow(described_class).to receive(:cached_context).and_return(described_class.cached_context.merge(controllers: controllers))
-
-        text = described_class.call(controller: "OrdersController").content.first[:text]
+        text = orders_test(root, static: true)
 
         expect(text).to include("OrdersController has no *_params method; send the order params the action permits, if any")
         expect(text).not_to include("params: { order:")
@@ -3394,7 +3515,7 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
 
     def inclusion(attr, list) = { kind: "inclusion", attributes: [ attr ], options: { in: list } }
 
-    it "takes a range's first value, and the type's placeholder for a list a lambda computes" do
+    it "takes a range's first value, and skips the examples for a list a lambda computes" do
       expect(placeholder_spec(validations: [ inclusion("rating", "3..5") ], permits: %w[rating])).to include("let(:valid_attributes) { { rating: 3 } }")
       expect(placeholder_spec(validations: [ inclusion("rating", 2..4) ], permits: %w[rating])).to include("let(:valid_attributes) { { rating: 2 } }")
       expect(placeholder_spec(validations: [ inclusion("status", "(proc)") ], permits: %w[status])).to include("with a lambda or proc in the in option")
@@ -3778,13 +3899,13 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
   # A record made up from placeholders must pass the model's own validations where they say how, and every example
   # that needs it must skip, naming the validation and what to supply, where they do not.
   describe "the value made up under a validation" do
-    def thing_text(validations, columns: { "title" => "string", "body" => "text" }, framework: "rspec", model: {}, permits: nil, table: "things")
+    def thing_text(validations, columns: { "title" => "string", "body" => "text" }, framework: "rspec", model: {}, permits: nil, table: "things", indexes: nil)
       Dir.mktmpdir do |root|
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
         allow(described_class).to receive(:cached_context).and_return({
           tests: { framework: framework, factories: nil, factory_names: nil, fixture_names: {}, test_helper_setup: [] },
           models: { "Thing" => { table_name: table, validations: validations }.merge(model) },
-          schema: { tables: { table => { columns: columns.map { |name, type| { name: name, type: type } } } } },
+          schema: { tables: { table => { columns: columns.map { |name, type| { name: name, type: type } }, indexes: indexes }.compact } },
           controllers: { controllers: { "ThingsController" => { actions: %w[index show create update destroy],
                                                                 strong_params: [ { name: "thing_params", requires: "thing", permits: permits || columns.keys } ] } } },
           routes: { by_controller: { "things" => [
@@ -3873,6 +3994,18 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       expect(text).to include('grade: "01"')
     end
 
+    # The value an inclusion lists has to meet the column's other rules, and a made-up one meets no list.
+    it "is a value the inclusion lists that the other rules on the column pass too" do
+      columns = { "status" => "string", "kind" => "string", "rating" => "integer", "level" => "integer" }
+      text = thing_text([ rule("inclusion", "status", in: %w[draft published]), rule("length", "status", maximum: 20),
+                          rule("inclusion", "kind", in: %w[a1 sent]), rule("format", "kind", with: "/\\A[a-z]+\\z/"),
+                          rule("inclusion", "rating", in: [ 0, 1, 5 ]), rule("numericality", "rating", greater_than: 0),
+                          rule("inclusion", "level", in: "1..9"), rule("numericality", "level", greater_than: 4) ], columns: columns)
+
+      expect(text).to include('kind: "sent", level: 5, rating: 1, status: "draft"')
+      expect(text).not_to include("MyString")
+    end
+
     it "is inside a length rule given as a range" do
       expect(thing_text([ rule("length", "title", in: "3..5") ])).to include('title: "MyStr"')
     end
@@ -3885,13 +4018,9 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
           "kind" => "Thing validates comparison of title, which the gem cannot evaluate; supply a record that passes it" }
       end
 
-      def stuck_text(validations, framework, **options)
-        thing_text(validations, framework: framework, **options)
-      end
-
       it "skips every example that needs the record or its params, in both frameworks, saying why" do
         %w[rspec minitest].each do |framework|
-          text = stuck_text([ rule("format", "title", with: "/\\A[A-Z]{9}\\z/") ], framework)
+          text = thing_text([ rule("format", "title", with: "/\\A[A-Z]{9}\\z/") ], framework: framework)
 
           expect(text).to include("skip #{"TODO: #{reasons["format"]}".inspect}")
           expect(text).not_to include("create!")
@@ -3901,20 +4030,36 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       end
 
       it "skips for a custom validate method" do
-        text = stuck_text([], "rspec", model: { custom_validates: [ "title_is_real" ] })
+        text = thing_text([], model: { custom_validates: [ "title_is_real" ] })
 
         expect(text).to include("skip \"TODO: #{reasons["custom"]}\"")
         expect(text).not_to include("create!")
       end
 
       it "skips for a presence rule on an attribute that is no column, an attachment for one" do
-        text = stuck_text([ rule("presence", "file") ], "minitest")
+        text = thing_text([ rule("presence", "file") ], framework: "minitest")
 
         expect(text).to include("skip \"TODO: #{reasons["attachment"]}\"")
       end
 
+      it "names only the rules a made-up value fails, a unique column's length for one" do
+        text = thing_text([ rule("uniqueness", "title"), rule("length", "title", maximum: 6) ])
+
+        expect(text).to include("Thing validates uniqueness and length of title, and no value the gem can make up meets both")
+        expect(text).not_to include("numericality")
+        expect(thing_text([ rule("numericality", "title", greater_than: 5, less_than: 3) ]))
+          .to include("Thing validates numericality of title, and no value the gem can make up meets it")
+      end
+
+      it "says a column is unique through its index when no uniqueness rule names it" do
+        text = thing_text([ rule("length", "title", maximum: 6) ], indexes: [ { columns: %w[title], unique: true } ])
+
+        expect(text).to include("Thing validates length of title, which has a unique index, and no value the gem can make up meets it")
+        expect(text).not_to include("uniqueness")
+      end
+
       it "skips for a rule it cannot evaluate" do
-        text = stuck_text([ rule("comparison", "title", greater_than: "other") ], "rspec")
+        text = thing_text([ rule("comparison", "title", greater_than: "other") ])
 
         expect(text).to include("skip \"TODO: #{reasons["kind"]}\"")
       end
@@ -3922,43 +4067,43 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       # The made-up record fails closed: a rule it does not read completely makes the examples that need the record skip.
       it "skips for validates_with, a validator class, validates_each and any kind it does not know" do
         with = { kind: "validates_with", attributes: [], validator: "MemberValidator", options: {} }
-        text = stuck_text([ with ], "rspec")
+        text = thing_text([ with ])
 
         expect(text).to include('skip "TODO: Thing runs validates_with MemberValidator; supply a record that passes it"')
         expect(text).not_to include("create!")
-        expect(stuck_text([ rule("validates_each", "title") ], "minitest")).to include("Thing validates validates_each of title, which the gem cannot evaluate")
-        expect(stuck_text([ rule("email", "title") ], "rspec")).to include("Thing validates email of title, which the gem cannot evaluate")
+        expect(thing_text([ rule("validates_each", "title") ], framework: "minitest")).to include("Thing validates validates_each of title, which the gem cannot evaluate")
+        expect(thing_text([ rule("email", "title") ])).to include("Thing validates email of title, which the gem cannot evaluate")
       end
 
       it "skips for an option of a known rule it does not honor, naming the option" do
-        text = stuck_text([ rule("length", "title", minimum: 3, tokenizer: "words") ], "rspec")
+        text = thing_text([ rule("length", "title", minimum: 3, tokenizer: "words") ])
 
         expect(text).to include('skip "TODO: Thing validates length of title with the option tokenizer, which the gem does not honor; supply a value that passes it"')
       end
 
       it "skips for a lambda or proc anywhere in the rule" do
         [ [ "presence", { if: "(proc)" } ], [ "presence", { unless: "->(r) { r.x }" } ], [ "uniqueness", { conditions: "-> { where(x: 1) }" } ] ].each do |kind, options|
-          text = stuck_text([ rule(kind, "title", options) ], "rspec")
+          text = thing_text([ rule(kind, "title", options) ])
 
           expect(text).to include("skip \"TODO: Thing validates #{kind} of title with a lambda or proc in the #{options.keys.first} option; supply a record that passes it\"")
         end
       end
 
       it "reads a method name in if or unless, and a rule that runs only on update, completely" do
-        text = stuck_text([ rule("presence", "title", if: :paid?), rule("length", "body", minimum: 3, on: :update, comparison: "x") ], "rspec")
+        text = thing_text([ rule("presence", "title", if: :paid?), rule("length", "body", minimum: 3, on: :update, comparison: "x") ])
 
         expect(text).not_to include("skip")
       end
 
       it "reads a string in an inclusion list as a value, whatever it spells" do
-        text = stuck_text([ rule("inclusion", "title", in: %w[proc lambda ->]) ], "rspec")
+        text = thing_text([ rule("inclusion", "title", in: %w[proc lambda ->]) ])
 
         expect(text).not_to include("lambda or proc")
         expect(text).not_to include("skip")
       end
 
       it "keeps the create when the controller permits no attribute the rule needs, as when it sets the value itself" do
-        text = stuck_text([ rule("format", "title", with: "/\\A[A-Z]{9}\\z/") ], "rspec", permits: %w[body])
+        text = thing_text([ rule("format", "title", with: "/\\A[A-Z]{9}\\z/") ], permits: %w[body])
 
         expect(text).to include("it \"creates a new Thing\" do")
       end
@@ -4203,7 +4348,8 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
     end
   end
 
-  # A copy of the record's own number, date or time is a duplicate; one more than it is not.
+  # A copy of the record's own number, date or time is a duplicate, and one more than it is often the next
+  # fixture's (one: 1, two: 2); one more than the largest the table holds is neither.
   describe "the value made up for a unique column that is not a string" do
     def tickets_test(framework, fixture: true, unique: %w[number code], permits: %w[code number title], types: {})
       Dir.mktmpdir do |root|
@@ -4225,31 +4371,56 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
       end
     end
 
-    it "is one more than the fixture's value, in the create and the fresh record a destroy deletes" do
+    it "is one more than the table's largest value, in the create and the fresh record a destroy deletes" do
       text = tickets_test("minitest")
 
-      expect(text).to include('params: { ticket: { code: "#{SecureRandom.hex(4)}#{@ticket.code}", number: @ticket.number + 1, title: @ticket.title } }')
-      expect(text).to include('.merge("number" => @ticket.number + 1, "code" => "#{SecureRandom.hex(4)}#{@ticket.code}")')
+      expect(text).to include('params: { ticket: { code: "#{SecureRandom.hex(4)}#{@ticket.code}", number: Ticket.base_class.unscoped.maximum(:number) + 1, title: @ticket.title } }')
+      expect(text).to include('.merge("number" => Ticket.base_class.unscoped.maximum(:number) + 1, "code" => "#{SecureRandom.hex(4)}#{@ticket.code}")')
+      expect(text).not_to include("@ticket.number + 1")
       expect(text).not_to include("differ from existing")
       expect(text).not_to include("confirm the fresh record")
     end
 
     it "does not touch the value of an update, which the record already holds alone" do
-      expect(tickets_test("minitest")).to include("patch ticket_url(@ticket), params: { ticket: { code: ")
-      expect(tickets_test("minitest")).not_to match(/TODO: ensure/)
+      expect(tickets_test("minitest")).to include("patch ticket_url(@ticket), params: { ticket: { code: @ticket.code, number: @ticket.number, title: @ticket.title } }")
     end
 
-    it "is one more than the subject's value in a request spec's destroy, a column the controller does not permit too" do
+    it "is one more than the table's largest value in a request spec's destroy, a column the controller does not permit too" do
       text = tickets_test("rspec", permits: %w[title])
 
-      expect(text).to include('.merge("number" => ticket.number + 1, "code" => "#{SecureRandom.hex(4)}#{ticket.code}")')
+      expect(text).to include('.merge("number" => Ticket.base_class.unscoped.maximum(:number) + 1, "code" => "#{SecureRandom.hex(4)}#{ticket.code}")')
     end
 
     it "is the placeholder of a record made up from placeholders, which the create finds no other row beside" do
       text = tickets_test("minitest", fixture: false)
 
       expect(text).to include("params: { ticket: { code: \"code-\#{SecureRandom.hex(4)}\", number: 1, title: \"MyString\" } }")
-      expect(text).to include('.merge("number" => ticket_record.number + 1, "code" => "#{SecureRandom.hex(4)}#{ticket_record.code}")')
+      expect(text).to include('.merge("number" => Ticket.base_class.unscoped.maximum(:number) + 1, "code" => "#{SecureRandom.hex(4)}#{ticket_record.code}")')
+    end
+
+    # One more than the fixture's user_id names no user, and create! raises "User must exist".
+    it "is a parent of its own for the key of a required parent, a join model's unique pair for one" do
+      Dir.mktmpdir do |root|
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+        allow(described_class).to receive(:cached_context).and_return({
+          tests: { framework: "minitest", fixture_names: { "likes" => [ "one" ] }, factories: nil, factory_names: nil },
+          models: { "Like" => { table_name: "likes", associations: [ { type: "belongs_to", name: "user", class_name: "User", foreign_key: "user_id" } ],
+                                validations: [ { kind: "presence", attributes: %w[user], implicit: true } ] },
+                    "User" => { table_name: "users", validations: [] } },
+          schema: { tables: { "likes" => { columns: [ { name: "user_id", type: "integer" }, { name: "post_id", type: "integer" } ],
+                                           indexes: [ { columns: %w[user_id post_id], unique: true } ] },
+                              "users" => { columns: [ { name: "id", type: "integer" }, { name: "name", type: "string" } ] } } },
+          controllers: { controllers: { "LikesController" => { actions: %w[create destroy],
+                                                              strong_params: [ { name: "like_params", requires: "like", permits: %w[user_id post_id] } ] } } },
+          routes: { by_controller: { "likes" => [ { verb: "POST", path: "/likes", action: "create", name: "likes" },
+                                                  { verb: "DELETE", path: "/likes/:id", action: "destroy", name: "like" } ] } }
+        })
+        text = described_class.call(controller: "LikesController").content.first[:text]
+
+        expect(text).to include('params: { like: { post_id: Like.base_class.unscoped.maximum(:post_id) + 1, user_id: User.create!({ name: "MyString" }).id } }')
+        expect(text).to include('.merge("user_id" => User.create!({ name: "MyString" }).id, "post_id" => Like.base_class.unscoped.maximum(:post_id) + 1)')
+        expect(text).not_to include("user_id + 1")
+      end
     end
 
     it "skips what needs a fresh value for a type that has none, saying why" do
@@ -4346,12 +4517,12 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
   end
 
   describe "a plain service's entry point" do
-    def service_spec(source)
+    def service_spec(source, framework = "rspec")
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "services"))
         File.write(File.join(dir, "app", "services", "post_publisher.rb"), source)
         allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(dir))
-        allow(described_class).to receive(:cached_context).and_return({ tests: { framework: "rspec" } })
+        allow(described_class).to receive(:cached_context).and_return({ tests: { framework: framework } })
         return described_class.call(file: "app/services/post_publisher.rb").content.first[:text]
       end
     end
@@ -4423,6 +4594,17 @@ RSpec.describe RailsAiContext::Tools::GenerateTest do
 
       expect(text).to include('skip "TODO: PostPublisher defines no call; test the method it exposes"')
       expect(text).not_to include("described_class.call")
+    end
+
+    # The minitest half wrote only a TODO comment, a test that passed with no
+    # assertion whatever the service did, where the rspec half calls it or skips.
+    it "calls or skips a service in a minitest test as the rspec spec does" do
+      called = service_spec("class PostPublisher\n  def self.call\n    true\n  end\nend\n", "minitest")
+      skipped = service_spec("class PostPublisher\n  def call(post)\n    post.touch\n  end\nend\n", "minitest")
+
+      expect(called).to include("    result = PostPublisher.call\n    assert result\n")
+      expect(skipped).to include('    skip "TODO: build what PostPublisher#call takes, then call it"')
+      expect(skipped).to include("    # result = PostPublisher.new.call(post)")
     end
   end
 

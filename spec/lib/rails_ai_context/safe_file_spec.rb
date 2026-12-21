@@ -62,8 +62,12 @@ RSpec.describe RailsAiContext::SafeFile do
     end
 
     it "returns nil when file access is denied" do
-      allow(File).to receive(:size).and_raise(Errno::EACCES)
-      expect(described_class.read("/some/protected/file")).to be_nil
+      Tempfile.create("safe_file_denied") do |f|
+        f.write("secret")
+        f.flush
+        make_unreadable(f.path)
+        expect(described_class.read(f.path)).to be_nil
+      end
     end
   end
 

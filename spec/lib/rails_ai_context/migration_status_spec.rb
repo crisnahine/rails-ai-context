@@ -50,9 +50,12 @@ RSpec.describe RailsAiContext::MigrationStatus do
       ActiveRecord.validate_migration_timestamps = previous if ActiveRecord.respond_to?(:validate_migration_timestamps=)
     end
 
+    # Answered by the guard, not by the rescue: a NameError on
+    # ActiveRecord::Base would hand back nil as well.
     it "returns nil when ActiveRecord is not loaded" do
       hide_const("ActiveRecord")
       FileUtils.mkdir_p(migrate_dir)
+      expect(RailsAiContext).not_to receive(:debug_fail)
       expect(described_class.pending(migrate_dir)).to be_nil
     end
 

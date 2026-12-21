@@ -78,7 +78,7 @@ module RailsAiContext
               return not_found_response("Model", model, models.keys.sort,
                 recovery_tool: "Call rails_get_callbacks(detail:\"summary\") to see all models with callbacks")
             end
-            return text_response("Error inspecting #{key}: #{data[:error]}") if data[:error]
+            return error_response("Error inspecting #{key}: #{data[:error]}") if data[:error]
 
             return text_response(format_model_callbacks(key, data, detail, ctx))
           end
@@ -117,12 +117,13 @@ module RailsAiContext
             lines << "## #{callback_type_label(type)}"
             methods.each_with_index do |method_name, index|
               origin = callback_origin(data, type, index)
+              condition = callback_condition_tail(callback_conditions(data, type, index))
               source = callback_source(name, method_name, data, ctx, type, index) unless origin
               if source
-                lines << "### #{callback_target(method_name)} (#{source_location(source)})"
+                lines << "### #{callback_target(method_name)}#{condition} (#{source_location(source)})"
                 lines.concat(source_block(source)) << ""
               else
-                lines << "- `#{callback_target(method_name)}`#{origin_place(origin, method_name)}#{Serializers::SectionFacts.origin_tag(origin)}"
+                lines << "- `#{callback_target(method_name)}`#{condition}#{origin_place(origin, method_name)}#{Serializers::SectionFacts.origin_tag(origin)}"
               end
             end
           end
@@ -150,7 +151,7 @@ module RailsAiContext
           concern_callbacks.each do |concern_name, entries|
             # Semicolons, because a declaration can carry its own comma-joined
             # options tail.
-            lines << "- **#{concern_name}:** #{entries.map { |cb| cb[:declaration] }.join('; ')}"
+            lines << "- **#{concern_name}:** #{entries.join('; ')}"
           end
         end
 
@@ -243,12 +244,13 @@ module RailsAiContext
                 next if collapsed.call(name, data, type, index)
 
                 origin = callback_origin(data, type, index)
+                condition = callback_condition_tail(callback_conditions(data, type, index))
                 source = callback_source(name, method_name, data, ctx, type, index) unless origin
                 if source
-                  lines << "### #{callback_type_label(type)} #{callback_target(method_name)} (#{source_location(source)})"
+                  lines << "### #{callback_type_label(type)} #{callback_target(method_name)}#{condition} (#{source_location(source)})"
                   lines.concat(source_block(source)) << ""
                 else
-                  lines << "- **#{callback_type_label(type)}** → `#{callback_target(method_name)}`#{origin_place(origin, method_name)}" \
+                  lines << "- **#{callback_type_label(type)}** → `#{callback_target(method_name)}`#{condition}#{origin_place(origin, method_name)}" \
                            "#{Serializers::SectionFacts.origin_tag(origin)}"
                 end
               end
@@ -399,10 +401,14 @@ module RailsAiContext
 
       # The conditions and origins arrive in step with the names, one entry per callback.
       private_class_method def self.format_targets(methods, data = nil, type = nil, indices = methods.each_index)
-        per_type = Array(((data && data[:callback_conditions]) || {})[type.to_s])
         indices.map do |i|
-          "`#{callback_target(methods[i].to_s)}`#{callback_condition_tail(per_type[i])}#{Serializers::SectionFacts.origin_tag(callback_origin(data, type, i))}"
+          "`#{callback_target(methods[i].to_s)}`#{callback_condition_tail(callback_conditions(data, type, i))}#{Serializers::SectionFacts.origin_tag(callback_origin(data, type, i))}"
         end.join(", ")
+      end
+
+      # The if:/unless: one declaration carries; nil for one that always runs.
+      private_class_method def self.callback_conditions(data, type, index)
+        Array(((data && data[:callback_conditions]) || {})[type.to_s])[index]
       end
 
       # Who added a callback the source does not declare; nil for a declared one.
@@ -424,11 +430,7 @@ module RailsAiContext
           .group_by { |cb| cb[:from_concern] }
           # One declaration resolves to one record per `on:` event, so the
           # declarations are deduped back down to the lines the file holds.
-          .transform_values { |entries| entries.map { |cb| concern_callback_entry(cb) }.uniq }
-      end
-
-      private_class_method def self.concern_callback_entry(callback)
-        { declaration: callback_declaration(callback) }
+          .transform_values { |entries| entries.map { |cb| callback_declaration(cb) }.uniq }
       end
     end
   end

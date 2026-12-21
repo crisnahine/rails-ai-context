@@ -250,6 +250,31 @@ RSpec.describe RailsAiContext::Introspectors::AutoloadIntrospector do
       end
     end
 
+    context "when the loader collapses one directory and ignores another" do
+      let(:dir) { Rails.root.join("tmp", "autoload_collapse_spec", "app_lib").to_s }
+      let(:loader) do
+        Zeitwerk::Loader.new.tap do |l|
+          l.push_dir(dir)
+          l.collapse(File.join(dir, "flat"))
+          l.ignore(File.join(dir, "skipped"))
+        end
+      end
+
+      before do
+        FileUtils.mkdir_p([ File.join(dir, "flat"), File.join(dir, "skipped") ])
+        allow(Rails).to receive(:autoloaders).and_return(double("autoloaders", main: loader, once: nil))
+      end
+
+      after { FileUtils.rm_rf(File.dirname(dir)) }
+
+      it "names each on the loader" do
+        main = result[:autoloaders].find { |l| l[:name] == "main" }
+
+        expect(main[:collapsed]).to eq([ "tmp/autoload_collapse_spec/app_lib/flat" ])
+        expect(main[:ignored]).to eq([ "tmp/autoload_collapse_spec/app_lib/skipped" ])
+      end
+    end
+
     # An in-repo engine's app/* and an initializer's push_dir reach the loader
     # without passing through the application's config paths.
     context "when the main loader roots a directory the app's config does not list" do

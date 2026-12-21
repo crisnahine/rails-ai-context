@@ -61,7 +61,7 @@ module RailsAiContext
       private_class_method :per_table
 
       def root_of(conn, relid)
-        # ponytail: pg_partition_root needs PostgreSQL 12, so on 10 and 11 each partition stays its own row.
+        # shortcut: pg_partition_root needs PostgreSQL 12, so on 10 and 11 each partition stays its own row.
         conn.database_version >= 12_00_00 ? "COALESCE(pg_partition_root(#{relid}), #{relid})" : relid
       end
       private_class_method :root_of

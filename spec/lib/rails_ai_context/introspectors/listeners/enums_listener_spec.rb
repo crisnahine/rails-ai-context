@@ -47,7 +47,11 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::EnumsListener do
 
   it "includes confidence tag" do
     results = parse_and_dispatch("enum :role, { admin: 0 }")
-    expect(results.first[:confidence]).to eq("[VERIFIED]").or eq("[INFERRED]")
+    expect(results.first[:confidence]).to eq("[VERIFIED]")
+  end
+
+  it "tags an enum with computed values [INFERRED]" do
+    expect(parse_and_dispatch("enum :status, Statuses.to_h").first[:confidence]).to eq("[INFERRED]")
   end
 
   it "normalizes array-style enum values to hash" do

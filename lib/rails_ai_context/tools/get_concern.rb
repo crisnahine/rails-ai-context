@@ -62,7 +62,10 @@ module RailsAiContext
             return text_response("No concerns of type `#{echo_input(type)}`. Types this app has: #{types.map { |t| "`#{t}`" }.join(', ')}.")
           end
 
-          return text_response("No concern directories found. Searched: #{searched_dirs(type).join(', ')}")
+          searched = searched_dirs(type)
+          return text_response("No concern directories found: `concern_paths` is set to an empty list, so no directory was searched.") if searched.empty?
+
+          return text_response("No concern directories found. Searched: #{searched.join(', ')}")
         end
 
         # Specific concern - full detail
@@ -92,21 +95,20 @@ module RailsAiContext
         dirs = ConcernPaths.resolve(root)
         return dirs if type.nil? || type == "all"
 
-        dirs.select { |dir| ConcernPaths.type_for(dir) == type }
+        dirs.select { |dir| ConcernPaths.type_for(dir, root) == type }
       end
 
       private_class_method def self.searched_dirs(type)
+        # Configured paths replace discovery, so they are what was searched.
+        configured = RailsAiContext.configuration.concern_paths
+        return Array(configured).map(&:to_s) unless configured.nil?
         return [ "app/concerns/", "app/*/concerns/" ] if type.nil? || type == "all"
         return [ "app/concerns/", "any configured directory outside app/*/concerns" ] if type == "other"
 
         [ "app/#{type.pluralize}/concerns/" ]
       end
 
-      private_class_method def self.show_concern(name, concern_dirs, root, max_size, detail = "standard", outside = [])
-        if name.nil? || name.to_s.empty?
-          return text_response("The `name` parameter is required.")
-        end
-
+      private_class_method def self.show_concern(name, concern_dirs, root, max_size, detail, outside)
         relative = concern_relative(name)
 
         # One name can sit in more than one concerns directory - the default
@@ -131,7 +133,7 @@ module RailsAiContext
           when :missing then next
           end
 
-          matches << [ located.realpath, located.relative, ConcernPaths.type_for(dir), dir ]
+          matches << [ located.realpath, located.relative, ConcernPaths.type_for(dir, root), dir ]
         end
 
         real_root = File.realpath(root).to_s
@@ -317,8 +319,16 @@ module RailsAiContext
       private_class_method def self.mixin_verdict(mixin, concern_name)
         return "" if RailsAiContext.static_tier?
 
-        mod = Introspectors::EagerLoad.constant(mixin[:name]) { return "" }
-        return "; not mixed in here: `#{mixin[:name]}` is not defined" unless mod.is_a?(Module)
+        # The name resolves as Ruby reads it where it is written: `include Helpers`
+        # inside `module Admin` finds Admin::Helpers before ::Helpers.
+        written = mixin[:top_level] ? "::#{mixin[:name]}" : mixin[:name]
+        left_out = false
+        mod = Introspectors::DeclaredConstant.reach(written, nesting: Introspectors::DeclaredConstant.record_nesting(mixin), exists: lambda { |candidate|
+          found = Introspectors::EagerLoad.constant(candidate) { left_out = true }
+          found if found.is_a?(Module)
+        })
+        return "" if left_out
+        return "; not mixed in here: `#{written}` is not defined" unless mod
 
         concern = Introspectors::EagerLoad.constant(concern_name)
         target = mixin[:macro] == :extend ? concern&.singleton_class : concern
@@ -452,26 +462,29 @@ module RailsAiContext
 
       # The models that wire a validator: `validates_with TheValidator`, and
       # for an EachValidator the option key its name gives
-      # (EmailValidator -> `validates :x, email: true`). Both are macro calls,
-      # so both are read off the AST - a text match also finds the one in a
-      # comment or a heredoc.
+      # (EmailValidator -> `validates :x, email: true`,
+      # Checks::ZipCodeValidator -> `validates :x, "checks/zip_code": true`).
+      # Both are macro calls, so both are read off the AST - a text match also
+      # finds the one in a comment or a heredoc.
       private_class_method def self.find_validator_users(validator_name, root)
         simple = validator_name.to_s.demodulize.camelize
         option_key = simple.sub(/Validator\z/, "").underscore
 
         real_root = File.realpath(root).to_s
+        known = Introspectors::SuperclassChain.lookup_for(root)
+        exists = ->(constant) { constant == validator_name.to_s.delete_prefix("::") || known.call(constant) }
         PathResolver.dirs_for(root, "app/models").flat_map { |dir|
           safe_glob(dir, "**/*.rb", real_root).filter_map do |file_path|
             source = RailsAiContext::SafeFile.read(file_path) or next
             # A file naming neither the class nor the key cannot wire it, and
             # this skips the parse for nearly every model.
-            next unless source.include?(simple) || (!option_key.empty? && source.include?(option_key))
+            next unless source.include?(simple.delete_suffix("Validator")) || (!option_key.empty? && source.include?(option_key))
 
             walked = Introspectors::SourceIntrospector.walk_source(source, {
               validations: -> { Introspectors::Listeners::GenericMacroListener.new(:validates_with, :validates) },
               mixins: Introspectors::Listeners::MixinsListener
             })
-            wiring = Array(walked[:validations]).find { |macro| wires_validator?(macro, simple, option_key) } or next
+            wiring = Array(walked[:validations]).find { |macro| wires_validator?(macro, validator_name.to_s.delete_prefix("::"), exists) } or next
 
             owners = Array(wiring[:owner])
             name = owners.empty? ? File.basename(file_path, ".rb").camelize : owners.join("::")
@@ -483,14 +496,28 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, [], label: "find_validator_users")
       end
 
-      private_class_method def self.wires_validator?(macro, simple, option_key)
+      # `validates` turns each option key into "#{key.camelize}Validator" and
+      # looks it up with const_get on the model: the model's own constants, its
+      # ancestors', then the top level - never the namespace the model sits in.
+      # `validates_with` reads its classes where it is written, as Ruby resolves any constant.
+      private_class_method def self.wires_validator?(macro, validator_name, exists)
         case macro[:macro]
         when :validates_with
-          Array(macro[:values]).flatten.map(&:to_s).any? { |value| value.split("::").last == simple }
+          nesting = Introspectors::DeclaredConstant.record_nesting(macro)
+          Array(macro[:arg_nodes]).zip(Array(macro[:values])).any? do |arg, value|
+            next false unless arg.is_a?(Prism::ConstantReadNode) || arg.is_a?(Prism::ConstantPathNode)
+
+            written = arg.slice.start_with?("::") ? "::#{value}" : value.to_s
+            Introspectors::DeclaredConstant.lookup(written, nesting: nesting, exists: exists) == validator_name
+          end
         when :validates
-          !option_key.empty? && !FRAMEWORK_VALIDATION_KEYS.include?(option_key) &&
-            !VALIDATES_OWN_KEYS.include?(option_key) &&
-            macro[:options].key?(option_key.to_sym)
+          owner = Array(macro[:owner]).join("::")
+          macro[:options].keys.map(&:to_s).any? do |key|
+            next false if key.empty? || FRAMEWORK_VALIDATION_KEYS.include?(key) || VALIDATES_OWN_KEYS.include?(key)
+
+            resolved = "#{key.camelize}Validator"
+            resolved == validator_name || (!owner.empty? && "#{owner}::#{resolved}" == validator_name)
+          end
         end
       end
 
@@ -503,7 +530,7 @@ module RailsAiContext
       private_class_method def self.concern_files(concern_dirs, outside, real_root)
         from_dirs = concern_dirs.flat_map do |dir|
           real_dir = File.realpath(dir).to_s
-          type = ConcernPaths.type_for(dir)
+          type = ConcernPaths.type_for(real_dir, real_root)
           safe_glob(dir, "**/*.rb", real_root).sort.map { |real| [ real, real_dir, type ] }
         end
         from_dirs + outside_files(outside, real_root)

@@ -21,6 +21,13 @@ RSpec.describe RailsAiContext::Configuration do
     expect(config.hydration_max_hints).to eq(5)
   end
 
+  # docs/CONFIGURATION.md and docs/SECURITY.md promise these, and the query
+  # specs set both themselves, so only this example reads the shipped values.
+  it "ships rails_query off in production with a 100 row cap" do
+    expect(config.allow_query_in_production).to eq(false)
+    expect(config.query_row_limit).to eq(100)
+  end
+
   it "defaults to full preset" do
     expect(config.introspectors).to eq(described_class::PRESETS[:full])
   end
@@ -84,6 +91,13 @@ RSpec.describe RailsAiContext::Configuration do
     it "raises on unknown preset" do
       expect { config.preset = :unknown }.to raise_error(ArgumentError, /Unknown preset/)
     end
+
+    it "allows adding introspectors after preset" do
+      config.preset = :standard
+      config.introspectors += %i[views devops]
+      expect(config.introspectors).to include(:views, :devops)
+      expect(config.introspectors.size).to eq(19)
+    end
   end
 
   # Every reader asks for :full or :cli by name, so an unknown value was kept
@@ -141,6 +155,20 @@ RSpec.describe RailsAiContext::Configuration do
           .to output("[rails-ai-context] WARNING: #{path}: query_timeout: query_timeout must be positive (got 0). Keeping the default.\n").to_stderr
         expect([ config.query_timeout, config.query_row_limit ]).to eq([ 5, 50 ])
       end
+    ensure
+      RailsAiContext.configuration = RailsAiContext::Configuration.new
+    end
+  end
+
+  describe "#query_row_limit=" do
+    it "accepts up to the cap rails_query holds and names that cap when refusing more" do
+      stub_const("#{described_class}::QUERY_ROW_CAP", 120)
+      config.query_row_limit = 120
+      expect { config.query_row_limit = 121 }.to raise_error(ArgumentError, "query_row_limit must be between 1 and 120 (got 121)")
+    end
+
+    it "is the cap rails_query cuts rows at" do
+      expect(RailsAiContext::Tools::Query::HARD_ROW_CAP).to eq(described_class::QUERY_ROW_CAP)
     end
   end
 
@@ -157,11 +185,21 @@ RSpec.describe RailsAiContext::Configuration do
       expect(config.claude_max_lines).to eq(200)
     end
 
-    it "allows adding introspectors after preset" do
-      config.preset = :standard
-      config.introspectors += %i[views devops]
-      expect(config.introspectors).to include(:views, :devops)
-      expect(config.introspectors.size).to eq(19)
+    # cache_ttl and max_tool_response_chars take the same check from the
+    # INTEGER_KEYS loop, so a change to it reaches all three.
+    it "answers like the other positive budgets for the same values" do
+      %i[claude_max_lines cache_ttl max_tool_response_chars].each do |key|
+        expect { config.public_send(:"#{key}=", 0) }.to raise_error(ArgumentError, "#{key} must be positive (got 0)")
+        expect { config.public_send(:"#{key}=", "abc") }.to raise_error(ArgumentError, "#{key} must be a number (got \"abc\")")
+        config.public_send(:"#{key}=", "7")
+        expect(config.public_send(key)).to eq(7)
+      end
+    end
+
+    it "runs an introspector once when added on top of a preset that holds it" do
+      config.preset = :full
+      config.introspectors += %i[views turbo auth api]
+      expect(config.introspectors).to eq(described_class::PRESETS[:full])
     end
   end
 

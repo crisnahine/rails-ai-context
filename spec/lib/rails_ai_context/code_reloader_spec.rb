@@ -85,6 +85,18 @@ RSpec.describe RailsAiContext::CodeReloader do
       allow(Rails.application.reloader).to receive(:reload!).and_raise(SyntaxError, "bad file")
       expect { expect(described_class.reload!).to be(false) }.not_to raise_error
     end
+
+    # Rails' reloader redraws the routes too, and a routes file that raises
+    # leaves the table cut short with the file marked seen.
+    it "watches the routes reloader before it reloads" do
+      allow(described_class).to receive(:reloadable?).and_return(true)
+      watched = nil
+      expect(Rails.application.reloader).to receive(:reload!) do
+        watched = Rails.application.routes_reloader.singleton_class.ancestors.map(&:to_s)
+      end
+      expect(described_class.reload!).to be(true)
+      expect(watched).to include("RailsAiContext::CodeReloader::RoutesReloadOutcome")
+    end
   end
   describe ".with_app_code" do
     it "runs the block exactly once when reloading is possible" do

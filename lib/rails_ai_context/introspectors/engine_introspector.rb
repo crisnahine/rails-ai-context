@@ -69,7 +69,8 @@ module RailsAiContext
         end
       end
 
-      # What config/routes.rb and the files it draws mount, on both tiers,
+      # What config/routes.rb, the files it draws and an in-repo engine's
+      # routes.rb that adds to the app's table mount, on both tiers,
       # through the route introspector's own walk: on the static tier the
       # routes section reads the same walk, and booted it reads the live
       # route table, which also holds what a gem mounts for itself.
@@ -79,7 +80,8 @@ module RailsAiContext
         RouteIntrospector.new(app).static_mounts.each do |mount|
           engine_name = mount[:engine]
           info = { engine: engine_name, path: mount[:path], condition: mount[:condition] }.compact
-          known = KNOWN_ENGINES[engine_name]
+          # A factory mount is named by its call (`Flipper::UI.app(Flipper)` as Flipper::UI.app), the form Flipper documents.
+          known = KNOWN_ENGINES[engine_name] || KNOWN_ENGINES[engine_name.to_s.delete_suffix(".app")]
           if known
             info[:category] = known[:category].to_s
             info[:description] = known[:description]

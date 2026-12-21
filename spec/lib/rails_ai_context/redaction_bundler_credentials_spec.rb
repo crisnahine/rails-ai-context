@@ -6,6 +6,8 @@ require "spec_helper"
 # around it kept. The credential is the fake pair usr7k:Pw9T4il.
 module BundlerCredentialRows
   SECRET_PARTS = %w[usr7k Pw9 T4il].freeze
+  # The whole pair in base64, as a Kubernetes Secret or a decode call holds it: no part above is in that text.
+  ENCODED = [ "usr7k:Pw9T4il" ].pack("m0").freeze
 
   ROWS = [
       [ "C01-dq-control", "Dockerfile", "RUN bundle config --global gems.example.com \"usr7k:Pw9T4il\"",
@@ -456,7 +458,7 @@ class BundlerFormSet
     @forms = []
   end
 
-  # Forms written as `@ <file kind> <label>` over the text, as the review files are; a label ending in `~`
+  # Forms written as `@ <file kind> <label>` over the text, as the bundler_forms_*.txt files are; a label ending in `~`
   # spells \r, \t and \0 out.
   def self.text(name)
     file = File.expand_path("../../fixtures/redaction/#{name}", __dir__)
@@ -497,12 +499,13 @@ RSpec.describe RailsAiContext::Redaction, "gem server credentials" do
     "S35-xargs" => "the secret is piped to the command, not written after the host",
     "N64-url-basic-auth-curl" => "`curl -u` is not a Bundler setting",
     "N79-env-single-label" => "Bundler reads BUNDLE_GEMS for a host `gems`, but the name cannot be told from a setting",
-    "N85-yaml-value-with-space-hash" => "` #` starts a YAML comment",
     "N132-ini-section" => "an INI file is no Bundler setting file",
     "R61-config-attr" => "a Ruby attribute that is not a BUNDLE_ name or a gem server"
   }
+  # Parts a form holds in a comment, where Bundler never reads them: only the value before the comment is the credential.
+  in_a_comment = { "N85-yaml-value-with-space-hash" => %w[T4il] }
   # Prose that names a setting loses the words after it: it cannot be told from a value.
-  prose = [ %(abort "set BUNDLE_GEMS__EXAMPLE__COM first"), "BUNDLE_GEMS__EXAMPLE__COM: see below" ]
+  prose = [ %(abort "set BUNDLE_GEMS__EXAMPLE__COM first") ]
   prose_labels = %w[O20-log-colon O72-yaml-comment]
 
   def filtered(path, text)
@@ -532,17 +535,20 @@ RSpec.describe RailsAiContext::Redaction, "gem server credentials" do
     end
   end
 
-  it "leaves no part of the credential in any form of the third review's files" do
+  # bundler_forms_f1 to f3 hold leak forms and bundler_forms_o1 kept forms, each under an `@ <file kind> <label>`
+  # line so a form can span lines and a failure names it; the .rb corpora hold one line per form, with no label.
+  it "leaves no part of the credential in any form of the labelled leak files f1 to f3" do
     forms = %w[f1 f2 f3].flat_map { |name| BundlerFormSet.text("bundler_forms_#{name}.txt") }
     expect(forms.size).to be > 450
     forms.reject { |_, label, _| not_a_credential.key?(label) }.each do |path, label, text|
       shown = described_class.redact_source(text, path: path)
-      leaked = BundlerCredentialRows::SECRET_PARTS.select { |part| text.include?(part) && shown.include?(part) }
+      parts = (BundlerCredentialRows::SECRET_PARTS + [ BundlerCredentialRows::ENCODED ]) - in_a_comment.fetch(label, [])
+      leaked = parts.select { |part| text.include?(part) && shown.include?(part) }
       expect(leaked).to eq([]), "#{label} [#{path}] leaked #{leaked}: #{shown.inspect}"
     end
   end
 
-  it "keeps what the third review's kept forms hold, apart from prose that names a setting" do
+  it "keeps every form of the labelled kept file o1, apart from prose that names a setting" do
     forms = BundlerFormSet.text("bundler_forms_o1.txt").reject { |_, label, _| prose_labels.include?(label) }
     expect(forms.size).to be > 120
     forms.each do |path, label, text|

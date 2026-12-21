@@ -239,9 +239,17 @@ RSpec.describe RailsAiContext::Resources do
       expect(RailsAiContext::VFS).to have_received(:resolve).with("rails-ai-context://models/User")
     end
 
-    it "still handles legacy rails:// URIs" do
-      result = read_handler.call(uri: "rails://schema")
-      expect(result.first[:uri]).to eq("rails://schema")
+    # The :standard preset leaves out :engines, and the read answered `{}`,
+    # which an agent takes for an app with no mounted engines.
+    it "fails the read of a static resource whose introspector is off, naming the remedy" do
+      skip "needs handler errors that carry data" unless described_class.send(:handler_error_data?)
+
+      expect { read_handler.call(uri: "rails://engines") }
+        .to raise_error(MCP::Server::RequestHandlerError, "Mounted Apps not available. Add :engines to introspectors.") { |error|
+          expect(error.error_code).to eq(-32602)
+          expect(error.error_data[:available]).to include("rails://schema")
+          expect(error.error_data[:available]).not_to include("rails://engines")
+        }
     end
 
     it "truncates payloads beyond max_tool_response_chars" do

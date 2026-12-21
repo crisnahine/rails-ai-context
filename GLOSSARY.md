@@ -22,7 +22,7 @@ Avoid "format" for either sense - claude is not a file format, and the word coll
 
 **Load plan** - which root files the chosen AI tools get and what each holds, so the root content is written once into a file every chosen tool reads. `AGENTS.md` carries it when Cursor, OpenCode or Codex is chosen, and `CLAUDE.md` then holds only `@AGENTS.md`, an import Claude Code expands at launch; without those three, `CLAUDE.md` carries it. Copilot keeps an identical copy in `.github/copilot-instructions.md`, the only file most of its surfaces read. `Serializers::LoadPlan` decides from each tool's `reads`, and a rules file leaves out what a root file its tool reads already says.
 
-**Rule scope** - when an AI tool loads a rules file: every session, when the agent touches a file one of its paths matches, or when the agent picks it by its description. Each rules file declares one, and `Serializers::RuleScope` writes it as that tool's frontmatter: `paths:` for Claude Code, `alwaysApply` with `globs:` or a description for Cursor, `applyTo` for Copilot. OpenCode needs none, since it loads a nested `AGENTS.md` by its folder.
+**Rule scope** - when an AI tool loads a rules file: every session, or when the agent touches a file one of its paths matches. Each rules file declares one, and `Serializers::RuleScope` writes it as that tool's frontmatter: `paths:` for Claude Code, `alwaysApply` with `globs:` or a description for Cursor, `applyTo` for Copilot. OpenCode needs none, since it loads a nested `AGENTS.md` by its folder.
 
 **Context budget** (the docs' byte budget) - how much a context file may hold: 12,000 bytes and `claude_max_lines` non-blank lines for the compact root file, 24,000 bytes in full mode, 8,000 for a rule file and 12,000 for a tools rule that stands in for the root file, and 240 characters for a list line, which names what fits and counts the rest. It is low on purpose: these files share the agent's context with the user's own instructions, and the tools answer in full. `Serializers::Budget` holds every number. A root file over it loses data sections from the bottom, never its header, rules or tools guide.
 
@@ -300,3 +300,7 @@ A tool the server answers for under the app's configuration: the built-ins `skip
 ## Config section
 
 One part of the app's configuration that `rails_get_config` answers by `section`: `app` (the default: database, auth, assets, cache, queue, Action Cable, initializers, middleware), `gems`, `frontend`, `api`, `engines`, `conventions`, `autoload`, `active_support`, `env` (the **process environment**), `env_config` (the **environment config**) and `i18n`. Ten of them were tools of their own; their names still reach their section from the CLI and the MCP server, and `skip_tools` lists them to turn a section off. With `app` off, a call has to name its `section`. ADR-0010.
+
+## Collector
+
+One method inside an introspector that reads one part of its section, such as the Turbo frames or the stream subscriptions. A collector that rescues its own error through `debug_fail` keeps the rest of the section answered, and its failure is a warning in `_warnings` that names it, so the part reads as missing, not as none. A section that raises as a whole is a failed section; one with a failed collector is partial. ADR-0015.

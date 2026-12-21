@@ -13,7 +13,7 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MacrosListener do
     results = parse_and_dispatch("encrypts :ssn, deterministic: true")
     expect(results.first[:macro]).to eq(:encrypts)
     expect(results.first[:attribute]).to eq("ssn")
-    expect(results.first[:options]).to include(deterministic: true)
+    expect(results.first[:written]).to include(deterministic: "true")
   end
 
   it "detects normalizes" do
@@ -43,7 +43,6 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MacrosListener do
   it "detects broadcasts_to" do
     results = parse_and_dispatch("broadcasts_to :company")
     expect(results.first[:macro]).to eq(:broadcasts_to)
-    expect(results.first[:target]).to eq("company")
   end
 
   it "detects broadcasts_refreshes, which takes no stream" do

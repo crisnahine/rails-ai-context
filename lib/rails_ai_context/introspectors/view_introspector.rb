@@ -14,7 +14,6 @@ module RailsAiContext
           templates: extract_templates,
           partials: extract_partials,
           helpers: extract_helpers,
-          view_components: extract_view_components,
           template_engines: detect_template_engines,
           form_builders_detected: detect_form_builders,
           component_usage: detect_component_usage
@@ -117,34 +116,28 @@ module RailsAiContext
         { shared: shared.sort, per_controller: per_controller.transform_values(&:sort) }
       end
 
+      # Every helper directory rails_get_helper_methods reads: packs, in-repo engines and extra paths too.
+      # A helper under app/helpers is named by its path there, one elsewhere by its path from the root.
       def extract_helpers
-        dir = File.join(root, "app/helpers")
-        return [] unless Dir.exist?(dir)
+        app_dir = File.join(root, "app/helpers")
+        PathResolver.dirs_for(root, "app/helpers").flat_map do |dir|
+          FileWalk.glob(dir, "**/*.rb", root: root).filter_map do |path|
+            source = RailsAiContext::SafeFile.read(path)
+            next if source && !HelperNames.view_helper?(source, path, dir)
 
-        FileWalk.glob(dir, "**/*.rb", root: root).filter_map do |path|
-          source = RailsAiContext::SafeFile.read(path)
-          next if source && !HelperNames.view_helper?(source, path, dir)
-
-          relative = path.sub("#{dir}/", "")
-          module_name = relative.sub(/\.rb\z/, "").camelize
-          ast_data = SourceIntrospector.walk(path, { methods: Listeners::MethodsListener }, source: source)
-          methods = ActionResolver.own_methods(ast_data[:methods], module_name).map { |m| m[:name] }
-          {
-            file: relative,
-            methods: methods
-          }
-        rescue => e
-          RailsAiContext.debug_fail(e, nil, label: "extract_helpers")
+            relative = path.sub("#{dir}/", "")
+            # The module's instance methods, as HelperNames reads what a view can call.
+            owner = HelperNames.helper_module(source.to_s, path, dir)
+            ast_data = SourceIntrospector.walk(path, { methods: Listeners::MethodsListener }, source: source)
+            methods = ActionResolver.own_methods(ast_data[:methods], owner).select { |m| m[:scope] == :instance }.map { |m| m[:name] }
+            {
+              file: dir == app_dir ? relative : path.delete_prefix("#{root}/"),
+              methods: methods
+            }
+          rescue => e
+            RailsAiContext.debug_fail(e, nil, label: "extract_helpers")
+          end
         end.sort_by { |h| h[:file] }
-      end
-
-      def extract_view_components
-        dir = File.join(root, "app/components")
-        return [] unless Dir.exist?(dir)
-
-        FileWalk.glob(dir, "**/*.rb", root: root).map do |path|
-          path.sub("#{dir}/", "").sub(/\.rb\z/, "")
-        end
       end
 
       def detect_template_engines
@@ -195,9 +188,6 @@ module RailsAiContext
         counts.sort_by.with_index { |(_, count), i| [ -count, i ] }.to_h
       end
 
-      # render ComponentName.new(...) or render(ComponentName.new(...))
-      COMPONENT_RENDER = /render\s*\(?\s*([A-Z]\w+(?:::\w+)*(?:Component)?)\.new/
-
       def detect_component_usage
         view_files("**/*.{erb,haml,slim,rb}").flat_map do |path, _relative|
           content = RailsAiContext::SafeFile.read(path) or next []
@@ -209,9 +199,9 @@ module RailsAiContext
 
       # The components one template renders; the same mixed-extension text match as the form helpers.
       def self.components_in(path, content)
-        return [] unless content.match?(COMPONENT_RENDER)
+        return [] unless content.match?(RenderCalls::COMPONENT_RENDER)
 
-        template_ruby(path, content).last.scan(COMPONENT_RENDER).flatten
+        template_ruby(path, content).last.scan(RenderCalls::COMPONENT_RENDER).flatten
       end
     end
   end

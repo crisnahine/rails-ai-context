@@ -42,6 +42,9 @@ module RailsAiContext
   # How much of a static-tier reason a per-answer footer carries.
   STATIC_REASON_HEAD = 140
 
+  # Where debug_fail records a collector's failure while an introspector runs.
+  COLLECTOR_FAILURES = :rails_ai_context_collector_failures
+
   LIB_DIR = __dir__
 
   class Error < StandardError; end
@@ -96,9 +99,42 @@ module RailsAiContext
     # whoever is watching the terminal; log_warn would bury it in Rails.logger
     # the moment an app is booted. The label is an argument because it is often
     # not the enclosing method name.
-    def debug_fail(error, fallback = nil, label:)
+    #
+    # Inside collecting_failures the failure is also recorded, so the section
+    # can say which part of it is missing rather than empty (ADR 0015).
+    # `missing: false` is for a rescue whose caller still reads the same
+    # facts another way, so the answer lacks nothing.
+    def debug_fail(error, fallback = nil, label:, missing: true)
       $stderr.puts("[rails-ai-context] #{label} failed: #{error.message}") if ENV["DEBUG"]
+      Thread.current[COLLECTOR_FAILURES]&.push({ collector: label.to_s, error: error.message.to_s }) if missing
       fallback
+    end
+
+    # The block's value and the failures debug_fail recorded while it ran,
+    # one per collector label with its first error.
+    def collecting_failures
+      outer = Thread.current[COLLECTOR_FAILURES]
+      failures = Thread.current[COLLECTOR_FAILURES] = []
+      value = yield
+      [ value, failures.uniq { |failure| failure[:collector] } ]
+    ensure
+      Thread.current[COLLECTOR_FAILURES] = outer
+    end
+
+    # The block's value and the failures debug_fail recorded while it ran.
+    # They still reach the enclosing collecting_failures, raise or not.
+    def recording_failures
+      outer = Thread.current[COLLECTOR_FAILURES]
+      recorded = Thread.current[COLLECTOR_FAILURES] = []
+      [ yield, recorded ]
+    ensure
+      Thread.current[COLLECTOR_FAILURES] = outer
+      outer&.concat(recorded) if recorded
+    end
+
+    # Failures recorded once, as if debug_fail recorded them here.
+    def record_failures(failures)
+      Thread.current[COLLECTOR_FAILURES]&.concat(failures) if failures
     end
 
     # Operating tier. :runtime means the host app booted and live reflection

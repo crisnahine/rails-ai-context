@@ -11,7 +11,8 @@ module RailsAiContext
 
       # The names Rake looks for, Rakefile first so a case-insensitive disk prints it as written.
       RAKEFILES = %w[Rakefile rakefile Rakefile.rb rakefile.rb].freeze
-      READS = RAKEFILES
+      # A generator's USAGE file has no extension, so the lib/ walk does not see it.
+      READS = [ *RAKEFILES, "lib/generators/**/USAGE" ].freeze
 
       def call
         rakefile = RAKEFILES.map { |name| File.join(root, name) }.find { |path| File.file?(path) }

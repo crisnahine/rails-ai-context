@@ -16,6 +16,20 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
     end
   end
 
+  # Writes each relative path => body under a fresh app root, points the
+  # tool's rails_app at it and yields the root.
+  def with_app_tree(files)
+    Dir.mktmpdir do |root|
+      files.each do |relative, body|
+        full = File.join(root, relative)
+        FileUtils.mkdir_p(File.dirname(full))
+        File.write(full, body)
+      end
+      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+      yield root
+    end
+  end
+
   before do
     allow(described_class).to receive(:cached_context).and_return({
       routes: { by_controller: {} },
@@ -98,18 +112,17 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
     end
 
     def warnings_for(app: nil, files: {}, routes: {})
-      Dir.mktmpdir do |root|
-        {
-          "app/helpers/application_helper.rb" => "module ApplicationHelper\n  def avatar_url(user) = user.to_s\n  private def back_path = \"/\"\nend\n",
-          "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\n  helper_method :current_section_path, :signed_in?\nend\n",
-          "config/routes.rb" => "Rails.application.routes.draw do\n  resources :posts\n  direct(:docs) { \"https://docs.example.com\" }\nend\n",
-          "app/views/posts/show.html.erb" => view
-        }.merge(files).each do |relative, body|
-          FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
-          File.write(File.join(root, relative), body)
+      tree = {
+        "app/helpers/application_helper.rb" => "module ApplicationHelper\n  def avatar_url(user) = user.to_s\n  private def back_path = \"/\"\nend\n",
+        "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\n  helper_method :current_section_path, :signed_in?\nend\n",
+        "config/routes.rb" => "Rails.application.routes.draw do\n  resources :posts\n  direct(:docs) { \"https://docs.example.com\" }\nend\n",
+        "app/views/posts/show.html.erb" => view
+      }.merge(files)
+      with_app_tree(tree) do |root|
+        if app
+          allow(described_class).to receive(:rails_app).and_return(app)
+          allow(app).to receive(:root).and_return(Pathname.new(root))
         end
-        allow(described_class).to receive(:rails_app).and_return(app || double(root: Pathname.new(root)))
-        allow(app).to receive(:root).and_return(Pathname.new(root)) if app
         allow(described_class).to receive(:cached_context).and_return({
           routes: { by_controller: { "posts" => [ { verb: "GET", action: "show", name: "post" } ] } }.merge(routes),
           schema: { tables: {} }, models: {}
@@ -124,6 +137,17 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
 
       %w[avatar_url back_path current_section_path docs_url].each { |helper| expect(text).not_to include(helper) }
       expect(text).to include("bogus_things_path - route helper not found")
+    end
+
+    it "passes over Action View's asset helpers by name, and reports a missing route that only shares their prefix" do
+      view = "<%= image_tag image_path('a.png') %><%= video_url('b.mp4') %>\n<%= link_to 'v', videos_path %><%= link_to 'f', file_imports_path %>\n"
+
+      text = warnings_for(files: { "app/views/posts/show.html.erb" => view })
+
+      expect(text).not_to include("image_path")
+      expect(text).not_to include("video_url")
+      expect(text).to include("videos_path - route helper not found")
+      expect(text).to include("file_imports_path - route helper not found")
     end
 
     it "asks the booted app's url_helpers, which hold what Rails' engines draw" do
@@ -214,6 +238,36 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         allow(RailsAiContext).to receive(:static_tier?).and_return(true)
 
         expect(warnings_for(files: files)).to eq("session_path - route helper not found")
+      end
+    end
+
+    describe "the asset helpers a locked gem ships, which are no route" do
+      def lock(gems)
+        { "Gemfile.lock" => "GEM\n  remote: https://rubygems.org/\n  specs:\n#{gems.map { |name, version| "    #{name} (#{version})\n" }.join}\n" \
+                            "DEPENDENCIES\n#{gems.keys.map { |name| "  #{name}\n" }.join}" }
+      end
+
+      let(:pack_view) do
+        { "app/views/posts/show.html.erb" => "<%= image_tag asset_pack_path('media/images/logo.png') %><%= image_pack_url('media/images/hero.png') %>\n" \
+                                             "<%= image_tag vite_asset_path('images/a.png') %><%= link_to 'z', zebras_path %>\n" }
+      end
+
+      before { allow(RailsAiContext).to receive(:static_tier?).and_return(true) }
+
+      it "passes over Shakapacker's statically when the bundle locks it" do
+        expect(warnings_for(files: pack_view.merge(lock("shakapacker" => "8.0.0"))))
+          .to eq("vite_asset_path - route helper not found\nzebras_path - route helper not found")
+      end
+
+      it "passes over image_pack_url only for a Webpacker version that ships it" do
+        expect(warnings_for(files: pack_view.merge(lock("webpacker" => "6.0.0.rc.6", "vite_rails" => "3.0.20"))))
+          .to eq("zebras_path - route helper not found")
+        expect(warnings_for(files: pack_view.merge(lock("webpacker" => "5.4.4"))))
+          .to eq("image_pack_url - route helper not found\nvite_asset_path - route helper not found\nzebras_path - route helper not found")
+      end
+
+      it "reports them statically when the bundle holds none of the gems" do
+        expect(warnings_for(files: pack_view)).to include("asset_pack_path - route helper not found", "image_pack_url - route helper not found")
       end
     end
 
@@ -325,16 +379,11 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
   # check never reads, so it cannot say the gem defines no `show`.
   describe "a routed action no source the app holds defines" do
     def check(app_controller, extra = {}, predicate: false)
-      Dir.mktmpdir do |root|
-        files = {
-          "app/controllers/orders_controller.rb" => "class OrdersController < ApplicationController\n  def index; end\nend\n",
-          "app/controllers/application_controller.rb" => app_controller
-        }.merge(extra)
-        files.each do |relative, body|
-          FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
-          File.write(File.join(root, relative), body)
-        end
-        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+      files = {
+        "app/controllers/orders_controller.rb" => "class OrdersController < ApplicationController\n  def index; end\nend\n",
+        "app/controllers/application_controller.rb" => app_controller
+      }.merge(extra)
+      with_app_tree(files) do |root|
         allow(described_class).to receive(:cached_context).and_return({
           routes: { by_controller: { "orders" => [ { verb: "GET", path: "/orders", action: "index" },
                                                    { verb: "GET", path: "/orders/:id", action: "show" },
@@ -444,6 +493,13 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       expect(text).to include("belongs_to :owner - column \"owner_id\" not found in predictions table")
     end
 
+    it "suggests a plain add_index for an unindexed key, not a generator that would add the column again" do
+      text = key_warnings(%w[id owner_id]).join
+
+      expect(text).to include("Fix: `add_index :predictions, :owner_id`")
+      expect(text).not_to include("owner_id:index")
+    end
+
     it "still asks for an index on a key column the table has" do
       expect(key_warnings(%w[id owner_id]).join).to include("owner_id in predictions - foreign key without index")
     end
@@ -544,6 +600,13 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       end
     end
 
+    it "says the Rails checks were skipped when the app's context cannot be built" do
+      allow(described_class).to receive(:cached_context).and_raise(RuntimeError, "boom")
+      with_app_file("app/models/post.rb", "class Post < ApplicationRecord\n  validates :nope, presence: true\nend\n") do |file, path|
+        expect(described_class.check_rails_semantics(file, path)).to eq([ "Rails checks skipped - the app's context could not be built (boom)" ])
+      end
+    end
+
     context "a view naming Stimulus controllers" do
       before do
         allow(described_class).to receive(:cached_context).and_return({
@@ -578,13 +641,12 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
     end
 
     context "a model that broadcasts to a Turbo Stream channel" do
-      def broadcast_warnings(model, views = {})
-        Dir.mktmpdir do |root|
-          { "app/models/article.rb" => model, "app/views/articles/index.html.erb" => "<h1>Articles</h1>\n" }.merge(views).each do |relative, body|
-            FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
-            File.write(File.join(root, relative), body)
+      def broadcast_warnings(model, views = {}, turbo: true)
+        with_app_tree({ "app/models/article.rb" => model, "app/views/articles/index.html.erb" => "<h1>Articles</h1>\n" }.merge(views)) do |root|
+          if turbo
+            section = RailsAiContext::Introspectors::TurboIntrospector.new(RailsAiContext::StaticApp.new(root)).call
+            allow(described_class).to receive(:cached_context).and_return(routes: { by_controller: {} }, schema: { tables: {} }, models: {}, turbo: section)
           end
-          allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
           file = "app/models/article.rb"
           return described_class.check_rails_semantics(file, File.join(root, file)).grep(/broadcast/)
         end
@@ -623,7 +685,72 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         model = "class Article < ApplicationRecord\n  def announce\n    broadcast_replace_to(\"live_feed\")\n    broadcast_append_to(\"side_feed\")\n  end\nend\n"
         view = %(<%# turbo_stream_from "live_feed" %>\n<%= turbo_stream_from "side_feed" %>\n)
 
-        expect(broadcast_warnings(model, "app/views/articles/index.html.erb" => view))
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view }))
+          .to eq([ %(broadcast to "live_feed" - no matching turbo_stream_from found in views) ])
+      end
+
+      it "counts a subscription written with parentheses or a symbol" do
+        model = "class Article < ApplicationRecord\n  def announce\n    broadcast_replace_to(\"live_feed\")\n  end\nend\n"
+
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => %(<%= turbo_stream_from("live_feed") %>\n) })).to eq([])
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => %(<%= turbo_stream_from :live_feed %>\n) })).to eq([])
+      end
+
+      it "checks a broadcast written without parentheses" do
+        model = "class Article < ApplicationRecord\n  def announce\n    broadcast_append_to \"side_feed\"\n  end\nend\n"
+
+        expect(broadcast_warnings(model)).to eq([ %(broadcast to "side_feed" - no matching turbo_stream_from found in views) ])
+      end
+
+      it "counts a subscription in a haml or a slim view" do
+        model = "class Article < ApplicationRecord\n  def announce\n    broadcast_append_to \"side_feed\"\n    broadcast_append_to \"live_feed\"\n  end\nend\n"
+        views = { "app/views/articles/index.html.haml" => %(= turbo_stream_from "side_feed"\n%h1 Articles\n),
+                  "app/views/articles/show.html.slim" => %(= turbo_stream_from :live_feed\nh1 Article\n) }
+
+        expect(broadcast_warnings(model, views)).to eq([])
+      end
+
+      it "names a stream as Turbo does and compares the names exactly" do
+        model = "class Message < ApplicationRecord\n  def announce\n    broadcast_append_to \"rooms\", :messages\n    broadcast_append_to [\"rooms\", :lobby]\n    broadcast_append_to \"rooms\"\n  end\nend\n"
+        view = %(<%= turbo_stream_from "rooms", "messages" %>\n<%= turbo_stream_from "rooms:lobby" %>\n<%= turbo_stream_from "rooms_archive" %>\n)
+
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view }))
+          .to eq([ %(broadcast to "rooms" - no matching turbo_stream_from found in views) ])
+      end
+
+      it "names a subscription's array as Turbo does, its elements joined, with or without the turbo section" do
+        model = "class Message < ApplicationRecord\n  def announce\n    broadcast_append_to \"rooms\", :lobby\n    broadcast_append_to \"rooms\", :archive\n  end\nend\n"
+        view = %(<%= turbo_stream_from ["rooms", :lobby] %>\n<%= turbo_stream_from ["rooms", ["archive"]] %>\n)
+
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view })).to eq([])
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view }, turbo: false)).to eq([])
+      end
+
+      it "hears no broadcast with a subscription named from a record" do
+        model = "class Message < ApplicationRecord\n  def announce\n    broadcast_append_to \"messages\"\n  end\nend\n"
+        view = %(<%= turbo_stream_from @room, "messages" %>\n)
+
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view }))
+          .to eq([ %(broadcast to "messages" - no matching turbo_stream_from found in views) ])
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view }, turbo: false))
+          .to eq([ %(broadcast to "messages" - no matching turbo_stream_from found in views) ])
+      end
+
+      it "names a subscription whose expression could be the stream" do
+        model = "class Post < ApplicationRecord\n  def announce\n    broadcast_append_to \"posts\"\n  end\nend\n"
+        view = %(<h1>Posts</h1>\n<%= turbo_stream_from post %>\n)
+        expected = %(broadcast to "posts" - no matching turbo_stream_from found in views; ) +
+                   %(1 named from an expression this check cannot read: app/views/articles/index.html.erb:2)
+
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view })).to eq([ expected ])
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view }, turbo: false)).to eq([ expected ])
+      end
+
+      it "reads the ERB views itself when the context has no turbo section" do
+        model = "class Article < ApplicationRecord\n  def announce\n    broadcast_replace_to(\"live_feed\")\n    broadcast_append_to(\"side_feed\")\n  end\nend\n"
+        view = %(<%# turbo_stream_from "live_feed" %>\n<%= turbo_stream_from :side_feed %>\n)
+
+        expect(broadcast_warnings(model, { "app/views/articles/index.html.erb" => view }, turbo: false))
           .to eq([ %(broadcast to "live_feed" - no matching turbo_stream_from found in views) ])
       end
     end
@@ -772,17 +899,31 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         source = <<~RUBY
           class Subscription < ApplicationRecord
             has_encrypted :document_id
-            encrypts :ssn
             attr_encrypted :tax_id
             store_accessor :settings, :color
             store :prefs, accessors: [ :theme ], coder: JSON
-            validates :document_id, :ssn, :tax_id, :color, :theme, presence: true
+            validates :document_id, :tax_id, :color, :theme, presence: true
           end
         RUBY
 
         with_app_file("app/models/subscription.rb", source) do |file, path|
           warnings = described_class.check_rails_semantics(file, path).join
-          %w[document_id ssn tax_id color theme].each { |name| expect(warnings).not_to include(name) }
+          %w[document_id tax_id color theme].each { |name| expect(warnings).not_to include(name) }
+        end
+      end
+
+      # Rails' `encrypts :ssn` writes the ciphertext to the ssn column itself.
+      it "warns about an encrypts attribute that has no column of its name" do
+        source = <<~RUBY
+          class Subscription < ApplicationRecord
+            encrypts :ssn
+            validates :ssn, presence: true
+          end
+        RUBY
+
+        with_app_file("app/models/subscription.rb", source) do |file, path|
+          warnings = described_class.check_rails_semantics(file, path).join("\n")
+          expect(warnings).to include("validates :ssn - column \"ssn\" not found")
         end
       end
 
@@ -817,24 +958,19 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
     # A sign-up form permits the password and the avatar, which the model
     # declares and no column holds.
     it "says nothing about a permitted attribute the model declares without a column" do
-      Dir.mktmpdir do |root|
-        files = {
-          "app/models/user.rb" => "class User < ApplicationRecord\n  has_secure_password\n  has_one_attached :avatar\n  attr_accessor :invite_code\nend\n",
-          "app/controllers/users_controller.rb" => <<~RUBY
-            class UsersController < ApplicationController
-              private
+      files = {
+        "app/models/user.rb" => "class User < ApplicationRecord\n  has_secure_password\n  has_one_attached :avatar\n  attr_accessor :invite_code\nend\n",
+        "app/controllers/users_controller.rb" => <<~RUBY
+          class UsersController < ApplicationController
+            private
 
-              def user_params
-                params.require(:user).permit(:email, :password, :password_confirmation, :avatar, :invite_code, :nickname)
-              end
+            def user_params
+              params.require(:user).permit(:email, :password, :password_confirmation, :avatar, :invite_code, :nickname)
             end
-          RUBY
-        }
-        files.each do |relative, body|
-          FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
-          File.write(File.join(root, relative), body)
-        end
-        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
+          end
+        RUBY
+      }
+      with_app_tree(files) do |root|
         allow(described_class).to receive(:cached_context).and_return({
           routes: { by_controller: {} },
           schema: { tables: { "users" => { columns: [ { name: "id" }, { name: "email" }, { name: "password_digest" } ] } } },
@@ -997,16 +1133,13 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       around do |example|
         Dir.mktmpdir do |root|
           @root = root
-          {
+          write_files(root, {
             "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n\n  private\n\n  def assign_uuid\n    self.uuid ||= SecureRandom.uuid\n  end\nend\n",
             "app/models/vehicle.rb" => "class Vehicle < ApplicationRecord\n  def normalize_name\n    self.name = name.strip\n  end\nend\n",
             "app/models/car.rb" => "class Car < Vehicle\n  before_save :normalize_name\n  before_create :assign_uuid\n  before_update :touch_up\n" \
                                    "  validates :display_name, length: { maximum: 50 }\n\n  private\n\n  def display_name\n    \"\#{name} car\"\n  end\nend\n",
             "app/models/import.rb" => "class Import < Vendor::Record\n  before_save :checksum\nend\n"
-          }.each do |path, body|
-            FileUtils.mkdir_p(File.dirname(File.join(root, path)))
-            File.write(File.join(root, path), body)
-          end
+          })
           example.run
         end
       end
@@ -1101,6 +1234,14 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         expect(warnings.grep(/validates/)).to eq([ "validates :price - column \"price\" not found in products table, but `monetize` (line 2) is not read here (a macro may add the column)" ])
       end
 
+      it "reads a symbol after a validates option as the option's value when the file is read without its tree" do
+        source = "class Product < ApplicationRecord\n  validates :price_cents, :ghost, presence: true, on: :create, message: :taken\nend\n"
+
+        expect(warnings_for(source).grep(/validates/)).to eq([ "validates :ghost - column \"ghost\" not found in products table. Fix: add migration `rails g migration AddGhostToProducts ghost:string` or check concerns" ])
+        allow(described_class).to receive(:parse_and_visit).and_return(nil)
+        expect(warnings_for(source).grep(/validates/)).to eq([ "validates :ghost - column \"ghost\" not found in products table" ])
+      end
+
       it "keeps the plain finding once the loaded class says it has no such attribute" do
         source = "class Product < ApplicationRecord\n  monetize :price_cents\n  validates :price, presence: true\nend\n"
         allow(described_class).to receive(:live_method_defined?).and_return(false)
@@ -1158,6 +1299,37 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
           booted_product { include(Module.new { def tag_list; end }) }
 
           expect(warnings_for("class Product < ApplicationRecord\n  validates :tag_list, presence: true\nend\n")).to eq([])
+        end
+
+        # Rails' `encrypts` keeps the ciphertext in the column of the name, yet
+        # declares the attribute, so the class has a reader with no column behind it.
+        def with_encrypted_product(name)
+          conn = ActiveRecord::Base.connection
+          conn.create_table(:products, force: true) { |t| t.integer :price_cents }
+          stub_const("Product", Class.new(ApplicationRecord) { self.table_name = "products" })
+          Product.encrypts(name)
+          yield
+        ensure
+          conn&.drop_table(:products, if_exists: true)
+        end
+
+        it "reports an encrypts attribute with no column, though the class has its reader" do
+          missing = [ "validates :ssn - column \"ssn\" not found in products table. Fix: add migration `rails g migration AddSsnToProducts ssn:string` or check concerns" ]
+
+          with_encrypted_product(:ssn) do
+            expect(described_class.send(:live_method_defined?, "Product", "ssn")).to be true
+            expect(warnings_for("class Product < ApplicationRecord\n  encrypts :ssn\n  validates :ssn, presence: true\nend\n")).to eq(missing)
+            expect(warnings_for("class Product < ApplicationRecord\n  include Sensitive\n  validates :ssn, presence: true\nend\n")).to eq(missing)
+            allow(described_class).to receive(:parse_and_visit).and_return(nil)
+            expect(warnings_for("class Product < ApplicationRecord\n  encrypts :ssn\n  validates :ssn, presence: true\nend\n").grep(/validates/))
+              .to eq([ "validates :ssn - column \"ssn\" not found in products table" ])
+          end
+        end
+
+        it "counts an encrypts attribute whose column is there" do
+          with_encrypted_product(:price_cents) do
+            expect(warnings_for("class Product < ApplicationRecord\n  encrypts :price_cents\n  validates :price_cents, presence: true\nend\n")).to eq([])
+          end
         end
 
         it "counts a callback method the model defines privately" do
@@ -1218,8 +1390,11 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
         expect(warnings_for(context_with(40))).to include("before_save :normalize_email - method not found")
       end
 
+      # The app root must hold ApplicationRecord, so the walk reaches the
+      # base and only the truncated list keeps the warning back.
       it "makes no claim from a truncated list on the static tier" do
         allow(RailsAiContext).to receive(:static_tier?).and_return(true)
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(Rails.root.to_s))
 
         expect(warnings_for(context_with(40))).not_to include("normalize_email")
       end
@@ -1404,14 +1579,11 @@ RSpec.describe RailsAiContext::Tools::ValidateSemantics do
       skip "brakeman is not installed on this machine" unless brakeman_on_machine
 
       Dir.mktmpdir do |dir|
-        { "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        write_files(dir, { "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
           "app/models/post.rb" => "class Post < ApplicationRecord\nend\n",
           "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\nend\n",
           "app/controllers/posts_controller.rb" => "class PostsController < ApplicationController\n  def index\n    @posts = Post.where(\"title = '\#{params[:q]}'\")\n  end\nend\n",
-          "config/application.rb" => "module Shop\n  class Application < Rails::Application\n  end\nend\n" }.each do |path, body|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), body)
-        end
+          "config/application.rb" => "module Shop\n  class Application < Rails::Application\n  end\nend\n" })
         script = [
           "$LOAD_PATH.unshift #{File.expand_path('../../../../lib', __dir__).inspect}",
           'require "rails_ai_context"',

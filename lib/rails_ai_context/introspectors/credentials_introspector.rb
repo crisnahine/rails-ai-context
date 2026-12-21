@@ -5,8 +5,6 @@ module RailsAiContext
     # Inspects Rails credentials configuration WITHOUT revealing any
     # decrypted value. Returns file presence, master-key source (file vs
     # env), per-environment encrypted files, and top-level key names.
-    # Covers RAILS_NERVOUS_SYSTEM.md §30 (Credentials, Secrets, Encrypted
-    # files).
     #
     # Safety contract:
     # - Values are NEVER returned. Top-level keys are listed only when the
@@ -137,7 +135,7 @@ module RailsAiContext
         env = RailsAiContext.environment_name
         env_key = File.join(root, "config/credentials/#{env}.key")
         version = GemLock.for(root).rails_version
-        rails70 = version && Gem::Version.new(version) < Gem::Version.new("7.1")
+        rails70 = !RailsVersion.at_least?(version, "7.1")
         File.exist?(rails70 ? File.join(root, "config/credentials/#{env}.yml.enc") : env_key) ? env_key : File.join(root, "config/master.key")
       end
 
@@ -205,8 +203,8 @@ module RailsAiContext
         declared_settings(target, seen)
       end
 
-      # Rails 6.2+ supports arbitrary encrypted files via
-      # `config/<name>.yml.enc` + `config/<name>.key`. Detect them.
+      # Rails reads arbitrary encrypted files (`Rails.application.encrypted`)
+      # via `config/<name>.yml.enc` + `config/<name>.key`. Detect them.
       def detect_encrypted_configs
         config_dir = File.join(root, "config")
         return [] unless Dir.exist?(config_dir)

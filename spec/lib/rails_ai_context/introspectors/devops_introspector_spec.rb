@@ -197,6 +197,26 @@ RSpec.describe RailsAiContext::Introspectors::DevOpsIntrospector do
         expect(result[:docker][:multi_stage]).to be true
         expect(result[:docker][:base_images]).to include("ruby:3.3-slim AS base")
       end
+
+      it "finds a compose file under the name Compose v2 looks for first" do
+        compose = File.join(Rails.root, "compose.yaml")
+        File.write(compose, "services: {}\n")
+
+        expect(result[:docker][:compose]).to be true
+      ensure
+        FileUtils.rm_f(compose)
+      end
+    end
+
+    context "with only a Dockerfile.dev" do
+      let(:dockerfile) { File.join(Rails.root, "Dockerfile.dev") }
+
+      before { File.write(dockerfile, "FROM ruby:3.3\n") }
+      after { FileUtils.rm_f(dockerfile) }
+
+      it "reads Dockerfile.dev as the Docker build file" do
+        expect(result[:docker][:base_images]).to eq([ "ruby:3.3" ])
+      end
     end
 
     context "with health check route" do
@@ -211,10 +231,52 @@ RSpec.describe RailsAiContext::Introspectors::DevOpsIntrospector do
         expect(result[:health_check]).to be true
       end
 
+      it "does not count a route whose path only contains a health word" do
+        File.write(routes_file, original_routes.sub(/^end/, "  get \"/uploads\" => \"uploads#index\"\n  get \"status_report\" => \"reports#show\"\nend"))
+
+        expect(result[:health_check]).to be_nil
+      end
+
       it "does not count a health route that is commented out" do
         File.write(routes_file, original_routes + "\n# get \"up\" => \"rails/health#show\"\n")
 
         expect(result[:health_check]).to be_nil
+      end
+
+      it "detects the Rails health controller mounted on a path of the app's own" do
+        File.write(routes_file, original_routes.sub(/^end/, "  get \"_health\" => \"rails/health#show\", as: :rails_health_check\nend"))
+
+        expect(result[:health_check]).to be true
+      end
+
+      it "detects a health route served by a proc" do
+        File.write(routes_file, original_routes.sub(/^end/, "  get \"healthz\", to: proc { [ 200, {}, [ \"ok\" ] ] }\nend"))
+
+        expect(result[:health_check]).to be true
+      end
+
+      it "does not count a proc route whose path only contains a health word" do
+        File.write(routes_file, original_routes.sub(/^end/, "  get \"uploads\", to: proc { [ 200, {}, [ \"ok\" ] ] }\nend"))
+
+        expect(result[:health_check]).to be_nil
+      end
+
+      it "does not take a status action on a record for a health check" do
+        File.write(routes_file, "Rails.application.routes.draw do\n  resources :orders do\n    member { patch \"status\" }\n  end\nend\n")
+
+        expect(result[:health_check]).to be_nil
+      end
+
+      it "does not take a status action on a collection for a health check" do
+        File.write(routes_file, "Rails.application.routes.draw do\n  resources :orders, only: [] do\n    get :status, on: :collection\n    collection { get :ping }\n  end\n  resource :account do\n    get :status\n  end\nend\n")
+
+        expect(result[:health_check]).to be_nil
+      end
+
+      it "detects a health route under an optional scope" do
+        File.write(routes_file, "Rails.application.routes.draw do\n  scope \"(:locale)\" do\n    get \"health\", to: \"health#show\"\n  end\nend\n")
+
+        expect(result[:health_check]).to be true
       end
     end
   end

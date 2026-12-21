@@ -93,7 +93,7 @@ module RailsAiContext
           Array(statements&.body).each { |statement| @statements[statement] = true } if statements.is_a?(Prism::StatementsNode)
         end
 
-        # ponytail: the guard covers both operands; a route on the left of `&&` would be mislabelled.
+        # shortcut: the guard covers both operands; a route on the left of `&&` would be mislabelled.
         def enter_guard(node, keyword)
           return unless branch_statement?(node)
 
@@ -117,12 +117,21 @@ module RailsAiContext
           branch_conditions.map { |c| branch_text(c) }.join(" and ").then { |text| text unless text.empty? }
         end
 
+        # Inside the final else of an if/unless chain, the condition of the arm it is the else of; nil elsewhere.
+        # Nested under another branch, an else runs only when that branch holds, so it is no bare else.
+        def else_of_condition
+          *outer, last = branch_conditions
+          return nil unless last && last[:negated] && !last[:text] && one_chain?(branch_conditions)
+
+          (outer.map { |c| branch_text(c) } << branch_text(last.merge(negated: false))).join(" and ")
+        end
+
         # [chain offset, arm, arms] when every open branch is an arm of one if/unless chain that ends
         # in else, so copies on every arm add up to no condition at all.
         def chain_arm
           stack = branch_conditions
           return nil if stack.empty? || stack.any? { |c| c[:text] }
-          return nil unless stack.each_cons(2).all? { |outer, inner| outer[:other].equal?(inner[:node]) }
+          return nil unless one_chain?(stack)
 
           arms = 1
           other = stack.first[:other]
@@ -135,8 +144,16 @@ module RailsAiContext
           [ stack.first[:node].location.start_offset, stack.size - (stack.last[:negated] ? 0 : 1), arms + 1 ]
         end
 
+        # Each open branch is the elsif or else of the one before it.
+        def one_chain?(stack)
+          stack.each_cons(2).all? { |outer, inner| outer[:other].equal?(inner[:node]) }
+        end
+
+        # Built once per branch and arm: every record under a branch asks for its text.
         def branch_text(branch)
-          branch[:text]&.call || condition_text(branch)
+          texts = (branch[:texts] ||= {})
+          negated = branch[:negated] ? true : false
+          texts.fetch(negated) { texts[negated] = branch[:text]&.call || condition_text(branch) }
         end
 
         # Built only when a record asks, since most branches a walk passes hold nothing it records.
@@ -151,8 +168,10 @@ module RailsAiContext
           node.predicate ? "when #{squish(node.predicate)} #{relation} #{texts.join(', ')}" : "#{keyword} #{texts.join(" or ")}"
         end
 
+        # Through one_line_source, so a comment inside a multi-line predicate is
+        # dropped before the fold instead of commenting out the rest of it.
         def squish(node)
-          filtered(node.slice.gsub(/\s+/, " "))
+          one_line_source(node)
         end
       end
     end

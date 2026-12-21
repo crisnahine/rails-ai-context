@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "bigdecimal"
 require "set"
 
 module RailsAiContext
@@ -8,7 +7,7 @@ module RailsAiContext
     # Tables for an app with no schema dump, replayed from migrations in the dump readers' shape.
     module MigrationReplay
       # mysql_order_assumed: the tables where remove_foreign_key took MySQL's key order, the server unknown, and MariaDB's differs.
-      # skipped: the file:line of each statement not replayed, which counts in helper_calls.
+      # skipped: the file:line of each statement not replayed (a helper call, `revert Other`, SQL built at run time), which counts in helper_calls.
       Counts = Struct.new(:unnamed, :unnamed_columns, :helper_calls, :failed_files, :mysql_order_assumed, :skipped)
       Result = Struct.new(:tables, :counts, :enum_types)
       Run = Struct.new(:pk_type, :adapter, :server, :rails_version, :root, :real_root, :db_dirs, :read, :helpers, :counts, :held, :enums, keyword_init: true)
@@ -73,11 +72,13 @@ module RailsAiContext
         end
       end
 
-      # Rails' own glob: versioned files at any depth, run in version order. With a root, a
-      # file whose real path leaves the app is not read, so every reader counts the same files.
+      # Rails' own glob: versioned files at any depth, run in version order. The version is a
+      # number, as MigrationContext#migrations sorts it, so 5_ runs before 300_ and both before
+      # a timestamp. With a root, a file whose real path leaves the app is not read, so every
+      # reader counts the same files.
       def migration_files(dirs, root: nil)
         files = Array(dirs).flat_map { |dir| PathResolver.glob(dir, "**/[0-9]*_*.rb") }
-          .sort_by { |path| [ File.basename(path), path ] }
+          .sort_by { |path| [ File.basename(path).to_i, File.basename(path), path ] }
         return files unless root
 
         real = real_root(root)
@@ -162,10 +163,11 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, [], label: "literal_requires")
       end
 
+      # Dir or ::Dir; a ConstantPathNode's slice keeps the leading "::".
       def dir_receiver?(node)
         receiver = node.receiver
         (receiver.is_a?(Prism::ConstantReadNode) && receiver.name == :Dir) ||
-          (node.name == :[] && receiver.is_a?(Prism::ConstantPathNode) && receiver.slice == "Dir")
+          (receiver.is_a?(Prism::ConstantPathNode) && receiver.slice == "::Dir")
       end
 
       # A path built only from literals, `__dir__` and Rails.root: a string,
@@ -210,13 +212,14 @@ module RailsAiContext
         })
 
         # A down body undoes the migration, so replaying it beside up cancels it out.
-        skipped = ast_data[:replay].select { |hit| hit[:kind] == :down }.map { |hit| hit[:range] } + helper_ranges
+        down = ast_data[:replay].select { |hit| hit[:kind] == :down }.map { |hit| hit[:range] }
+        skipped = down + helper_ranges
         reverts = ast_data[:replay].select { |hit| hit[:kind] == :revert }.map { |hit| hit[:range] }
         statements = ast_data[:replay].reject { |hit| %i[down revert].include?(hit[:kind]) }
         module_entries = Helpers.module_helper_entries(tree, run.root) + Helpers.app_constant_call_markers(tree, run.root)
         collected = (ast_data[:migration] + ast_data[:schema] + statements + module_entries)
           .reject { |r| skipped.any? { |range| range.cover?(r[:location]) } }
-        entries = invert_reverts(Helpers.follow_local_methods(tree, collected, run.helpers)
+        entries = invert_reverts(Helpers.follow_local_methods(tree, collected, run.helpers, down: down)
           .sort_by.with_index { |r, i| [ r[:location], r[:order] || 0, i ] }, reverts)
 
         inferred = inferred_table_name(content, path)

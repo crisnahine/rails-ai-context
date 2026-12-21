@@ -5,21 +5,15 @@ module RailsAiContext
     class GetFrontendStack < BaseTool
       tool_name "rails_get_frontend_stack"
       section_renderer!
-      description "Returns the app's frontend stack: framework, build tool, state management, TypeScript config, " \
-        "component directories, and package manager. " \
-        "Use when: scaffolding new frontend features, choosing libraries, or understanding the JS/TS build pipeline. " \
-        "Key params: detail (summary for one-liner, standard for stack overview, full for config detail)."
 
       input_schema(
         properties: {
-          detail: RailsAiContext::DetailLevel.schema("Level of detail: summary (one-liner), standard (stack overview + component counts), full (+ config details, path aliases, monorepo info)")
+          detail: RailsAiContext::DetailLevel.schema
         }
       )
 
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
-
       def self.call(detail: "standard", server_context: nil)
-        fetch_section(:frontend_frameworks, unusable_message:
+        fetch_section(:frontend_frameworks, subject: "Frontend framework introspection", unusable_message:
           "No frontend framework data available. Ensure the :frontend_frameworks introspector is enabled in your " \
           "rails_ai_context configuration.\n\n" \
           "Example:\n```ruby\nRailsAiContext.configure do |config|\n  config.introspectors += [ :frontend_frameworks ]\nend\n```") do |data|
@@ -71,12 +65,19 @@ module RailsAiContext
           api_only_note("a frontend") || "No frontend framework detected."
         end
 
+        # The Hotwire gems the app bundles and its Stimulus controllers, read
+        # once for the summary line and the standard view so the two agree.
+        def hotwire_stack
+          { turbo: Payload.gem?(cached_context, "turbo-rails"),
+            stimulus: Payload.gem?(cached_context, "stimulus-rails"),
+            importmap: Payload.gem?(cached_context, "importmap-rails"),
+            controllers: Payload.stimulus_controllers(cached_context) }
+        end
+
         def build_hotwire_summary
-          stimulus = Payload.section(cached_context, :stimulus)
-          notable = Payload.notable_gems(cached_context)
-          has_turbo = notable.any? { |g| g[:name] == "turbo-rails" }
-          has_stimulus = notable.any? { |g| g[:name] == "stimulus-rails" }
-          has_importmap = notable.any? { |g| g[:name] == "importmap-rails" }
+          stack = hotwire_stack
+          has_turbo = stack[:turbo]
+          has_stimulus = stack[:stimulus]
 
           return nil unless has_turbo || has_stimulus
 
@@ -85,12 +86,10 @@ module RailsAiContext
           parts << "Hotwire (Turbo)" if has_turbo && !has_stimulus
           parts << "Hotwire (Stimulus)" if !has_turbo && has_stimulus
 
-          parts << "with importmap-rails" if has_importmap
+          parts << "with importmap-rails" if stack[:importmap]
 
-          if stimulus
-            count = stimulus[:total_controllers] || stimulus[:controllers]&.size || 0
-            parts << count_phrase(count, "Stimulus controller") if count > 0
-          end
+          count = stack[:controllers].size
+          parts << count_phrase(count, "Stimulus controller") if count > 0
 
           parts.join(", ")
         end
@@ -208,23 +207,28 @@ module RailsAiContext
             end
           end
 
-          # Component directory breakdown
-          if data[:component_dirs].is_a?(Array) && data[:component_dirs].any?
+          # Component directory breakdown. The introspector puts it inside each
+          # frontend root as a hash of first-level subdirectory => count, with
+          # "." for files directly under the root.
+          dirs = component_dirs(data)
+          if dirs.any?
             lines << "" << "## Component Directories" << ""
-            data[:component_dirs].each do |dir|
-              lines << "- `#{dir[:path]}` - #{count_phrase(dir[:count], "component")}"
-            end
-          end
-
-          # Vite/build config plugins
-          if data[:build_config].is_a?(Hash) && data[:build_config][:plugins].is_a?(Array) && data[:build_config][:plugins].any?
-            lines << "" << "## Build Plugins" << ""
-            data[:build_config][:plugins].each do |plugin|
-              lines << "- #{plugin}"
+            dirs.each do |path, count|
+              lines << "- `#{path}` - #{count_phrase(count, "component")}"
             end
           end
 
           lines.join("\n")
+        end
+
+        def component_dirs(data)
+          Array(data[:frontend_roots]).flat_map do |root|
+            next [] unless root.is_a?(Hash) && root[:component_dirs].is_a?(Hash)
+
+            root[:component_dirs].map do |dir, count|
+              [ dir.to_s == "." ? root[:path] : File.join(root[:path].to_s, dir.to_s), count ]
+            end
+          end
         end
 
         # Gems that could not be read deny no asset pipeline.
@@ -244,9 +248,10 @@ module RailsAiContext
           "Sprockets" if Payload.gem?(cached_context, "sprockets-rails") || Payload.gem?(cached_context, "sprockets")
         end
 
+        # The label covers tailwindcss-rails itself: a gem the gems section
+        # lists is in the same Gemfile.lock css_framework reads.
         def css_framework
-          Introspectors::AssetPipelineIntrospector.css_framework_label(rails_app.root) ||
-            ("Tailwind CSS" if Payload.gem?(cached_context, "tailwindcss-rails"))
+          Introspectors::AssetPipelineIntrospector.css_framework_label(rails_app.root)
         end
 
         def asset_pipeline_lines
@@ -285,23 +290,17 @@ module RailsAiContext
         end
 
         def total_component_count(data)
-          if data[:frontend_roots].is_a?(Array)
-            data[:frontend_roots].sum { |r| r[:component_count] || 0 }
-          elsif data[:component_dirs].is_a?(Array)
-            data[:component_dirs].sum { |d| d[:count] || 0 }
-          else
-            0
-          end
+          return 0 unless data[:frontend_roots].is_a?(Array)
+
+          data[:frontend_roots].sum { |r| r[:component_count] || 0 }
         end
 
         # For Hotwire/importmap apps, pull Stimulus and Turbo data from context
         def enrich_with_hotwire(lines)
-          stimulus = Payload.section(cached_context, :stimulus)
           turbo = Payload.section(cached_context, :turbo)
-          notable = Payload.notable_gems(cached_context)
-          has_turbo = notable.any? { |g| g[:name] == "turbo-rails" }
-          has_stimulus = notable.any? { |g| g[:name] == "stimulus-rails" }
-          has_importmap = notable.any? { |g| g[:name] == "importmap-rails" }
+          stack = hotwire_stack
+          has_turbo = stack[:turbo]
+          has_stimulus = stack[:stimulus]
 
           return unless has_turbo || has_stimulus
 
@@ -310,19 +309,16 @@ module RailsAiContext
           lines << ""
           lines << "- **Turbo:** turbo-rails (Drive, Frames, Streams)" if has_turbo
           lines << "- **Stimulus:** stimulus-rails" if has_stimulus
-          lines << "- **Asset delivery:** importmap-rails (no JS bundler)" if has_importmap
+          lines << "- **Asset delivery:** importmap-rails (no JS bundler)" if stack[:importmap]
 
-          if stimulus
-            count = stimulus[:total_controllers] || stimulus[:controllers]&.size || 0
-            if count > 0
-              names = (stimulus[:controllers] || []).map { |c| c[:name] || c[:file]&.gsub("_controller.js", "") }.compact.sort
-              lines << "- **Stimulus controllers:** #{count} (#{names.first(8).join(', ')}#{count > 8 ? ', ...' : ''})"
-            end
+          count = stack[:controllers].size
+          if count > 0
+            names = stack[:controllers].map { |c| c[:name] || c[:file]&.gsub("_controller.js", "") }.compact.sort
+            lines << "- **Stimulus controllers:** #{count} (#{names.first(8).join(', ')}#{count > 8 ? ', ...' : ''})"
           end
 
           if turbo
-            # The broadcast_*_to calls as well as the model macros: bazaar's
-            # three explicit broadcasts went uncounted beside its one macro.
+            # The broadcast_*_to calls count beside the model macros.
             broadcasts = Array(turbo[:model_broadcasts]).size + Array(turbo[:explicit_broadcasts]).size
             frames = turbo[:turbo_frames]&.size || 0
             parts = []

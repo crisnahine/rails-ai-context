@@ -9,6 +9,7 @@ require "set"
 require "rbconfig"
 require_relative "child_server"
 require_relative "cli/refusal"
+require_relative "gem_lock"
 
 module RailsAiContext
   # One MCP server over stdio for a folder of apps (ADR-0012): each app's own serve answers its calls, as a child
@@ -68,10 +69,9 @@ module RailsAiContext
       mise = set.("MISE_CONFIG_DIR") || File.join(set.("XDG_CONFIG_HOME") || File.join(home, ".config"), "mise")
       globals = [ File.join(set.("RBENV_ROOT") || File.join(home, ".rbenv"), "version"), File.join(home, tool_versions),
                   *(set.("MISE_GLOBAL_CONFIG_FILE") || %w[config.toml mise.toml config.local.toml mise.local.toml].map { |name| File.join(mise, name) }) ]
-      Pathname(root).ascend.flat_map { |dir| (VERSION_FILES | [ tool_versions ]).map { |name| dir.join(name).to_s } } + globals
+      Pathname(root).ascend.flat_map { |dir| (GemLock.version_files(dir) | [ tool_versions ]).map { |name| dir.join(name).to_s } } + globals
     end
 
-    VERSION_FILES = %w[.ruby-version .tool-versions .mise.toml mise.toml].freeze
     PROBE_SECONDS = 5
     RUBIES_LOCK = Mutex.new
 
@@ -125,7 +125,7 @@ module RailsAiContext
     # The file in dir that names a Ruby, and what it names: mise's own files, then .tool-versions, then .ruby-version.
     # A mise file whose tools name no Ruby is passed over: mise takes each tool from the nearest file that names it.
     def self.ruby_named_in(dir)
-      { ".mise.toml" => :mise, "mise.toml" => :mise, ".tool-versions" => /^\s*ruby\s+(\S+)/, ".ruby-version" => /\A\s*(\S+)/ }.each do |name, how|
+      GemLock.mise_files(dir).to_h { |name| [ name, :mise ] }.merge(".tool-versions" => /^\s*ruby\s+(\S+)/, ".ruby-version" => /\A\s*(\S+)/).each do |name, how|
         file = dir.join(name)
         next unless file.file?
 
@@ -465,10 +465,7 @@ module RailsAiContext
       config = assumed(app).config
       return unless real == "rails_get_config" && config && assumed(app).tools["rails_get_config"] && assumed(app).settled
 
-      section = Tools::GetConfig.section_named(arguments["section"].nil? ? "app" : arguments["section"].to_s)
-      return if section.nil? || section.on?(config)
-
-      "#{section.off_message} The sections that are on: #{Tools::GetConfig.sections_on(config).map(&:name).join(", ")}."
+      Tools::GetConfig.off_refusal(arguments["section"]&.to_s, config)
     end
 
     def read(request)

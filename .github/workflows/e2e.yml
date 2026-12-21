@@ -4,8 +4,7 @@ name: E2E
 # (in-Gemfile, standalone, zero-config), exercises the install generator,
 # every CLI tool, the MCP stdio protocol, and the MCP HTTP protocol.
 #
-# Runs on push to main and on manual dispatch. Skipped on PRs (too slow
-# for the signal-to-noise ratio - unit + hardening specs cover PR surface).
+# Runs on push to main, on pull requests to main, and on manual dispatch.
 # Runs separately from ci.yml so the 30-min job doesn't fail-stop the
 # per-commit matrix.
 #

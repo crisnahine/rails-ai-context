@@ -83,6 +83,20 @@ RSpec.describe "rails-ai-context.gemspec" do
     expect(spec.files).to include(*links_from_package(File.expand_path("../../..", __dir__)))
   end
 
+  # AGENTS.md and CLAUDE.md stay out of the package, and so do the working files
+  # of an analysis run, so a packaged doc that cites them points at nothing.
+  # The planning checklist is in neither, so no packaged file names it.
+  it "cites no rule of an assistant file and no working file it leaves out" do
+    root = File.expand_path("../../..", __dir__)
+    spec.files.each do |file|
+      expect(File.binread(File.join(root, file))).not_to include("RAILS_NERVOUS_SYSTEM"), file
+    end
+    spec.files.grep(/\.md\z/).each do |doc|
+      text = File.read(File.join(root, doc))
+      expect(text).not_to match(/(?:CLAUDE|AGENTS)\.md (?:#\d|invariant)|documented in (?:CLAUDE|AGENTS)\.md|`\.results\//), doc
+    end
+  end
+
   # Each relative link or image of a packaged Markdown file, as a path from the
   # repository root. A packaged README is read where its images are not.
   def links_from_package(root)
@@ -94,10 +108,19 @@ RSpec.describe "rails-ai-context.gemspec" do
     end.uniq
   end
 
-  # Thor 1.0 and 1.1 raise NameError on require under Ruby 3.1 and later.
-  it "requires a thor that loads on every supported Ruby" do
+  # Thor 1.0 and 1.1 raise NameError on require under Ruby 3.1 and later; 1.5 adds the built-in `tree` command.
+  it "requires a thor that loads on every supported Ruby and has `tree`" do
     thor = spec.runtime_dependencies.find { |dep| dep.name == "thor" }
     expect(thor.requirement).not_to be_satisfied_by(Gem::Version.new("1.1.0"))
-    expect(thor.requirement).to be_satisfied_by(Gem::Version.new("1.2.0"))
+    expect(thor.requirement).not_to be_satisfied_by(Gem::Version.new("1.4.0"))
+    expect(thor.requirement).to be_satisfied_by(Gem::Version.new("1.5.0"))
+  end
+
+  # docs/ARCHITECTURE.md's Dependencies table once left out railties, the gem that sets the Rails range.
+  it "lists every runtime dependency in the architecture page's dependency table" do
+    doc = File.read(File.expand_path("../../../docs/ARCHITECTURE.md", __dir__))
+    spec.runtime_dependencies.each do |dep|
+      expect(doc).to include("| `#{dep.name}` |"), "docs/ARCHITECTURE.md's Dependencies table omits #{dep.name}"
+    end
   end
 end

@@ -50,9 +50,7 @@ RSpec.describe "E2E: the app a command reads", type: :e2e do
         chdir: app_file("app/views/posts")
       })
       client.start!
-      response = client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {},
-                                                 clientInfo: { name: "e2e-harness", version: "0.0.0" } })
-      client.notify("notifications/initialized")
+      response = client.initialize!
 
       expect(response.dig("result", "serverInfo", "name")).to eq("rails-ai-context")
       expect(client.call_tool("rails_get_schema").dig("result", "content", 0, "text")).to include("posts")

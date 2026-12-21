@@ -37,6 +37,17 @@ RSpec.describe "ai:serve rake tasks" do
 
       Rake::Task[task_name].invoke
     end
+
+    # The guard is real here: a prerequisite boots before it, and prints
+    # straight onto the stdio JSON-RPC stream.
+    it "keeps what the app prints while it boots off stdout in #{task_name}" do
+      Rake::Task[:environment].enhance { $stdout.puts "hello from an initializer" }
+      allow(RailsAiContext).to receive(:start_mcp_server)
+
+      expect { Rake::Task[task_name].invoke }
+        .to output(/hello from an initializer/).to_stderr
+        .and output("").to_stdout
+    end
   end
 
   it "aborts when the boot fails, without starting a server" do

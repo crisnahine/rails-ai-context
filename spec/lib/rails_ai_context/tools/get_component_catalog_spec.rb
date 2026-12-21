@@ -133,14 +133,14 @@ RSpec.describe RailsAiContext::Tools::GetComponentCatalog do
       end
 
       it "renders valid values for props with enums" do
-        response = described_class.call(component: "button", detail: "standard")
+        response = described_class.call(component: "button")
         text = response.content.first[:text]
         expect(text).to include("values: primary, secondary, ghost, destructive")
         expect(text).to include("values: sm, md, lg")
       end
 
       it "does not render values for props without enums" do
-        response = described_class.call(component: "button", detail: "standard")
+        response = described_class.call(component: "button")
         text = response.content.first[:text]
         icon_line = text.lines.find { |l| l.include?("`icon`") }
         expect(icon_line).not_to include("values:")
@@ -160,15 +160,39 @@ RSpec.describe RailsAiContext::Tools::GetComponentCatalog do
       expect(text).to include("not found")
     end
 
-    it "generates usage examples in full mode" do
-      response = described_class.call(component: "alert", detail: "full")
+    it "generates usage examples for one component" do
+      response = described_class.call(component: "alert")
       text = response.content.first[:text]
       expect(text).to include("Usage")
       expect(text).to include("render")
     end
 
+    # docs/RECIPES.md promised usage examples and sidecar assets from "standard", which only "full" gives.
+    it "gives what each catalog call in docs/RECIPES.md says it gives" do
+      recipes = File.read(File.expand_path("../../../../docs/RECIPES.md", __dir__))
+      calls = recipes.scan(/rails_get_component_catalog\(detail: "(\w+)"\)\n# \S+ (.+)/)
+      expect(calls).not_to be_empty
+
+      calls.each do |detail, promise|
+        text = described_class.call(detail: detail).content.first[:text]
+        expect(text).to include("**Usage:**") if promise.include?("usage")
+        expect(text).to include("**Sidecar assets:**") if promise.include?("sidecar")
+      end
+    end
+
+    # One component is always shown in full; the detail schema has to say so, or
+    # an agent asking for a summary of one component is told it gets names only.
+    it "says in the detail schema that one component is always shown in full" do
+      description = described_class.input_schema.to_h.dig(:properties, :detail, :description)
+      expect(description).to include("Ignored when a component is given")
+
+      text = described_class.call(component: "alert", detail: "summary").content.first[:text]
+      expect(text).to include("**Usage:**")
+      expect(text).to include("**Sidecar assets:**")
+    end
+
     it "sets one item of a renders_many slot with the singular setter, as view_component defines it" do
-      text = described_class.call(component: "card", detail: "full").content.first[:text]
+      text = described_class.call(component: "card").content.first[:text]
 
       expect(text).to include("<% c.with_badge do %>item<% end %>")
       expect(text).not_to include("c.with_badges do")
@@ -177,15 +201,25 @@ RSpec.describe RailsAiContext::Tools::GetComponentCatalog do
 
     it "sets a polymorphic slot through its per-type setters" do
       component_data[:components][1][:slots] = [ { name: "entries", type: :many, setters: %w[entry_image entry_text] } ]
-      text = described_class.call(component: "card", detail: "full").content.first[:text]
+      text = described_class.call(component: "card").content.first[:text]
 
       expect(text).to include("<% c.with_entry_image do %>item<% end %>\n  <% c.with_entry_text do %>item<% end %>")
       expect(text).not_to include("c.with_entry do")
     end
 
+    # A Phlex slot is a plain method taking a block: with_header is a ViewComponent
+    # setter, and calling it on a Phlex component raises NoMethodError.
+    it "calls a Phlex slot by its own method name" do
+      component_data[:components][1].merge!(type: :phlex, slots: [ { name: "header", type: :phlex_slot } ])
+      text = described_class.call(component: "card").content.first[:text]
+
+      expect(text).to include("<% c.header do %>content<% end %>")
+      expect(text).not_to include("c.with_header")
+    end
+
     context "no-props no-slots component" do
-      before do
-        data = {
+      let(:component_data) do
+        {
           components: [
             {
               name: "DividerComponent", type: :view_component,
@@ -196,11 +230,10 @@ RSpec.describe RailsAiContext::Tools::GetComponentCatalog do
           ],
           summary: { total: 1, view_component: 1, phlex: 0, with_slots: 0, with_previews: 0 }
         }
-        allow(described_class).to receive(:cached_context).and_return({ components: data })
       end
 
       it "generates inline render without block" do
-        response = described_class.call(component: "divider", detail: "full")
+        response = described_class.call(component: "divider")
         text = response.content.first[:text]
         expect(text).to include("<%= render DividerComponent.new %>")
         expect(text).not_to include("do %>")
@@ -208,8 +241,8 @@ RSpec.describe RailsAiContext::Tools::GetComponentCatalog do
     end
 
     context "props-only component (no slots)" do
-      before do
-        data = {
+      let(:component_data) do
+        {
           components: [
             {
               name: "BadgeComponent", type: :view_component,
@@ -221,14 +254,34 @@ RSpec.describe RailsAiContext::Tools::GetComponentCatalog do
           ],
           summary: { total: 1, view_component: 1, phlex: 0, with_slots: 0, with_previews: 0 }
         }
-        allow(described_class).to receive(:cached_context).and_return({ components: data })
       end
 
       it "generates render with args and block for optional content" do
-        response = described_class.call(component: "badge", detail: "full")
+        response = described_class.call(component: "badge")
         text = response.content.first[:text]
         expect(text).to include("render BadgeComponent.new(label: value, color: :gray)")
         expect(text).to include("do %>")
+      end
+    end
+
+    # `def initialize(user, size = :md, **html_options)` takes user and size by
+    # position; written as keywords the copied call raises ArgumentError.
+    context "component with positional params and a **rest" do
+      before do
+        component_data[:components] = [
+          { name: "UserComponent", type: :view_component, file: "app/components/user_component.rb",
+            props: [ { name: "user", positional: true }, { name: "size", positional: true, default: ":md" },
+                     { name: "theme", default: ":light" }, { name: "html_options", splat: true } ],
+            slots: [] }
+        ]
+      end
+
+      it "passes positional params by position and leaves the **rest out of the usage example" do
+        text = described_class.call(component: "user").content.first[:text]
+
+        expect(text).to include("render UserComponent.new(value, :md, theme: :light) do %>")
+        expect(text).to include("  - `user` (positional)")
+        expect(text).to include("  - `**html_options`")
       end
     end
 

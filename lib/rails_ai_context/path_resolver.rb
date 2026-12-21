@@ -110,7 +110,7 @@ module RailsAiContext
     end
 
     # app/* directories Rails generates for code that is not a model; the model dirs are dropped by path.
-    # ponytail: skipped by name, so an app/<dir> of one of these names that does hold models is missed;
+    # shortcut: skipped by name, so an app/<dir> of one of these names that does hold models is missed;
     # read config.autoload_paths per dir if that bites.
     NON_MODEL_APP_DIRS = %w[
       assets javascript views controllers helpers mailers mailboxes jobs channels
@@ -126,8 +126,9 @@ module RailsAiContext
                 .uniq { |dir| root_key(dir) }
     end
 
-    # Only path gems inside the repo (`path "../gems" do` locks as `remote: gems`);
-    # one outside is an installed gem as far as the app's source goes.
+    # Only path gems inside the app root (`path "gems" do` locks as `remote: gems`), or for a
+    # test/dummy inside the engine's repo; one outside, `path "../gems"` locked as `remote: ../gems`
+    # among them, is an installed gem as far as the app's source goes.
     def path_gem_libs(root)
       key = File.expand_path(root.to_s)
       PATH_GEM_LIBS.compute_if_absent(key) { read_path_gem_libs(key) }
@@ -199,12 +200,12 @@ module RailsAiContext
     NONE_DECLARED = { autoload: [].freeze, pending: [].freeze, unwatched: [].freeze, leading: [].freeze, ignored: [].freeze, views: [].freeze }.freeze
 
     # railties' `_all_autoload_paths`: config.all_autoload_paths, then config.all_eager_load_paths, whose own paths
-    # come before paths.eager_load (app/*) from 7.1 on. In 7.0 config.autoload_paths and config.eager_load_paths start
-    # as the paths.add roots of their kind at their first read and are appended to, so those roots come first.
+    # come before paths.eager_load (app/*) from 7.1.2 on. Before it config.autoload_paths and config.eager_load_paths
+    # start as the paths.add roots of their kind at their first read and are appended to, so those roots come first.
     AUTOLOAD_ORDER = %i[autoload paths_autoload eager app paths_eager once paths_once].freeze
-    AUTOLOAD_ORDER_7_0 = %i[paths_autoload autoload app paths_eager eager paths_once once].freeze
-    # The config list each paths.add kind is copied into at its first read in 7.0; a root added after that is in neither.
-    COPIED_7_0 = { paths_autoload: :autoload, paths_eager: :eager, paths_once: :once }.freeze
+    AUTOLOAD_ORDER_COPIED = %i[paths_autoload autoload app paths_eager eager paths_once once].freeze
+    # The config list each paths.add kind is copied into at its first read before 7.1.2; a root added after that is in neither.
+    COPIED_AT_FIRST_READ = { paths_autoload: :autoload, paths_eager: :eager, paths_once: :once }.freeze
 
     # Never a root, whatever the app declares.
     NEVER_ROOTS = %w[vendor/bundle node_modules tmp log].freeze
@@ -224,9 +225,9 @@ module RailsAiContext
       )
       real_root = File.realpath(root)
       inside = ->(relative) { contained_dir?(File.join(root, relative), real_root) }
-      rails_7_0 = rails_7_0?(root)
-      order = rails_7_0 ? AUTOLOAD_ORDER_7_0 : AUTOLOAD_ORDER
-      added = settled(expand_globs(root, found[:autoload]), rails_7_0)
+      copied = copies_paths_add?(root)
+      order = copied ? AUTOLOAD_ORDER_COPIED : AUTOLOAD_ORDER
+      added = settled(expand_globs(root, found[:autoload]), copied)
       ranked = added.each_with_index.sort_by { |(_, list), index| [ order.index(list), index ] }.map(&:first).uniq(&:first)
       kinds = ranked.to_h { |relative, _| [ relative, root_kind(root, relative, excluded) ] }.reject { |_, kind| kind == :drop }
       autoload = kinds.keys
@@ -252,30 +253,30 @@ module RailsAiContext
     end
     private_class_method :expand_globs
 
-    # The roots the file leaves in each list, in the order written. An assignment replaces its list, and in 7.0 also
-    # the paths.add roots copied into it; a list read first (appended to, assigned) takes no later paths.add in 7.0.
-    def settled(added, rails_7_0)
+    # The roots the file leaves in each list, in the order written. An assignment replaces its list, and when copied
+    # also the paths.add roots copied into it; a list read first (appended to, assigned) then takes no later paths.add.
+    def settled(added, copied)
       read = {}
       added.each_with_object([]) do |(path, list), kept|
         if path == :reset
-          kept.reject! { |_, kind| kind == list || (rails_7_0 && COPIED_7_0[kind] == list) }
+          kept.reject! { |_, kind| kind == list || (copied && COPIED_AT_FIRST_READ[kind] == list) }
           read[list] = true
         else
-          read[list] = true if rails_7_0 && COPIED_7_0.value?(list)
-          kept << [ path, list ] unless rails_7_0 && read[COPIED_7_0[list]]
+          read[list] = true if copied && COPIED_AT_FIRST_READ.value?(list)
+          kept << [ path, list ] unless copied && read[COPIED_AT_FIRST_READ[list]]
         end
       end
     end
     private_class_method :settled
 
-    # An app with no lockfile to read is taken as a current one.
-    def rails_7_0?(root)
-      version = GemLock.for(root).rails_version
-      !version.nil? && Gem::Version.new(version) < Gem::Version.new("7.1")
+    # Whether the app's railties copies the paths.add roots into the config lists, as it did before 7.1.2. An app
+    # with no lockfile to read is taken as a current one.
+    def copies_paths_add?(root)
+      !Introspectors::RailsVersion.at_least?(GemLock.for(root).rails_version, "7.1.2")
     rescue ArgumentError
       false
     end
-    private_class_method :rails_7_0?
+    private_class_method :copies_paths_add?
 
     # :drop for a root outside the app, one of NEVER_ROOTS, or one under BUNDLED; :unwatched for one under UNWATCHED
     # or excluded itself or through a parent; else :watch.
@@ -755,14 +756,23 @@ module RailsAiContext
     private_class_method :ruby_root?
 
     # In-repo gems, engines and plugins that carry config/locales, app/ or not:
-    # a plugin may load its locales without one.
+    # a plugin may load its locales without one. Like discover_code_roots it
+    # never goes through a directory link, which Dir.glob follows: a link would
+    # count a folder twice, or one from outside the repository.
     def locale_roots(root)
       root = File.expand_path(root.to_s)
       depths = (1..MAX_ROOT_DEPTH).map { |depth| Array.new(depth, "*").join("/") }.join(",")
       glob(root, "{#{depths}}/config/locales").map { |dir| File.dirname(dir, 2) }
         .reject { |dir| dir.delete_prefix("#{root}/").split("/").intersect?(SKIP_DIRS) }
+        .reject { |dir| through_link?(root, dir) }
         .select { |dir| ruby_root?(dir) }.sort
     end
+
+    def through_link?(root, dir)
+      segments = dir.delete_prefix("#{root}/").split("/")
+      (1..segments.size).any? { |depth| File.symlink?(File.join(root, *segments.first(depth))) }
+    end
+    private_class_method :through_link?
 
     # A directory's entries, or none for one that cannot be read.
     def children(dir)

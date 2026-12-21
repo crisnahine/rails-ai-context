@@ -64,13 +64,12 @@ module RailsAiContext
       # could not attribute carries `provenance` instead, and merging only
       # `from` dropped that on the tier the label exists for.
       attribution_of = parent.to_h { |f| [ entry_key(f), f.slice(:from, :from_concern, :provenance) ] }
-      declared_on = attribution_of
       declared_names = declared.map { |f| entry_key(f) }.to_set
 
       # A filter this body declares is its own, whatever an ancestor declares
       # as well. The runtime tier's list also carries names it only inherits,
       # and those are the ones that move: they carry no `declared` mark.
-      inherited_here = ->(f) { declared_on.key?(entry_key(f)) && !f[:declared] }
+      inherited_here = ->(f) { attribution_of.key?(entry_key(f)) && !f[:declared] }
       own = mark_conditional_skips(applicable.reject(&inherited_here), conditions, action)
       # The runtime tier's list is the whole chain: once the body, every ancestor and every module
       # they mix in were read, a name none of them declares was installed from outside it (a gem's on_load).
@@ -233,10 +232,11 @@ module RailsAiContext
     # declarations only, so the walk is what completes it. Each class's skips
     # join the set as the walk reaches it, so a filter an intermediate ancestor
     # skipped never reaches the child. An ancestor the payload does not carry
-    # ends it: reconstructing a path from a class name breaks on every app
-    # inflection. A bare superclass is resolved against the enclosing namespace
-    # first, the way Ruby does.
-    def parent_filters(ctx, parent_class, action, skipped, root:, within: nil, offsets: Hash.new(0))
+    # is read from the file the app has for it, found the way Zeitwerk names
+    # it, or the walk resumes at the base a gem's setting names (Devise,
+    # Doorkeeper); with neither, it ends there. A bare superclass is resolved
+    # against the enclosing namespace first, the way Ruby does.
+    def parent_filters(ctx, parent_class, action, skipped, root:, within:, offsets:)
       controllers = Payload.controllers(ctx)
       seen = Set.new
       found = {}
@@ -308,8 +308,7 @@ module RailsAiContext
     # The closest ancestor carrying a filter keeps its constraints, but a
     # booted ancestor carries names it only inherits, so `from:` moves on to
     # the first ancestor whose own body declared it.
-    def record_attribution(found, attributed, filter, ancestor, positions = {}, depth = 0,
-                           evidence = {}, body_known = false)
+    def record_attribution(found, attributed, filter, ancestor, positions, depth, evidence, body_known)
       key = entry_key(filter)
       if found.key?(key)
         if filter[:declared] && !attributed.include?(key)
@@ -329,7 +328,7 @@ module RailsAiContext
     # a gem's `on_load :action_controller` block, the framework, a concern -
     # and crediting it to the nearest app class sent an agent to a file that
     # never mentions it.
-    def run_order(found, attributed, positions, evidence = {})
+    def run_order(found, attributed, positions, evidence)
       found.keys
         .each_with_index
         .sort_by { |key, index| [ -positions.fetch(key, 0), index ] }
@@ -511,8 +510,7 @@ module RailsAiContext
     end
 
     private_class_method :default_root, :split, :applies?, :parent_filters, :skip_source_records, :carried_source,
-                         :entry_key,
-
+                         :entry_key, :run_order,
                          :skip_records, :base_filters, :skip_flag_records, :redeclared_names, :last_records, :own_skips,
                          :record_attribution, :conditional?, :partial?, :absolute_names, :conditions_by_name,
                          :merge_conditions, :mark_conditional_skips, :skip_tail, :action_names, :condition_text,

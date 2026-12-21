@@ -82,7 +82,7 @@ module RailsAiContext
           next unless relative.split("/")[0..-2].include?("concerns") || source&.include?("ActiveSupport::Concern")
           next unless Introspectors::ServiceClasses.concern?(relative, source)
 
-          Outside.new(path, dir, root_type(dir))
+          Outside.new(path, dir, root_type(dir, root))
         end
       end
     rescue StandardError => e
@@ -97,23 +97,38 @@ module RailsAiContext
 
     # `app/services` holds service concerns; a declared root such as lib is
     # named for itself.
-    def root_type(dir)
-      segment = dir[%r{/app/([^/]+)/?\z}, 1]
+    def root_type(dir, root = nil)
+      segment = under_root(dir, root)[%r{(?:\A|/)app/([^/]+)/?\z}, 1]
       segment ? segment.singularize : File.basename(dir)
     end
     private_class_method :root_type
+
+    # The path below the app root, so the root's own name (Docker's /app) is never
+    # read as its app/ folder; a path outside the root, or no root, as given.
+    def under_root(dir, root)
+      dir = dir.to_s
+      return dir if root.nil?
+
+      [ root.to_s, File.expand_path(root.to_s) ].each do |base|
+        prefix = "#{base.chomp("/")}/"
+        return dir.delete_prefix(prefix) if dir.start_with?(prefix)
+      end
+      dir
+    end
+    private_class_method :under_root
 
     # The one list the concern listing's headings and its `type:` filter both read,
     # so neither names a value the other refuses.
     def types(root)
       holding = resolve(root).select { |dir| files(dir, root).any? }
-      (holding.map { |dir| type_for(dir) } + outside(root).map(&:type)).uniq.sort
+      (holding.map { |dir| type_for(dir, root) } + outside(root).map(&:type)).uniq.sort
     end
 
     # The owner segment names the type: `app/mailers/concerns` holds mailer
-    # concerns. Singular so a filter reads `type: "mailer"`.
-    def type_for(dir)
-      segment = dir[%r{/app/([^/]+)/concerns/?\z}, 1]
+    # concerns. Singular so a filter reads `type: "mailer"`. Read below `root`
+    # when given, so the same folder gets one type wherever the app sits.
+    def type_for(dir, root = nil)
+      segment = under_root(dir, root)[%r{(?:\A|/)app/([^/]+)/concerns/?\z}, 1]
       # An app root named app (Docker's /app) puts app/concerns at app/app/concerns.
       segment && segment != "app" ? segment.singularize : "other"
     end
@@ -776,7 +791,7 @@ module RailsAiContext
       dirs ||= resolve(root)
       return dirs unless prefer
 
-      dirs.partition { |dir| type_for(dir) == prefer }.flatten
+      dirs.partition { |dir| type_for(dir, root) == prefer }.flatten
     end
 
     # The nesting a reference is written in, for a caller holding only the including constant's name: its body's.

@@ -4,7 +4,7 @@ require "spec_helper"
 
 RSpec.describe RailsAiContext::ActionOutcome do
   def outcome(body, helpers = "", format: :html, verb: "get")
-    tree = Prism.parse("class C\n  def act\n#{body}\n  end\n#{helpers}\nend\n").value
+    tree = RailsAiContext::AstCache.parse_string("class C\n  def act\n#{body}\n  end\n#{helpers}\nend\n").value
     defs = RailsAiContext::Introspectors::AstWalk.each(tree).grep(Prism::DefNode).to_h { |node| [ node.name, node ] }
     described_class.of(defs[:act], defs, format: format, verb: verb)
   end
@@ -28,6 +28,12 @@ RSpec.describe RailsAiContext::ActionOutcome do
 
   it "reads branches that all redirect as a redirect" do
     expect(outcome("if @a\n  redirect_to a_path\nelse\n  redirect_to b_path\nend")).to eq(kind: :redirect)
+  end
+
+  it "names no media type when branches that render alike set different ones" do
+    expect(outcome("if params[:csv]\n  render plain: d, content_type: \"text/csv\"\nelse\n  render plain: d\nend")).to eq(kind: :plain)
+    expect(outcome("if v\n  render json: x, content_type: \"application/vnd.api+json\"\nelse\n  render json: x\nend")).to eq(kind: :json)
+    expect(outcome("if v\n  render json: x\nelse\n  render json: y\nend")).to eq(kind: :json, content_type: "application/json")
   end
 
   it "reads branches that answer differently as conditional" do
@@ -71,10 +77,31 @@ RSpec.describe RailsAiContext::ActionOutcome do
       .to eq(kind: :redirect, target: "posts_path", assumed_valid: true)
   end
 
+  it "says it assumed a save when only one branch of a condition saves" do
+    body = "if params[:draft].blank?\n  if @post.save\n    redirect_to @post\n  else\n    render :new, status: :unprocessable_entity\n  end\n" \
+           "else\n  redirect_to posts_path\nend"
+    expect(outcome(body)).to eq(kind: :redirect, assumed_valid: true)
+  end
+
   it "reads the respond_to block for the format the test requests" do
     body = "respond_to do |format|\n  format.html { redirect_to posts_path }\n  format.json { head :no_content }\nend"
     expect(outcome(body)).to eq(kind: :redirect, target: "posts_path")
     expect(outcome(body, format: :json)).to eq(kind: :head, status: :no_content)
+  end
+
+  it "reads the respond_to block for the requested format when the block names its parameter f" do
+    body = "respond_to do |f|\n  f.html { redirect_to posts_path }\n  f.json { head :no_content }\nend"
+    expect(outcome(body)).to eq(kind: :redirect, target: "posts_path")
+    expect(outcome(body, format: :json)).to eq(kind: :head, status: :no_content)
+    expect(outcome("respond_to do |f|\n  format.html { redirect_to posts_path }\nend")).to eq(kind: :conditional)
+  end
+
+  it "reads the respond_to block for the requested format when the block names its parameter _1 or it" do
+    %w[_1 it].each do |name|
+      body = "respond_to do\n  #{name}.html { redirect_to posts_path }\n  #{name}.json { head :no_content }\nend"
+      expect(outcome(body)).to eq(kind: :redirect, target: "posts_path")
+      expect(outcome(body, format: :json)).to eq(kind: :head, status: :no_content)
+    end
   end
 
   it "reads a redirect's literal status" do

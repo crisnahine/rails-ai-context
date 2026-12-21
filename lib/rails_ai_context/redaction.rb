@@ -93,8 +93,10 @@ module RailsAiContext
 
     # A value actually shaped like a credential: a long hex blob or a vendor
     # prefix. For callers reading a bare value with no key beside it to match
-    # on.
-    CREDENTIAL_SHAPE = /[a-f0-9]{16,}|sk_|pk_/i
+    # on. A prefix starts a word, so `task_queue` and `disk_mirror` are no key.
+    # A hex blob has a letter in it: a run of digits alone is a number (a
+    # timestamp, an id), as a run of letters and digits needs both.
+    CREDENTIAL_SHAPE = /(?=\d*[a-f])[a-f0-9]{16,}|(?<![A-Za-z0-9])[sp]k_/i
 
     ANSI_ESCAPE = /\e\[[0-9;]*[mGKHF]/
     # An address in any script (jürgen@example.com, anna@münchen.de). It starts
@@ -606,7 +608,7 @@ module RailsAiContext
       # one literal shows under each, so a secret's name among them filters it for all.
       def redact_default(names, value:, source:)
         names = Array(names)
-        judged = names.find { |name| secret_name?(name) } || names.first
+        judged = names.find { |name| secret_holder?(name) } || names.first
         redact_assignment(judged, value: value, source: source)[:source]
       end
 
@@ -1554,7 +1556,7 @@ module RailsAiContext
       # credential is written with: a UUID's dashes, base64's `+`, `/` and `=`. A word or a
       # placeholder has no digits to count.
       def scheme_credential?(value)
-        return true if CREDENTIAL_TOKENS.any? { |pattern| value.match?(pattern) } || jwt?(value)
+        return true if known_token?(value)
         return false if placeholder?(value)
 
         alnum = value.delete("^A-Za-z0-9")
@@ -1590,11 +1592,16 @@ module RailsAiContext
       # credential whatever the setting is called.
       def secret_assignment?(name, value)
         return true if value.is_a?(String) && credential_shaped?(value)
-        return false unless secret_name?(name)
+        return false unless secret_holder?(name)
 
         !policy_value?(value)
       end
 
+      # A setting whose name says where a secret is served or kept: `token_url`,
+      # `client_secret_path`, `tokenEndpoint`. Only these are excused from the
+      # descriptor list, since a config value under `secret_id` or `token_id` is
+      # often the credential itself (a Vault AppRole secret_id, a Consul SecretID).
+      LOCATION_DESCRIPTOR = /_(?:url|uri|endpoint|path|dir|directory)\z/i
       SECRETS_PARENT = /(?:\A|_)(?:#{SECRET_WORD}|key)s?\z/i
 
       # A name secrets go by, one that ends in a secret's word (`api_keys`, `stripe_credentials`): the values of a
@@ -1609,6 +1616,12 @@ module RailsAiContext
         !name.nil? && secrets_parent?(name) && (child.nil? || !(YAML_LABELS.include?(child) || descriptor_name?("_#{child}")))
       end
 
+      # A secret's name that holds the secret, so its config value is filtered.
+      def secret_holder?(name)
+        leaf = Array(name).join(".").split(".").last.to_s
+        secret_name?(name) && !leaf.gsub(/([a-z\d])([A-Z])/, '\1_\2').match?(LOCATION_DESCRIPTOR)
+      end
+
       def pem_inline?(text)
         marker = text.match(PEM_BEGIN)
         marker ? text.match?(PEM_INLINE_BODY, marker.end(0)) : false
@@ -1616,9 +1629,14 @@ module RailsAiContext
 
       # By format only: a long random literal is as often an id as a key.
       def credential?(inner)
-        return false if placeholder?(inner)
+        return true if known_token?(inner)
 
-        pem_inline?(inner) || CREDENTIAL_TOKENS.any? { |pattern| inner.match?(pattern) } || jwt?(inner)
+        !placeholder?(inner) && pem_inline?(inner)
+      end
+
+      # A known token format or a JWT is a credential whatever stands beside it, a placeholder too.
+      def known_token?(value)
+        CREDENTIAL_TOKENS.any? { |pattern| value.match?(pattern) } || jwt?(value)
       end
 
       PLACEHOLDER = /\#\{|<%|\$\{|%\{|\{\w+\}|\A<[^<>]*>\z|\A(?:[xX]{3,}|\*{3,})\z|
@@ -1687,7 +1705,7 @@ module RailsAiContext
       end
 
       # Letter-only words, one a secret word, spell a name (`user_api_key`).
-      # ponytail: `super-secret-password` reads as a name; score entropy per word if that leaks.
+      # shortcut: `super-secret-password` reads as a name; score entropy per word if that leaks.
       def names_a_secret?(value)
         return false if value.match?(/\d/) || !value.match?(/\A_?[A-Za-z]+(?:[_.-][A-Za-z]+)*\z/)
 
@@ -1724,7 +1742,7 @@ module RailsAiContext
       # A 16+ character run mixing letters and digits, or a known token format; a cache or i18n
       # key (`views/posts/1`, `users.index.title`), a path or a header name has no such run.
       def key_credential?(value)
-        return true if CREDENTIAL_TOKENS.any? { |pattern| value.match?(pattern) } || jwt?(value)
+        return true if known_token?(value)
         return false if placeholder?(value) || !value.ascii_only? || value.match?(/\s/)
         return false unless NOT_A_SECRET.none? { |shape| value.match?(shape) }
         return false if object_path?(value)
@@ -1769,7 +1787,7 @@ module RailsAiContext
         # signal left.
         when String then secret || credential_shaped?(value) ? filtered_like(value) : call(value)
         when Array  then value.map { |element| walk(element, secret) }
-        when Hash   then value.to_h { |key, inner| [ key, walk(inner, secret || secret_name?(key)) ] }
+        when Hash   then value.to_h { |key, inner| [ key, walk(inner, secret || secret_holder?(key)) ] }
         else secret && !policy_value?(value) ? FILTERED : value
         end
       end
@@ -2355,9 +2373,11 @@ module RailsAiContext
         %(["#{match[1]}", "#{FILTERED}"])
       end
 
-      # The setting name at the head of a matched assignment.
+      # The setting name at the head of a matched assignment. A config value under `secret_id` or
+      # `token_file` is often the credential, so only the config descriptors and locations excuse it.
       def descriptor?(match)
-        match[/\A\w+/].to_s.match?(DESCRIPTOR_SUFFIX)
+        snake = match[/\A\w+/].to_s.gsub(/([a-z\d])([A-Z])/, '\1_\2')
+        snake.match?(DESCRIPTOR_SUFFIX) || snake.match?(LOCATION_DESCRIPTOR)
       end
     end
   end

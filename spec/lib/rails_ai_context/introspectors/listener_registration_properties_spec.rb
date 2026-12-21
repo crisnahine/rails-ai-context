@@ -48,6 +48,7 @@ RSpec.describe "Listener registration properties" do
             @state = 1
             mixin = Module.new { }
             scope.where(id: 1).order(:id)
+            ProbeMailer.with(state: @state).notice.deliver_later
             config.autoload_paths += %w[lib_static]
             config.log_tags ||= [ :request_id ]
             config.force_ssl &&= false
@@ -89,12 +90,29 @@ RSpec.describe "Listener registration properties" do
     }
   end
 
+  # What a listener that takes the names it matches is built to look for, all
+  # of it in the probe source. Built bare, such a listener matches nothing and
+  # returns before its extraction runs, so the properties below pass without
+  # ever running it.
+  def match_arguments(klass)
+    case klass.name.split("::").last
+    when "GenericMacroListener", "ConditionalMacroListener", "FilterMacroListener"
+      [ [ :macro, :class_methods ], { block_source: [ :class_methods ] } ]
+    when "ChainedCallListener" then [ [ :where, :order ], {} ]
+    when "MethodCallListener" then [ [], { names: [ :where, :macro ] } ]
+    when "DeliveryCallListener" then [ [], { names: [ :deliver_later ] } ]
+    when "ConstantReferenceListener" then [ [], { names: [ :Base ] } ]
+    when "PolicyBlockListener" then [ [], { names: [ :class_methods ] } ]
+    end
+  end
+
   # Every listener, built. A class needing constructor arguments is reported
   # rather than skipped - a silent skip is how a listener stops being covered.
   def listeners
     @listeners ||= listener_classes.map { |klass|
       [ klass, begin
-        klass.new
+        args, options = match_arguments(klass) || [ [], {} ]
+        klass.new(*args, **options)
       rescue StandardError => e
         e
       end ]
@@ -148,7 +166,7 @@ RSpec.describe "Listener registration properties" do
     seen
   end
 
-  it "builds every listener with no arguments" do
+  it "builds every listener" do
     broken = listeners.select { |_, listener| listener.is_a?(StandardError) }
       .map { |klass, error| "#{klass}: #{error.class}: #{error.message}" }
 
@@ -207,6 +225,18 @@ RSpec.describe "Listener registration properties" do
 
     expect(raised).to be_empty,
       "#{raised.size} handler(s) raised on ordinary Ruby:\n#{raised.join("\n")}"
+  end
+
+  # A listener built to match the probe that records nothing from it was
+  # never run past its name check, whatever the properties above say.
+  it "records from the probe with every listener built to match it" do
+    idle = listeners.reject { |_, l| l.is_a?(StandardError) }
+      .select { |klass, _| match_arguments(klass) }
+      .select { |_, listener| probe(listener) && listener.results.empty? }
+      .map { |klass, _| klass.to_s }
+
+    expect(idle).to be_empty,
+      "#{idle.size} listener(s) recorded nothing from the probe, so its extraction never ran: #{idle.join(', ')}"
   end
 
   it "registers at least one event for every listener" do

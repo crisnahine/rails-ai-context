@@ -3,9 +3,12 @@
 require "spec_helper"
 
 RSpec.describe RailsAiContext::Introspectors::Listeners::AutoloadPathsListener do
+  def walk(source)
+    RailsAiContext::Introspectors::SourceIntrospector.walk_source(source, { paths: described_class })[:paths]
+  end
+
   def paths_in(source)
-    RailsAiContext::Introspectors::SourceIntrospector
-      .walk_source(source, { paths: described_class })[:paths].map(&:first)
+    walk(source).map(&:first)
   end
 
   it "names the list railties keeps each root in, which orders it among the app's roots" do
@@ -18,7 +21,7 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::AutoloadPathsListener d
       config.paths.add "app/middleware", eager_load: true
     RUBY
 
-    expect(RailsAiContext::Introspectors::SourceIntrospector.walk_source(source, { paths: described_class })[:paths]).to eq(
+    expect(walk(source)).to eq(
       [ [ "lib_static", :autoload ], [ "extras", :eager ], [ "once_here", :once ], [ "lib", :autoload ],
         [ "lib/base", :paths_autoload ], [ "app/middleware", :paths_eager ] ]
     )
@@ -27,24 +30,19 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::AutoloadPathsListener d
   it "marks an assignment as replacing its list, and names the autoload_once root paths.add makes" do
     source = "config.autoload_paths = %W(\#{config.root}/lib_static)\nconfig.paths.add \"once\", autoload_once: true\n"
 
-    expect(RailsAiContext::Introspectors::SourceIntrospector.walk_source(source, { paths: described_class })[:paths])
-      .to eq([ [ :reset, :autoload ], [ "lib_static", :autoload ], [ "once", :paths_once ] ])
+    expect(walk(source)).to eq([ [ :reset, :autoload ], [ "lib_static", :autoload ], [ "once", :paths_once ] ])
   end
 
   it "resets a list only for a literal list, and reads a self-referencing sum as an append" do
-    walk = lambda do |source|
-      RailsAiContext::Introspectors::SourceIntrospector.walk_source(source, { paths: described_class })[:paths]
-    end
-
-    expect(walk.call("config.autoload_paths = config.autoload_paths + %w[b]")).to eq([ [ "b", :autoload ] ])
-    expect(walk.call("config.autoload_paths = [*config.autoload_paths, 'b']")).to eq([ [ "b", :autoload ] ])
-    expect(walk.call("config.autoload_paths = (config.autoload_paths | %w[b]).uniq")).to eq([ [ "b", :autoload ] ])
-    expect(walk.call("config.autoload_paths = %w[b] + config.autoload_paths")).to eq([ [ "b", :autoload ] ])
-    expect(walk.call("config.autoload_paths = %w[a] + %w[b]")).to eq([ [ :reset, :autoload ], [ "a", :autoload ], [ "b", :autoload ] ])
-    expect(walk.call("config.autoload_paths = Dir['x/*']")).to eq([ [ :reset, :autoload ], [ "x/*", :autoload, :glob ] ])
-    expect(walk.call("config.autoload_paths = [*other, 'b']")).to eq([])
-    expect(walk.call("x = %w[b]\nconfig.autoload_paths = x")).to eq([])
-    expect(walk.call("config.autoload_paths = %w[b]")).to eq([ [ :reset, :autoload ], [ "b", :autoload ] ])
+    expect(walk("config.autoload_paths = config.autoload_paths + %w[b]")).to eq([ [ "b", :autoload ] ])
+    expect(walk("config.autoload_paths = [*config.autoload_paths, 'b']")).to eq([ [ "b", :autoload ] ])
+    expect(walk("config.autoload_paths = (config.autoload_paths | %w[b]).uniq")).to eq([ [ "b", :autoload ] ])
+    expect(walk("config.autoload_paths = %w[b] + config.autoload_paths")).to eq([ [ "b", :autoload ] ])
+    expect(walk("config.autoload_paths = %w[a] + %w[b]")).to eq([ [ :reset, :autoload ], [ "a", :autoload ], [ "b", :autoload ] ])
+    expect(walk("config.autoload_paths = Dir['x/*']")).to eq([ [ :reset, :autoload ], [ "x/*", :autoload, :glob ] ])
+    expect(walk("config.autoload_paths = [*other, 'b']")).to eq([])
+    expect(walk("x = %w[b]\nconfig.autoload_paths = x")).to eq([])
+    expect(walk("config.autoload_paths = %w[b]")).to eq([ [ :reset, :autoload ], [ "b", :autoload ] ])
   end
 
   it "reads every literal form an app adds a root with" do
@@ -93,16 +91,21 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::AutoloadPathsListener d
   end
 
   it "reads a literal Dir glob as a pattern to expand, and no other Dir call" do
-    walk = lambda do |line|
-      RailsAiContext::Introspectors::SourceIntrospector.walk_source(line, { paths: described_class })[:paths]
-    end
+    expect(walk('config.autoload_paths += Dir["#{config.root}/app/models/**/"]')).to eq([ [ "app/models/**/", :autoload, :glob ] ])
+    expect(walk("config.autoload_paths += Dir.glob(Rails.root.join('app', 'models', '{**}'))")).to eq([ [ "app/models/{**}", :autoload, :glob ] ])
+    expect(walk("config.eager_load_paths += Dir['lib/*/']")).to eq([ [ "lib/*/", :eager, :glob ] ])
+    expect(walk("config.eager_load_paths += ::Dir['lib/*/']")).to eq([ [ "lib/*/", :eager, :glob ] ])
+    expect(walk("config.autoload_paths += Dir['/etc/*']")).to eq([])
+    expect(walk("config.autoload_paths += Dir.glob('x/*', base: dir)")).to eq([])
+    expect(walk("config.autoload_paths += Dir['x/*'].reject { |p| p.end_with?('y') }")).to eq([])
+  end
 
-    expect(walk.call('config.autoload_paths += Dir["#{config.root}/app/models/**/"]')).to eq([ [ "app/models/**/", :autoload, :glob ] ])
-    expect(walk.call("config.autoload_paths += Dir.glob(Rails.root.join('app', 'models', '{**}'))")).to eq([ [ "app/models/{**}", :autoload, :glob ] ])
-    expect(walk.call("config.eager_load_paths += Dir['lib/*/']")).to eq([ [ "lib/*/", :eager, :glob ] ])
-    expect(walk.call("config.autoload_paths += Dir['/etc/*']")).to eq([])
-    expect(walk.call("config.autoload_paths += Dir.glob('x/*', base: dir)")).to eq([])
-    expect(walk.call("config.autoload_paths += Dir['x/*'].reject { |p| p.end_with?('y') }")).to eq([])
+  it "reads a literal Dir glob sorted, de-duplicated or mapped to strings as the same glob" do
+    expect(walk("config.autoload_paths += Dir['x/*/'].sort")).to eq([ [ "x/*/", :autoload, :glob ] ])
+    expect(walk("config.eager_load_paths += Dir['y/*/'].map(&:to_s).uniq")).to eq([ [ "y/*/", :eager, :glob ] ])
+    expect(walk("config.autoload_paths = Dir['z/*'].sort")).to eq([ [ :reset, :autoload ], [ "z/*", :autoload, :glob ] ])
+    expect(walk("config.autoload_paths += Dir['x/*'].sort_by(&:size)")).to eq([])
+    expect(walk("config.autoload_paths = [*config.autoload_paths, 'b'].uniq")).to eq([ [ "b", :autoload ] ])
   end
 
   it "leaves a computed root unread rather than guessing at it" do

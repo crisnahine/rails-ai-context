@@ -302,4 +302,13 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::ScopesListener do
       expect(results).to be_empty
     end
   end
+
+  # docs/INTROSPECTORS.md: a section raises and Introspector#call records the
+  # error. A swallowed failure read as a scope with no body and no params.
+  it "lets a failure reading the scope body raise" do
+    allow_any_instance_of(described_class).to receive(:one_line_source).and_raise(ArgumentError, "unreadable body")
+
+    expect { parse_and_dispatch("scope :active, -> { where(active: true) }") }
+      .to raise_error(ArgumentError, "unreadable body")
+  end
 end

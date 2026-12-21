@@ -78,8 +78,9 @@ module RailsAiContext
             end
           elsif page[:total].zero?
             # An empty page past the end is not an app without mailers, and the
-            # hint below already says where the end is.
-            lines << "_No mailers found#{" matching '#{echo_input(mailer)}'" if mailer}._"
+            # hint below already says where the end is. A named mailer the app
+            # lacks was answered as not found above.
+            lines << "_No mailers found._"
           end
 
           lines << "" << NOT_LISTED if mailer.nil? && !past_end
@@ -135,7 +136,7 @@ module RailsAiContext
         end
         lines << "" if mailboxes.any?
         mailboxes.each do |m|
-          callbacks = Array(m[:callbacks]).map { |c| "#{c[:type]} :#{c[:method]}" }
+          callbacks = Array(m[:callbacks]).map { |c| "#{c[:type]} #{callback_target(c[:method])}" }
           line = "- **#{m[:name]}** (`#{m[:file]}`)"
           line += ": #{callbacks.join(', ')}" if callbacks.any?
           line += " - no route sends mail here" if routes.any? && Array(m[:routed_from]).empty?

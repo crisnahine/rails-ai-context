@@ -376,13 +376,13 @@ RSpec.describe RailsAiContext::CLI::EntryBoot do
       expect(messages.join("\n")).to include("mcp 0.10.0", ">= 0.13, < 2.0")
     end
 
-    it "still warns for a gemspec that did not make it back" do
-      refusing_registry = Class.new(Hash) { def []=(_key, _value); end }.new
-      stash = { "mcp" => spec_double("mcp") }
+    it "puts back every gemspec the app's bundle did not register" do
+      registry = {}
+      stash = { "mcp" => spec_double("mcp"), "prism" => spec_double("prism") }
 
-      messages = restore(stash, refusing_registry)
+      restore(stash, registry)
 
-      expect(messages.first).to include("could not restore gemspec(s): mcp")
+      expect(registry).to eq(stash)
     end
   end
 
@@ -765,8 +765,6 @@ RSpec.describe RailsAiContext::CLI::EntryBoot do
         end
       end
 
-      # A broken install cannot load the gem either; the boot diagnosis
-      # collected so far must still reach the terminal.
       # doctor refuses the static tier, so its branch returns before the old
       # restore ran and left the process with no load path for its own gem.
       it "puts the stripped load paths back even where static is refused" do
@@ -864,6 +862,8 @@ RSpec.describe RailsAiContext::CLI::EntryBoot do
         end
       end
 
+      # A broken install cannot load the gem either; the boot diagnosis
+      # collected so far must still reach the terminal.
       it "keeps the boot-failure lines when the static tier itself cannot load" do
         allow(described_class).to receive(:require_gem_without_app!).and_raise(LoadError, "cannot load such file -- mcp")
 

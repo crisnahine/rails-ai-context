@@ -9,7 +9,6 @@ RSpec.describe RailsAiContext::Tools::Query do
   { "MySQL" => "RAC_TEST_MYSQL_URL", "MariaDB" => "RAC_TEST_MARIADB_URL" }.each do |server, env|
     describe "on #{server}", skip: (ENV[env] ? false : "set #{env} to run rails_query against #{server}") do
       let(:conn) { RacMysqlQueryRecord.connection }
-      let(:env) { env }
       let(:context) { {} }
       let(:runtime) { RailsAiContext::DatabaseFamily::MysqlRuntime }
 

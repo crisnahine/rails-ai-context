@@ -42,6 +42,10 @@ RSpec.describe RailsAiContext::Install::Workspace do
       expect(names["---"]).to eq("rails-ai-context-app")
     end
 
+    it "slugs a folder named in Latin-1, which is no UTF-8" do
+      expect(described_class.server_names([ "caf\xE9".b ]).values).to eq([ "rails-ai-context-caf" ])
+    end
+
     # Clients prefix every tool with its server's name and cap the result.
     it "shortens a long name to fit, staying unique and stable" do
       paths = %w[customer-portal-backend customer-portal-frontend]
@@ -82,10 +86,6 @@ RSpec.describe RailsAiContext::Install::Workspace do
       expect(described_class.generated_name?("rails-ai-context-app-3", "\u0448\u043e\u043f")).to be(true)
       expect(described_class.generated_name?("rails-ai-context-web-1", "apps/web")).to be(false)
       expect(described_class.generated_name?("rails-ai-context-web-two", "apps/web")).to be(false)
-    end
-
-    it "slugs a folder named in Latin-1, which is no UTF-8" do
-      expect(described_class.server_names([ "caf\xE9".b ]).values).to eq([ "rails-ai-context-caf" ])
     end
   end
 

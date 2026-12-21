@@ -43,7 +43,7 @@ module RailsAiContext
             start, value = trigger(text, to, opener || host, kind)
             next unless start
 
-            tail = [ start, value, start ]
+            tail = [ start, value ]
             next unless value
 
             edits.concat(literal_edits(text, start, kind, blocked))
@@ -172,7 +172,7 @@ module RailsAiContext
 
         # Whether the statement a credential occurrence starts goes on past the end of this line: its value is
         # missing, or an operator, an unclosed bracket or a backslash ends the line.
-        def open_after(text, from, value, stop, kind)
+        def open_after(text, from, value, kind)
           unless value
             rest = text.byteslice(from..).to_s.sub(/(?:\A|[ \t]+)#.*\z/, "").rstrip
             return bracket_delta(rest, false).positive? unless kind.ruby || kind.json

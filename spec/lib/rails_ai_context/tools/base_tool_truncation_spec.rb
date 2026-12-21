@@ -297,8 +297,12 @@ RSpec.describe RailsAiContext::Tools::BaseTool do
         expect(note).not_to include("gem-80-1.0.0")
       end
 
-      # The full text still has one home the caller can reach.
+      # The full text still has one home the caller can reach, after both
+      # places that shorten it have run.
       it "leaves the recorded reason whole" do
+        RailsAiContext::Tools::GetSchema.text_response("body")
+        RailsAiContext::Introspectors::StaticTier.unavailable_reason
+
         expect(RailsAiContext.static_reason).to eq(reason)
       end
     end

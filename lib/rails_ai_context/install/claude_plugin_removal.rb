@@ -17,12 +17,12 @@ module RailsAiContext
         return [ relative_config_line ] if ClaudeCodeSettings.relative_config_dir?
 
         apps = app_roots.map { |app| [ app, ClaudeCodeSettings.new(app) ] }
-        return apps.filter_map { |app| line([ app ], "this app", cwd) } unless workspace && apps.size > 1
+        return apps.filter_map { |app| line([ app ], "this app", cwd) }.uniq unless workspace && apps.size > 1
 
         each = apps.map { |app| line([ app ], "the apps here", cwd) }
         return [ line(apps, "the apps here", cwd) ] if each.all?
 
-        apps.zip(each).filter_map { |app, said| said && line([ app ], CLI::AppRoot.display(app.first, cwd).delete_suffix("/"), cwd) }
+        apps.zip(each).filter_map { |app, said| said && line([ app ], CLI::AppRoot.display(app.first, cwd).delete_suffix("/"), cwd) }.uniq
       end
 
       # One sentence per id the plugin runs these apps under, or managed-mcp.json's own server where that file decides.
@@ -37,8 +37,13 @@ module RailsAiContext
         ids = apps.flat_map { |_, each| each.enabled_plugin_ids }.uniq
         said = ids.filter_map { |id| id_line(apps, id, whom, cwd) }.uniq.join(" ")
         said unless said.empty?
-      rescue StandardError
-        nil
+      rescue StandardError => e
+        # A setting that could not be read says nothing about whether the plugin is on, so the step is named, not dropped.
+        # Ruby 3.1's error_highlight puts a code snippet in the message after its first line.
+        detail = e.message.lines.first.to_s.strip
+        "Could not read Claude Code's plugin settings (#{detail.empty? ? e.class.name : detail}). If the rails-ai-context plugin is on, " \
+          "`claude plugin disable rails-ai-context@rails-ai-context --scope local`#{run_in(apps.map(&:first), cwd)} " \
+          "turns it off before you remove the gem."
       end
 
       # A local disable wins over the user's and the project's settings, and is written per
@@ -54,8 +59,7 @@ module RailsAiContext
 
         root, settings = apps.first
         groups = sessions.group_by { |folder| settings.local_settings_dir(folder) }
-        places = groups.map { |_, group| run_there(group.first, cwd) }.uniq
-        where = places.all?(&:empty?) ? "" : " run #{places.map { |place| place.empty? ? "here" : place.delete_prefix(" run ") }.join(" and ")}"
+        where = run_in(groups.map { |_, group| group.first }, cwd)
         reach = groups.map { |dir, group| reach_of(dir, group, apps, whom, cwd) }.uniq.join(" and ")
         "The rails-ai-context Claude Code plugin runs the installed gem; take it out before the gem: " \
           "`claude plugin disable #{id} --scope local`#{where} turns it off for #{reach}#{uninstall(apps, id, root, cwd)}."
@@ -94,6 +98,14 @@ module RailsAiContext
         "#{named}, so each Claude Code session reads its plugins under the folder it starts in: where one turns on the " \
           "rails-ai-context plugin, which runs the installed gem, `claude plugin disable rails-ai-context@rails-ai-context --scope local` " \
           "run where that session starts turns it off before you remove the gem."
+      end
+
+      # Every folder a command has to run in, "here" for the one this command was typed in; empty when that is the only one.
+      def run_in(folders, cwd)
+        places = folders.map { |folder| run_there(folder, cwd) }.uniq
+        return "" if places.all?(&:empty?)
+
+        " run #{places.map { |place| place.empty? ? "here" : place.delete_prefix(" run ") }.join(" and ")}"
       end
 
       # Where a command has to run, when that is not where this one was typed.

@@ -7,7 +7,8 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
 
   # Mirrors the shape FrontendFrameworkIntrospector actually emits:
   # frameworks: is a hash of framework symbol => version requirement,
-  # testing: and state_management: are arrays, mounting_strategy: a symbol.
+  # testing: and state_management: are arrays, mounting_strategy: a symbol,
+  # and each frontend root carries component_dirs: as subdirectory => count.
   let(:frontend_data) do
     {
       frameworks: { react: "^19.0.0" },
@@ -26,21 +27,13 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
       },
       testing: %w[Vitest React-Testing-Library],
       frontend_roots: [
-        { path: "app/frontend", component_count: 32 },
-        { path: "app/frontend/admin", component_count: 15 }
+        { path: "app/frontend", component_count: 32, component_dirs: { "components" => 30, "." => 2 } },
+        { path: "app/frontend/admin", component_count: 15, component_dirs: { "components" => 15 } }
       ],
       monorepo: {
         detected: true,
         tool: "yarn workspaces",
         workspaces: %w[packages/ui packages/shared]
-      },
-      component_dirs: [
-        { path: "app/frontend/components/shared", count: 18 },
-        { path: "app/frontend/components/pages", count: 14 },
-        { path: "app/frontend/admin/components", count: 15 }
-      ],
-      build_config: {
-        plugins: %w[@vitejs/plugin-react vite-plugin-ruby vite-tsconfig-paths]
       }
     }
   end
@@ -49,7 +42,6 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
     allow(described_class).to receive(:cached_context).and_return({ frontend_frameworks: frontend_data })
   end
 
-  # bazaar's one broadcasts_refreshes counted, its three broadcast_*_to calls not.
   it "counts the explicit broadcasts beside the model macros" do
     allow(described_class).to receive(:cached_context).and_return({
       frontend_frameworks: {}, gems: { notable_gems: [ { name: "turbo-rails" } ] },
@@ -193,19 +185,25 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
         text = result.content.first[:text]
 
         expect(text).to include("Component Directories")
-        expect(text).to include("`app/frontend/components/shared` - 18 components")
-        expect(text).to include("`app/frontend/components/pages` - 14 components")
+        expect(text).to include("`app/frontend/components` - 30 components")
+        expect(text).to include("`app/frontend` - 2 components")
         expect(text).to include("`app/frontend/admin/components` - 15 components")
       end
 
-      it "includes build plugins" do
-        result = described_class.call(detail: "full")
-        text = result.content.first[:text]
+      it "lists the component directories the real introspector finds" do
+        Dir.mktmpdir do |tmp|
+          root = File.realpath(tmp)
+          FileUtils.mkdir_p(File.join(root, "app/frontend/components/shared"))
+          File.write(File.join(root, "package.json"), '{ "dependencies": { "react": "^19.0.0", "vite": "^5.0.0" } }')
+          2.times { |i| File.write(File.join(root, "app/frontend/components/shared/c#{i}.jsx"), "") }
+          data = RailsAiContext::Introspectors::FrontendFrameworkIntrospector.new(RailsAiContext::StaticApp.new(root)).call
+          allow(described_class).to receive(:cached_context).and_return({ frontend_frameworks: data })
 
-        expect(text).to include("Build Plugins")
-        expect(text).to include("@vitejs/plugin-react")
-        expect(text).to include("vite-plugin-ruby")
-        expect(text).to include("vite-tsconfig-paths")
+          text = described_class.call(detail: "full").content.first[:text]
+
+          expect(text).to include("## Component Directories")
+          expect(text).to include("- `app/frontend/components` - 2 components")
+        end
       end
     end
 
@@ -237,12 +235,22 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
 
       let(:stimulus_data) do
         {
-          total_controllers: 15,
           controllers: Array.new(15) { |i| { name: "controller_#{i}" } }
         }
       end
 
+      # The notable gems come from the app's Gemfile.lock, so the app holds one naming them.
+      around do |example|
+        Dir.mktmpdir("hotwire") do |dir|
+          File.write(File.join(dir, "Gemfile.lock"),
+                     "GEM\n  specs:\n#{gems_data[:notable_gems].map { |g| "    #{g[:name]} (#{g[:version]})\n" }.join}")
+          @root = dir
+          example.run
+        end
+      end
+
       before do
+        allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
         allow(described_class).to receive(:cached_context).and_return({
           frontend_frameworks: hotwire_data,
           gems: gems_data,
@@ -260,12 +268,13 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
         expect(text).to include("Tailwind CSS")
       end
 
-      it "does not return blank output" do
-        result = described_class.call(detail: "summary")
-        text = result.content.first[:text]
+      it "counts the controllers the Stimulus introspector lists, the same in the summary and the standard view" do
+        root = File.expand_path("../../../fixtures/static_app", __dir__)
+        stimulus = RailsAiContext::Introspectors::StimulusIntrospector.new(RailsAiContext::StaticApp.new(root)).call
+        allow(described_class).to receive(:cached_context).and_return({ frontend_frameworks: hotwire_data, gems: gems_data, stimulus: stimulus })
 
-        expect(text).not_to be_empty
-        expect(text).not_to eq("No frontend framework detected.")
+        expect(described_class.call(detail: "summary").content.first[:text]).to include("3 Stimulus controllers")
+        expect(described_class.call(detail: "standard").content.first[:text]).to include("- **Stimulus controllers:** 3 (")
       end
     end
 
@@ -282,15 +291,15 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
     end
 
     context "when frontend_frameworks has an error" do
-      it "returns a helpful message about enabling the introspector" do
+      it "reports the error instead of asking to enable an introspector that ran" do
         allow(described_class).to receive(:cached_context).and_return({
           frontend_frameworks: { error: "something went wrong" }
         })
         result = described_class.call
         text = result.content.first[:text]
 
-        expect(text).to include("No frontend framework data available")
-        expect(text).to include(":frontend_frameworks")
+        expect(text).to include("Frontend framework introspection failed: something went wrong")
+        expect(text).not_to include("config.introspectors")
       end
     end
 
@@ -359,7 +368,7 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
       end
     end
 
-    context "on an API-only app with no frontend evidence at all" do
+    context "on an app that is not API-only and has no frontend evidence at all" do
       let(:empty_frontend_data) do
         {
           frontend_roots: [],
@@ -382,7 +391,7 @@ RSpec.describe RailsAiContext::Tools::GetFrontendStack do
         text = result.content.first[:text]
 
         expect(text).to include("No frontend stack detected")
-        expect(text).not_to include("TypeScript: disabled")
+        expect(text).not_to include("**TypeScript:** disabled")
       end
 
       it "does not deny an asset pipeline when the gems could not be read" do

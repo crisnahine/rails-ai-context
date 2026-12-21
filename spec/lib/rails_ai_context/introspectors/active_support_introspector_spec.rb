@@ -21,6 +21,17 @@ RSpec.describe RailsAiContext::Introspectors::ActiveSupportIntrospector do
       expect(result[:deprecators]).to be_an(Array)
     end
 
+    it "names each deprecator by its registry key when the registry is enumerable" do
+      skip "Rails 7.1 added the deprecators registry" unless defined?(ActiveSupport::Deprecation::Deprecators)
+
+      registry = ActiveSupport::Deprecation::Deprecators.new
+      registry.extend(Enumerable)
+      registry[:zz_billing] = ActiveSupport::Deprecation.new("2.0", "ZzBilling")
+      allow(Rails.application).to receive(:deprecators).and_return(registry)
+
+      expect(result[:deprecators]).to eq([ "zz_billing" ])
+    end
+
     it "returns message_verifier_usage as array" do
       expect(result[:message_verifier_usage]).to be_an(Array)
     end
@@ -240,8 +251,16 @@ RSpec.describe RailsAiContext::Introspectors::ActiveSupportIntrospector do
       expect(result[:cache_usage]).to eq({ unavailable: RailsAiContext::Introspectors::StaticTier.unavailable_reason })
     end
 
-    it "still reads the concerns off disk" do
-      expect(result[:concerns]).to be_a(Hash)
+    it "lists a concern file an unbooted app holds" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/models/concerns"))
+        File.write(File.join(dir, "app/models/concerns/trackable.rb"),
+                   "module Trackable\n  extend ActiveSupport::Concern\n  included do\n  end\nend\n")
+        concerns = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:concerns]
+        expect(concerns["app/models/concerns"]).to contain_exactly(
+          a_hash_including(name: "Trackable", file: "app/models/concerns/trackable.rb", uses_active_support_concern: true, included_blocks: 1)
+        )
+      end
     end
 
     it "reads a TaggedLogging initializer in a subfolder and marks the tags unavailable" do
@@ -251,6 +270,30 @@ RSpec.describe RailsAiContext::Introspectors::ActiveSupportIntrospector do
         tagged = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:tagged_logging]
         expect(tagged).to eq(configured: true, initializer: "config/initializers/log/tagged.rb",
                              tags: { unavailable: RailsAiContext::Introspectors::StaticTier.unavailable_reason })
+      end
+    end
+
+    it "does not count a commented-out TaggedLogging line as configured" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config/initializers"))
+        File.write(File.join(dir, "config/initializers/logging.rb"), "# Rails.logger = ActiveSupport::TaggedLogging.new(Logger.new(STDOUT))\n")
+        tagged = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:tagged_logging]
+        expect(tagged).to eq(configured: false, tags: { unavailable: RailsAiContext::Introspectors::StaticTier.unavailable_reason })
+      end
+    end
+
+    it "does not take a comment naming ActiveSupport::Concern as the module extending it" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "app/models/concerns"))
+        File.write(File.join(dir, "app/models/concerns/sluggable.rb"), <<~RUBY)
+          # Not an ActiveSupport::Concern on purpose: its hook runs on every include.
+          module Sluggable
+            def self.included(base); end
+          end
+        RUBY
+        concerns = described_class.new(RailsAiContext::StaticApp.new(dir)).static_call[:concerns]
+        entry = concerns.values.flatten.find { |e| e[:name] == "Sluggable" }
+        expect(entry).not_to have_key(:uses_active_support_concern)
       end
     end
   end
@@ -296,10 +339,7 @@ RSpec.describe RailsAiContext::Introspectors::ActiveSupportIntrospector do
   describe "notification subscriptions" do
     def subscriptions(files)
       Dir.mktmpdir do |dir|
-        files.each do |path, body|
-          FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
-          File.write(File.join(dir, path), body)
-        end
+        write_files(dir, files)
         app = RailsAiContext::StaticApp.new(dir)
         booted = described_class.new(app).send(:scan_sources)[:notification_subscriptions]
         static = described_class.new(app).static_call[:notification_subscriptions]

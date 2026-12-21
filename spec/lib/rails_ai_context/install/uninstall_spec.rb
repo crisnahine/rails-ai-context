@@ -214,6 +214,20 @@ RSpec.describe RailsAiContext::Install::Uninstall do
       expect(said).to eq([ [ :warn, "#{hook} still runs rails-ai-context - it was changed by hand, so remove that part yourself" ] ])
     end
 
+    it "stays behind a symlink, and says to take the app out by hand without calling it ." do
+      target = write("hooks/pre-commit", script)
+      begin
+        File.symlink(target, hook)
+      rescue NotImplementedError, SystemCallError
+        skip "symlinks unavailable"
+      end
+
+      expect(uninstall).to be(false)
+
+      expect(said).to eq([ [ :warn, "Left the pre-commit hook #{hook} as it is - #{RailsAiContext::SafeFile::LINKED}; " \
+                                    "take this app out of it by hand" ] ])
+    end
+
     it "stays when it is the user's own" do
       write(".git/hooks/pre-commit", "#!/bin/sh\nbundle exec rubocop\n")
 

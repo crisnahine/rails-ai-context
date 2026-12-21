@@ -50,7 +50,7 @@ module RailsAiContext
                 not_found_response("Model", model, models.keys.sort,
                   recovery_tool: "Call rails_get_model_details(detail:\"summary\") to see all models", note: static_gem_note(model, kind: "model"))
             end
-            return text_response("Error inspecting #{key}: #{data[:error]}") if data[:error]
+            return error_response("Error inspecting #{key}: #{data[:error]}") if data[:error]
             return text_response(format_model(key, data))
           end
 
@@ -120,6 +120,10 @@ module RailsAiContext
       PAGE_METHOD_CAP = 25
 
       OWN_SOURCE = "this list is the ones its source defines"
+
+      # Devise's class methods, left out of a model's list. Its finders are named
+      # in full, so an app's own `find_or_` or `find_for_` method stays.
+      DEVISE_CLASS_METHODS = /\A(?:find_for_(?:database_)?authentication\z|find_first_by_auth_conditions\z|find_or_initialize_with_error(?:s|_by)\z|find_by_unconfirmed_email_with_errors\z|devise_|new_with_session|http_auth|params_auth|case_insensitive|expire_all|extend_remember|strip_whitespace|email_regexp|omniauth_providers)/
 
       # One method list: the heading counts what this page prints against the
       # list it printed from, and the model's own total - a wider set, taken
@@ -610,7 +614,7 @@ module RailsAiContext
         klass = live_model(name)
         source_class_methods = extract_source_class_methods(name)
         # Fallback: filter obvious framework methods
-        app_class_methods = Array(data[:class_methods]).reject { |m| m.match?(/\A(find_for_|find_or_|devise_|new_with_session|http_auth|params_auth|case_insensitive|expire_all|extend_remember|strip_whitespace|email_regexp|omniauth_providers)/) }
+        app_class_methods = Array(data[:class_methods]).reject { |m| m.match?(DEVISE_CLASS_METHODS) }
         if source_class_methods&.any?
           lines.concat(source_method_sections(source_class_methods, app_class_methods, kind: "Class methods",
             reflected: [ data[:class_method_count], "class method", OWN_SOURCE ], model: name, locate: locator(klass, :method)))

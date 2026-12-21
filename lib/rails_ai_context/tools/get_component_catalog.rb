@@ -5,8 +5,9 @@ module RailsAiContext
     class GetComponentCatalog < BaseTool
       tool_name "rails_get_component_catalog"
       description "Returns ViewComponent and Phlex component catalog: props, slots, previews, " \
-        "which views render each component. " \
+        "sidecar assets, usage examples. " \
         "Use when: building views with components, understanding component API, finding reusable components. " \
+        "Which views render a component: rails_get_view lists the components each template renders. " \
         "Key params: component (filter by name), detail level."
 
       input_schema(
@@ -15,7 +16,7 @@ module RailsAiContext
             type: "string",
             description: "Component name to show details for (e.g., 'AlertComponent', 'alert')"
           },
-          detail: RailsAiContext::DetailLevel.schema("Level of detail: summary (names + types), standard (+ props + slots), full (+ sidecar assets + usage)"),
+          detail: RailsAiContext::DetailLevel.schema("Level of detail for the catalog listing: summary (names + types), standard (+ props + slots), full (+ sidecar assets + usage). Ignored when a component is given (always returns full)."),
           offset: {
             type: "integer",
             description: "Skip this many components for pagination. Default: 0."
@@ -40,7 +41,7 @@ module RailsAiContext
         blank = blank_name_response("component", component)
         return blank if blank
 
-        fetch_section(:components, unusable_message: "No component data available. Ensure :components introspector is enabled and app/components/ exists.") do |data|
+        fetch_section(:components, subject: "Component introspection", unusable_message: "No component data available. Ensure :components introspector is enabled and app/components/ exists.") do |data|
           components = data[:components] || []
 
           if component
@@ -60,7 +61,7 @@ module RailsAiContext
               recovery_tool: "rails_get_component_catalog") if found.empty?
             return ambiguous_response(component, found) if found.size > 1
 
-            text_response(render_single(found.first, detail))
+            text_response(render_single(found.first))
           else
             if components.empty?
               note = api_only_note("app/components", dir: "app/components")
@@ -130,7 +131,7 @@ module RailsAiContext
           lines.join("\n")
         end
 
-        def render_single(comp, detail)
+        def render_single(comp)
           lines = [ "# #{comp[:name]}", "" ]
           lines << "**Type:** #{comp[:type]}"
           lines << "**File:** #{comp[:file]}"
@@ -148,7 +149,9 @@ module RailsAiContext
             comp[:props].each do |prop|
               default = prop[:default] ? " (default: #{prop[:default]})" : ""
               values = prop[:values]&.any? ? " -- values: #{prop[:values].join(', ')}" : ""
-              lines << "  - `#{prop[:name]}`#{default}#{values}"
+              name = prop[:splat] ? "**#{prop[:name]}" : prop[:name]
+              kind = prop[:positional] ? " (positional)" : ""
+              lines << "  - `#{name}`#{kind}#{default}#{values}"
             end
           end
 
@@ -190,7 +193,11 @@ module RailsAiContext
           props = comp[:props] || []
           slots = comp[:slots] || []
 
-          parts = props.map { |p|
+          # Positional params go first and bare; a **rest takes whatever is left, so
+          # the example leaves it out. Written as keywords, `def initialize(user)`
+          # would get a Hash, and two positionals an ArgumentError.
+          positional, keywords = props.reject { |p| p[:splat] }.partition { |p| p[:positional] }
+          parts = positional.map { |p| p[:default] || "value" } + keywords.map { |p|
             if p[:default]
               "#{p[:name]}: #{p[:default]}"
             else
@@ -214,6 +221,9 @@ module RailsAiContext
                 slot[:setters].each { |setter| result += "\n  <% c.with_#{setter} do %>#{filler}<% end %>" }
               elsif slot[:type] == :many
                 result += "\n  <% c.with_#{slot[:name].to_s.singularize} do %>item<% end %>"
+              elsif slot[:type] == :phlex_slot
+                # A Phlex slot is the method itself; Phlex defines no with_ setter.
+                result += "\n  <% c.#{slot[:name]} do %>content<% end %>"
               else
                 result += "\n  <% c.with_#{slot[:name]} do %>content<% end %>"
               end

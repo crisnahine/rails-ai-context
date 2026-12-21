@@ -506,14 +506,12 @@ module RailsAiContext
           node.elements.all? { |pair| pair.is_a?(Prism::AssocNode) && key_of(pair) }
       end
 
-      # Every value a literal the parameter can stand in for, nested hashes too.
-
-
       def literal_source?(node)
         [ Prism::SymbolNode, Prism::StringNode, Prism::IntegerNode, Prism::TrueNode,
           Prism::FalseNode, Prism::NilNode ].any? { |type| node.is_a?(type) }
       end
 
+      # Every value a literal the parameter can stand in for, nested hashes too.
       def value_of(node)
         case node
         when Prism::SymbolNode then node.unescaped.to_sym

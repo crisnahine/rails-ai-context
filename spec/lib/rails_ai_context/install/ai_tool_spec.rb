@@ -58,7 +58,7 @@ RSpec.describe RailsAiContext::Install::AiTool do
       },
       opencode: {
         name: "OpenCode",
-        files: "AGENTS.md",
+        files: "AGENTS.md + app/models/AGENTS.md + app/controllers/AGENTS.md",
         context_paths: %w[AGENTS.md app/models/AGENTS.md app/controllers/AGENTS.md],
         mcp_config: { path: "opencode.json", root_key: "mcp", format: :opencode_json, client: "OpenCode", jsonc: true,
                       env_key: "environment", schema: "https://opencode.ai/config.json" },
@@ -66,7 +66,7 @@ RSpec.describe RailsAiContext::Install::AiTool do
       },
       codex: {
         name: "Codex CLI",
-        files: "AGENTS.md + .codex/config.toml",
+        files: "AGENTS.md + app/models/AGENTS.md + app/controllers/AGENTS.md",
         context_paths: %w[AGENTS.md app/models/AGENTS.md app/controllers/AGENTS.md],
         mcp_config: { path: ".codex/config.toml", root_key: nil, format: :codex_toml, client: "Codex CLI" },
         legacy_paths: []
@@ -138,11 +138,15 @@ RSpec.describe RailsAiContext::Install::AiTool do
     # A CLI-mode summary listed `.codex/config.toml` for Codex CLI although
     # CLI mode writes no MCP config.
     it "labels a tool's files without its MCP config where none is written" do
-      codex = described_class.find(:codex)
+      described_class.all.each do |tool|
+        expect(tool.files.split(" + ")).not_to include(*tool.mcp_config_paths)
+      end
+    end
 
-      expect(codex.files_label).to eq("AGENTS.md + .codex/config.toml")
-      expect(codex.files_label(mcp: false)).to eq("AGENTS.md")
-      expect(described_class.find(:claude).files_label(mcp: false)).to eq("CLAUDE.md + .claude/rules/")
+    it "names every context file a tool writes in its line" do
+      described_class.all.each do |tool|
+        expect(tool.files.split(" + ").map { |path| path.delete_suffix("/") }).to eq(tool.context_paths)
+      end
     end
   end
 end

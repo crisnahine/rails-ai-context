@@ -84,7 +84,7 @@ bundle config --local --parseable gems.example.com usr7k:Pw9T4il
 bundle config set \
   gems.example.com \
   usr7k:Pw9T4il
-@ deploy.sh N19-config-ruby-opts
+@ deploy.sh N19-config-global-then-install
 bundle config set --global gems.example.com usr7k:Pw9T4il;bundle install
 @ deploy.sh N20-config-bundle-exec
 bundle exec bundle config set gems.example.com usr7k:Pw9T4il
@@ -92,7 +92,7 @@ bundle exec bundle config set gems.example.com usr7k:Pw9T4il
 bin/bundle config set gems.example.com usr7k:Pw9T4il
 @ deploy.sh N22-bundler-binary-path
 /usr/local/bin/bundle config set gems.example.com usr7k:Pw9T4il
-@ deploy.sh N23-ruby-m-bundle
+@ deploy.sh N23-ruby-S-bundle
 ruby -S bundle config set gems.example.com usr7k:Pw9T4il
 @ deploy.sh N24-bundler-cmd
 bundler config set gems.example.com usr7k:Pw9T4il
@@ -194,7 +194,7 @@ bundle config set BUNDLE_GITHUB__COM usr7k:Pw9T4il
 BUNDLE_GITHUB__COM=usr7k:Pw9T4il bundle install
 @ deploy.sh N73-env-github-pass-only
 BUNDLE_GITHUB__COM=Pw9T4il:x-oauth-basic bundle install
-@ deploy.sh N74-env-rubygems-pkg-gitlab
+@ deploy.sh N74-env-rubygems-pkg-github
 BUNDLE_RUBYGEMS__PKG__GITHUB__COM=usr7k:Pw9T4il
 @ deploy.sh N75-env-upper-host-underscore
 BUNDLE_GEMS__MY_CORP__COM=usr7k:Pw9T4il

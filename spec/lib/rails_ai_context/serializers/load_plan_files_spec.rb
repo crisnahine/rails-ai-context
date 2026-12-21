@@ -111,11 +111,12 @@ RSpec.describe "Context files for a selection of AI tools" do
   it "keeps a tool's own overview when the only root file it reads refused" do
     File.write(path("AGENTS.md"), "# mine\n#{marker::BEGIN_MARKER}\nold\n")
     FileUtils.mkdir_p(path("app/controllers"))
+    allow_any_instance_of(RailsAiContext::Serializers::OpencodeRulesSerializer).to receive(:service_names).and_return(%w[PaymentService])
 
     run(:codex, :claude)
 
     expect(block("CLAUDE.md")).to include("## Tools (")
-    expect(RailsAiContext::Serializers::LoadPlan.new(%i[codex claude]).without("AGENTS.md").root_carries?(:codex)).to be(false)
+    expect(File.read(path("app/controllers/AGENTS.md"))).to include("**Services:** PaymentService")
   end
 
   # Many repos link one name to the other; an import written through the link

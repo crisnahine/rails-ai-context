@@ -15,9 +15,10 @@ module RailsAiContext
       RailsAiContext::Configuration.load_config_file!
     end
 
-    # Register the MCP server after Rails finishes loading
+    # Expose the configuration as Rails.application.config.rails_ai_context. It is
+    # set only after config/initializers run, so code that runs before cannot use it.
+    # The MCP server is not built here: server.rb builds it for `serve` and the HTTP endpoint.
     initializer "rails_ai_context.setup", after: :load_config_initializers do |_app|
-      # Make introspection available via Rails console
       Rails.application.config.rails_ai_context = RailsAiContext.configuration
     end
 

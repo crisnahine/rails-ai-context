@@ -168,7 +168,8 @@ filter either runs or is struck through.
 | `max_test_file_size` | Integer | `1_000_000` (1 MB) | Test file read limit |
 | `max_schema_file_size` | Integer | `10_000_000` (10 MB) | Schema file read limit |
 | `max_view_total_size` | Integer | `10_000_000` (10 MB) | Doctor threshold: `app/views` above this warns. Not a read cap |
-| `max_view_file_size` | Integer | `1_000_000` (1 MB) | Accepted and stored; no check reads it. Not a read cap |
+
+An older initializer or YAML file may still set `max_view_file_size`. It is accepted so that file still loads, and nothing reads it.
 
 ### Search
 
@@ -228,7 +229,7 @@ A statement that names a secret column is refused, and a secret column's values 
 
 | Option | Type | Default | Description |
 |:-------|:-----|:--------|:------------|
-| `sensitive_patterns` | Array | 34 patterns | File patterns blocked from search/read (`.env*`, `*.env`, `.envrc`, `*.key`, `*.pem`, `config/credentials.yml.enc`, `config/application.yml`, `config/settings.local.yml`, `.ssh/*`, etc.) |
+| `sensitive_patterns` | Array | 37 patterns | File patterns blocked from search/read (`.env*`, `*.env`, `.envrc`, `*.key`, `*.pem`, `config/credentials.yml.enc`, `config/application.yml`, `config/settings.local.yml`, `.ssh/*`, etc.) |
 
 A placeholder such as `.env.example` stays readable unless a path pattern or
 its exact name blocks it; see [SECURITY.md](SECURITY.md).
@@ -319,36 +320,39 @@ end
 ### Full config
 
 ```ruby
-RailsAiContext.configure do |config|
-  # AI tools
-  config.ai_tools  = %i[claude cursor copilot opencode codex]
-  config.tool_mode = :mcp
+# config/initializers/rails_ai_context.rb
+if defined?(RailsAiContext) && RailsAiContext.respond_to?(:configure)
+  RailsAiContext.configure do |config|
+    # AI tools
+    config.ai_tools  = %i[claude cursor copilot opencode codex]
+    config.tool_mode = :mcp
 
-  # Introspection
-  config.preset       = :full
-  config.context_mode = :compact
+    # Introspection
+    config.preset       = :full
+    config.context_mode = :compact
 
-  # MCP Server
-  config.cache_ttl              = 120
-  config.max_tool_response_chars = 300_000
-  config.live_reload            = true
-  config.http_port              = 6029
+    # MCP Server
+    config.cache_ttl              = 120
+    config.max_tool_response_chars = 300_000
+    config.live_reload            = true
+    config.http_port              = 6029
 
-  # Hydration
-  config.hydration_enabled   = true
-  config.hydration_max_hints = 5
+    # Hydration
+    config.hydration_enabled   = true
+    config.hydration_max_hints = 5
 
-  # Query safety
-  config.query_timeout  = 10
-  config.query_row_limit = 200
-  config.allow_query_in_production = false
+    # Query safety
+    config.query_timeout  = 10
+    config.query_row_limit = 200
+    config.allow_query_in_production = false
 
-  # Extensibility
-  config.custom_tools = [MyCustomTool]
-  config.skip_tools   = %w[rails_security_scan]
+    # Extensibility
+    config.custom_tools = ["MyCustomTool"] # class name as a string - resolved after boot
+    config.skip_tools   = %w[rails_security_scan]
 
-  # Filtering
-  config.excluded_models = %w[ApplicationRecord SolidQueue::Job]
+    # Filtering
+    config.excluded_models = %w[ApplicationRecord SolidQueue::Job]
+  end
 end
 ```
 

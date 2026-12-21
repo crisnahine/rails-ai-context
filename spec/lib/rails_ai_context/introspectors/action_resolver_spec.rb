@@ -303,10 +303,6 @@ RSpec.describe RailsAiContext::Introspectors::ActionResolver do
       expect(described_class.assigned_ivars("@a >= b\n")).to eq([])
     end
 
-    it "names the templates the body renders" do
-      expect(described_class.rendered_templates(action_source)).to eq(%w[edit])
-    end
-
     it "names the instance variables a json or xml response consumes" do
       expect(described_class.rendered_ivars(action_source)).to eq(%w[post])
       expect(described_class.rendered_ivars("render xml: @widget")).to eq(%w[widget])

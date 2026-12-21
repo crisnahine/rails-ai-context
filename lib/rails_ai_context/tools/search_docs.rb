@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "fileutils"
 require "json"
 require "net/http"
 require "uri"
@@ -15,6 +14,8 @@ module RailsAiContext
         "Filter with source:\"guides\", \"turbo\", \"stimulus\" or \"hotwire\". " \
         "Set fetch:true to retrieve full content from GitHub (cached 24h)."
 
+      VALID_SOURCES = %w[all guides stimulus turbo hotwire].freeze
+
       input_schema(
         properties: {
           query: {
@@ -23,7 +24,7 @@ module RailsAiContext
           },
           source: {
             type: "string",
-            enum: %w[all guides stimulus turbo hotwire],
+            enum: VALID_SOURCES,
             description: "Filter results by documentation source. Default: all."
           },
           limit: {
@@ -47,37 +48,30 @@ module RailsAiContext
 
       annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: true)
 
-      VALID_SOURCES = %w[all guides stimulus turbo hotwire].freeze
       INDEX_PATH = File.join(File.dirname(__FILE__), "..", "data", "docs", "index.json").freeze
 
       def self.call(query:, source: "all", limit: 5, fetch: false, server_context: nil, **_extra)
-        # Validate query
         query = query.to_s.strip
         if query.empty?
           return text_response("Query is required. Provide search terms (e.g. 'active record validations').")
         end
 
-        # Validate source
         source = source.to_s.downcase
         unless VALID_SOURCES.include?(source)
           return text_response("Invalid source: '#{echo_input(source)}'. Valid values: #{VALID_SOURCES.join(', ')}")
         end
 
-        # Normalize limit
         limit = limit.to_i
         limit = 5 if limit <= 0
         limit = [ limit, 20 ].min
 
-        # Load index
         index = load_index
         return error_response(index[:error]) if index[:error]
 
         topics = index[:topics]
 
-        # Detect Rails version and resolve branch
         branch = detect_rails_branch
 
-        # Search
         # Normalize source filter: "guides" maps to the "rails" tag in the index;
         # "hotwire" is an umbrella covering stimulus, turbo, and hotwire_native.
         source_tags = case source
@@ -173,7 +167,7 @@ module RailsAiContext
           when "stimulus"
             "https://raw.githubusercontent.com/hotwired/stimulus/main/#{topic["path"]}"
           when "hotwire_native"
-            "https://raw.githubusercontent.com/hotwired/turbo-site/main/#{topic["path"]}"
+            "https://raw.githubusercontent.com/hotwired/hotwire-native-site/main/#{topic["path"]}"
           else
             nil
           end
@@ -206,8 +200,8 @@ module RailsAiContext
         end
 
         def fetch_content(topic, branch, url)
+          # atomic_write makes the folder, and makes none when tmp leads out of the app.
           cache_dir = rails_app.root.join("tmp", "rails-ai-context", "docs")
-          FileUtils.mkdir_p(cache_dir)
 
           cache_key = "#{topic['id']}_#{branch}.md"
           cache_file = cache_dir.join(cache_key)
@@ -217,7 +211,6 @@ module RailsAiContext
             return RailsAiContext::SafeFile.read(cache_file)
           end
 
-          # Fetch from GitHub
           uri = URI.parse(url)
           http = Net::HTTP.new(uri.host, uri.port)
           http.use_ssl = uri.scheme == "https"

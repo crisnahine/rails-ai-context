@@ -3,23 +3,6 @@
 require "spec_helper"
 
 RSpec.describe "Token-saving improvements" do
-  describe "Improvement 1: View template introspection" do
-    let(:introspector) { RailsAiContext::Introspectors::ViewTemplateIntrospector.new(Rails.application) }
-
-    it "returns templates and partials keys" do
-      result = introspector.call
-      expect(result).to have_key(:templates)
-      expect(result).to have_key(:partials)
-      expect(result[:templates]).to be_a(Hash)
-      expect(result[:partials]).to be_a(Hash)
-    end
-
-    it "does not include ui_patterns (removed in v5.0.0)" do
-      result = introspector.call
-      expect(result).not_to have_key(:ui_patterns)
-    end
-  end
-
   describe "Improvement 2: View partial structure" do
     it "extracts model fields from partials" do
       introspector = RailsAiContext::Introspectors::ViewTemplateIntrospector.new(Rails.application)

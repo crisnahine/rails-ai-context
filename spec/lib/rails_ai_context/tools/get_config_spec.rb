@@ -252,6 +252,18 @@ RSpec.describe RailsAiContext::Tools::GetConfig do
       end
     end
 
+    context "with no middleware section, as the standard preset builds the context" do
+      it "does not claim the app has no middleware of its own, since nothing checked" do
+        allow(RailsAiContext.configuration).to receive(:introspectors).and_return(RailsAiContext::Configuration::PRESETS[:standard])
+        text = described_class.call.content.first[:text]
+
+        expect(text).not_to include("No custom middleware in app/middleware/ or lib/middleware/")
+        expect(text).to include("- Not checked which of these the app owns: the middleware introspector did not answer")
+        expect(text).to include("### Added to the stack")
+        expect(text).to include("- `CustomRateLimiter`")
+      end
+    end
+
     it "lists all initializers, including stock ones" do
       result = described_class.call
       text = result.content.first[:text]
@@ -270,10 +282,16 @@ RSpec.describe RailsAiContext::Tools::GetConfig do
       expect(text).to include("Current")
     end
 
+    # No devise gem in the payload, so only the auth section can answer Devise.
     it "detects auth framework from the auth section" do
-      result = described_class.call
-      text = result.content.first[:text]
-      expect(text).to include("Devise")
+      allow(described_class).to receive(:cached_context).and_return({
+        config: config_data,
+        gems: { notable_gems: [] },
+        auth: auth_data
+      })
+
+      text = described_class.call.content.first[:text]
+      expect(text).to include("**Auth:** Devise")
     end
 
     it "names the Rails 8 built-in auth the section reports" do
@@ -425,12 +443,24 @@ RSpec.describe RailsAiContext::Tools::GetConfig do
     end
 
     it "shows Action Mailer delivery method" do
-      allow(described_class).to receive(:detect_mailer_delivery).and_return("smtp")
-
       result = described_class.call
       text = result.content.first[:text]
       expect(text).to include("Mailer delivery")
       expect(text).to include("smtp")
+    end
+
+    it "prints the mailer delivery method once" do
+      text = described_class.call.content.first[:text]
+
+      expect(text.scan("smtp").size).to eq(1)
+      expect(text).to include("- **Mailer config:** default_from: noreply@example.com")
+    end
+
+    it "leaves out Active Storage when its config cannot be read" do
+      stub_const("ActiveStorage", Module.new)
+      allow(Rails.application).to receive(:config).and_raise(NoMethodError, "no config")
+
+      expect(described_class.send(:detect_active_storage)).to be_nil
     end
 
     it "handles missing Active Storage gracefully" do
@@ -442,7 +472,7 @@ RSpec.describe RailsAiContext::Tools::GetConfig do
     end
 
     it "handles missing mailer delivery gracefully" do
-      allow(described_class).to receive(:detect_mailer_delivery).and_return(nil)
+      config_data[:mailer] = { default_from: "noreply@example.com" }
 
       result = described_class.call
       text = result.content.first[:text]
@@ -450,25 +480,25 @@ RSpec.describe RailsAiContext::Tools::GetConfig do
     end
   end
 
+  # There is no cable.yml read of its own: the server config is the one source.
   describe "Action Cable from Rails config API" do
-    it "uses Rails config API when available" do
-      allow(described_class).to receive(:detect_action_cable).and_return("redis")
-
-      result = described_class.call
-      text = result.content.first[:text]
-      expect(text).to include("Action Cable")
-      expect(text).to include("redis")
+    def stub_cable(cable)
+      server = double(config: double(cable: cable))
+      stub_const("ActionCable", Module.new { define_singleton_method(:server) { server } })
     end
 
-    it "falls back to YAML when config API unavailable" do
-      # The YAML fallback is tested by the existing behavior.
-      # when no cable.yml exists and no config API, returns nil
-      allow(described_class).to receive(:detect_action_cable).and_call_original
+    it "reads the adapter from the server's cable config" do
+      stub_cable({ adapter: "redis", url: "redis://localhost:6379/1" })
 
-      result = described_class.call
-      text = result.content.first[:text]
-      # Just verify it doesn't crash - cable line may or may not be present
-      expect(text).to include("Application Configuration")
+      expect(described_class.call.content.first[:text]).to include("- **Action Cable:** redis")
+    end
+
+    it "leaves the Action Cable line out when the server has no cable config" do
+      stub_cable(nil)
+
+      text = described_class.call.content.first[:text]
+      expect(text).to include("# Application Configuration")
+      expect(text).not_to include("Action Cable")
     end
   end
 
@@ -509,9 +539,8 @@ RSpec.describe RailsAiContext::Tools::GetConfig do
       result = described_class.call
       text = result.content.first[:text]
       expect(text).to include("Application Configuration")
-      # Only the line this key feeds. "Mailer delivery" beside it is read from
-      # the live Rails config, not from data[:mailer].
       expect(text).not_to include("Mailer config:")
+      expect(text).not_to include("Mailer delivery")
     end
 
     it "names each CurrentAttributes class's attributes, defaults and reset hooks" do
@@ -537,7 +566,6 @@ RSpec.describe RailsAiContext::Tools::GetConfig do
     let(:tmpdir) { Dir.mktmpdir }
 
     before do
-      described_class.reset_cache!
       FileUtils.mkdir_p(File.join(tmpdir, "config", "initializers"))
       File.write(File.join(tmpdir, "config", "initializers", "assets.rb"), "")
       File.write(File.join(tmpdir, "config", "initializers", "view_annotations.rb"),

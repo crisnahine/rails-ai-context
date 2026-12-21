@@ -65,7 +65,15 @@ module RailsAiContext
         out.puts "-" * 40
         out.puts "Running: #{tool_spec[:name]}"
         out.puts "-" * 40
-        out.puts CLI::ToolRunner.new(tool_spec[:name], tool_spec[:params]).run
+        runner = CLI::ToolRunner.new(tool_spec[:name], tool_spec[:params])
+        answer = runner.run
+        # A tool that crashes answers with an error rather than raising (SafeCall), so it is read here.
+        if runner.error
+          out.flush
+          err.puts "  [error] #{tool_spec[:name]}: #{answer.to_s.strip}"
+          next
+        end
+        out.puts answer
         out.puts ""
         produced += 1
       rescue => e

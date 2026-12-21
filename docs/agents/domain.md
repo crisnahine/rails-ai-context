@@ -17,8 +17,9 @@ If any of these files don't exist, **proceed silently**. Don't flag their absenc
 /
 ├── GLOSSARY.md
 ├── docs/adr/
-│   ├── 0001-example-decision.md
-│   └── 0002-another-decision.md
+│   ├── 0001-own-listener-registration.md
+│   ├── ...
+│   └── 0014-security-lists-union-across-tiers.md
 ├── lib/
 └── spec/
 ```
@@ -35,4 +36,4 @@ If the concept you need isn't in the glossary yet, that's a signal: either you'r
 
 If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
 
-> _Contradicts ADR-0007 (event-sourced orders), but worth reopening because..._
+> _Contradicts ADR-0007 (every install question has a flag), but worth reopening because..._

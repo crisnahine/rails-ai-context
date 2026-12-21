@@ -84,7 +84,9 @@ module PayloadRedactionPlants
     ]
   }.freeze
 
-  TOKENS = [ STRIPE, AWS, *"abcdefghijklmnopqrvwxyz".chars.map { |c| github(c) }, *%w[View Model Ctrl Init Basic If Seal Queue].map { |w| "#{w}Passw0rdQ9" } ].freeze
+  # Read off the plants, so a plant added above is looked for with no second list to keep.
+  SECRET = Regexp.union(STRIPE, AWS, /#{%w[gh p_].join}[a-z]{36}/, /[A-Z][a-z]+Passw0rdQ9/)
+  TOKENS = PLANTS.values.flatten.flat_map { |line| line.scan(SECRET) }.uniq.freeze
 end
 
 RSpec.describe "payload redaction" do
@@ -111,6 +113,11 @@ RSpec.describe "payload redaction" do
       end
       example.run
     end
+  end
+
+  it "looks for a secret of every kind the plants hold" do
+    expect(PayloadRedactionPlants::TOKENS).to include(PayloadRedactionPlants::STRIPE, PayloadRedactionPlants::AWS,
+                                                      PayloadRedactionPlants.github("a"), PayloadRedactionPlants.github("z"), "QueuePassw0rdQ9")
   end
 
   # Each plant is a shape source redaction filters, so a leak below is a capture that skipped it.

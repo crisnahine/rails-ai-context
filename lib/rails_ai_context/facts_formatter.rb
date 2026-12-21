@@ -54,10 +54,9 @@ module RailsAiContext
           assocs = meta[:associations] || []
           next if assocs.empty?
 
-          grouped = assocs.group_by { |a| a[:type] || a["type"] }
+          grouped = assocs.group_by { |a| a[:type] }
           parts = grouped.map do |type, list|
-            names = list.map { |a| a[:name] || a["name"] }
-            "#{type} :#{names.join(', :')}"
+            "#{type} #{list.map { |a| Serializers::SectionFacts.association_name(a) }.join(', ')}"
           end
           "- #{model_name}: #{parts.join(' | ')}"
         end
@@ -85,7 +84,7 @@ module RailsAiContext
         return [] if arch.empty?
 
         lines = [ "## Architecture" ]
-        arch.each { |a| lines << "- #{a}" }
+        arch.each { |a| lines << "- #{Tools::GetConventions.arch_label(a)}" }
         lines << ""
         lines
       end

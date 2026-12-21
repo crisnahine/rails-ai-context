@@ -44,6 +44,14 @@ RSpec.describe RailsAiContext::Tools::GetStimulus do
       expect(text).to include("**Classes:** active")
     end
 
+    it "tells every listing level that more pages follow" do
+      %w[summary standard full].each do |detail|
+        text = described_class.call(detail: detail, limit: 1).content.first[:text]
+
+        expect(text).to include("Showing 1-1 of 3. Use offset:1 for next page.")
+      end
+    end
+
     it "returns full detail for specific controller" do
       result = described_class.call(controller: "hello")
       text = result.content.first[:text]
@@ -84,6 +92,20 @@ RSpec.describe RailsAiContext::Tools::GetStimulus do
       expect(text).to include("Values: url (String), page (Number)")
     end
 
+    it "says a controller it could not read was not read, rather than lifecycle only" do
+      unread = { name: "big-report", file: "app/javascript/controllers/big_report_controller.js", error: "not read (unreadable or over max_file_size)" }
+      allow(described_class).to receive(:cached_context).and_return({ stimulus: { controllers: stimulus_data[:controllers] + [ unread ] } })
+
+      summary = described_class.call(detail: "summary").content.first[:text]
+      standard = described_class.call(detail: "standard").content.first[:text]
+      one = described_class.call(controller: "big-report").content.first[:text]
+
+      expect(summary).to include("- **big-report** [UNAVAILABLE: not read")
+      expect(summary).not_to include("(lifecycle only)")
+      expect(standard).to include("## big-report [UNAVAILABLE: not read")
+      expect(one).to include("**Source:** [UNAVAILABLE: not read", "**File:** app/javascript/controllers/big_report_controller.js")
+    end
+
     it "handles missing controller" do
       result = described_class.call(controller: "nonexistent")
       text = result.content.first[:text]
@@ -97,6 +119,11 @@ RSpec.describe RailsAiContext::Tools::GetStimulus do
       result = described_class.call
       text = result.content.first[:text]
       expect(text).to include("not available")
+    end
+
+    it "names the rows a later page holds, in paginate's words" do
+      text = described_class.call(detail: "summary", limit: 1, offset: 1).content.first[:text]
+      expect(text).to include("_Showing 2-2 of 3. Use offset:2 for next page._", "_cache_key: ")
     end
 
     it "handles empty controllers" do
@@ -153,6 +180,34 @@ RSpec.describe RailsAiContext::Tools::GetStimulus do
 
         expect(text).to include("posts/index.html.haml")
         expect(text).to include("posts/show.html.slim")
+      end
+    end
+
+    context "when the app registers a name with an underscore" do
+      around do |example|
+        Dir.mktmpdir("stimulus-registered") do |dir|
+          @root = dir
+          FileUtils.mkdir_p(File.join(dir, "app/views/home"))
+          File.write(File.join(dir, "app/views/home/index.html.erb"),
+                     "<div data-controller=\"date_picker\"><button data-action=\"click->date_picker#open\">x</button></div>\n")
+          example.run
+        end
+      end
+
+      before do
+        allow(RailsAiContext).to receive(:default_app).and_return(RailsAiContext::StaticApp.new(@root))
+        allow(described_class).to receive(:cached_context).and_return(
+          stimulus: { controllers: [ { name: "date_picker", actions: %w[open], file: "date_picker.js" } ] }
+        )
+      end
+
+      it "writes the markup and finds the views with the name as registered" do
+        text = described_class.call(controller: "date_picker").content.first[:text]
+
+        expect(text).to include("data-controller=\"date_picker\"")
+        expect(text).to include("data-action=\"click->date_picker#open\"")
+        expect(text).not_to include("date-picker")
+        expect(text).to include("home/index.html.erb")
       end
     end
 
@@ -447,9 +502,6 @@ RSpec.describe RailsAiContext::Tools::GetStimulus do
       end
     end
 
-    # bazaar's copy-paste markup wired every action to click, offered the
-    # cart's own render helper as an action, and left out the class
-    # attribute the dropdown reads, which throws "Missing attribute".
     context "the copy-paste markup" do
       around do |example|
         Dir.mktmpdir("stimulus-markup") do |dir|

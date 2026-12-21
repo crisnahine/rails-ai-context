@@ -3,7 +3,7 @@
 require_relative "e2e_helper"
 
 # Install path A: Gemfile entry + `rails generate rails_ai_context:install`.
-# This is the most common path - documented in README + CLAUDE.md #36.
+# This is the most common path - documented in README + docs/QUICKSTART.md (Option A).
 #
 # Covers:
 #   - rails new → bundle → generator idempotency
@@ -74,13 +74,26 @@ RSpec.describe "E2E: in-Gemfile install", type: :e2e do
     end
 
     it "re-running the generator is idempotent (no duplicate entries)" do
-      # Generator should be idempotent per CLAUDE.md #27.
+      # Generator should be idempotent per docs/QUICKSTART.md ("The generator is idempotent").
       # Pipe answers for prompts: (a) all tools, (1) MCP mode, (n) no hook,
       # plus (n) to the "remove no-longer-selected tools" prompt that only
       # fires on re-install.
       result = @cli.run([ "bin/rails", "generate", "rails_ai_context:install", "--quiet" ],
                          stdin_input: "a\nn\n1\nn\n")
       expect(result.status.success?).to be(true), "re-install failed:\n#{result}"
+
+      # What the first run wrote is there once, not twice.
+      once = {
+        ".gitignore"                      => /^\.ai-context\.json$/,
+        ".codex/config.toml"              => /^\[mcp_servers\.rails-ai-context\]$/,
+        "AGENTS.md"                       => /^#{Regexp.escape(RailsAiContext::ManagedBlock::BEGIN_MARKER)}$/,
+        "CLAUDE.md"                       => /^#{Regexp.escape(RailsAiContext::ManagedBlock::BEGIN_MARKER)}$/,
+        ".github/copilot-instructions.md" => /^#{Regexp.escape(RailsAiContext::ManagedBlock::BEGIN_MARKER)}$/
+      }
+      once.each do |relative, line|
+        count = File.read(File.join(@builder.app_path, relative)).scan(line).size
+        expect(count).to eq(1), "#{relative} has #{count} of #{line.source} after the re-run"
+      end
     end
 
     it "survives stdin hitting EOF mid-prompt instead of raising NoMethodError" do
@@ -225,15 +238,15 @@ RSpec.describe "E2E: in-Gemfile install", type: :e2e do
     it "every registered built-in tool is callable via CLI without crashing" do
       # Full-matrix subprocess sweep. Tools may return structured error
       # responses (missing required params) - that's fine, we only fail
-      # on crashes (non-zero with no recognizable MCP error envelope)
-      # or timeouts.
+      # on crashes (a signal, an exit above 1, or SafeCall's "Tool X
+      # failed:" answer to a tool that raised) or timeouts.
       tools = RailsAiContext::Server.builtin_tools
       failures = []
       tools.each do |tool_class|
         short = RailsAiContext::CLI::ToolRunner.short_name(tool_class.tool_name)
         result = @cli.cli_tool(short)
-        if result.status.signaled? || (result.exit_status && result.exit_status > 1)
-          failures << "#{short}: exit=#{result.exit_status}\n#{result.stderr}"
+        if result.status.signaled? || (result.exit_status && result.exit_status > 1) || result.crash
+          failures << "#{short}: exit=#{result.exit_status}\n#{result.crash || result.stderr}"
         end
       end
       expect(failures).to be_empty, failures.join("\n\n")

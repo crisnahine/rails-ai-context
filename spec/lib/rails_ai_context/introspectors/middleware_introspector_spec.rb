@@ -158,6 +158,24 @@ RSpec.describe RailsAiContext::Introspectors::MiddlewareIntrospector do
       expect(logger[:detected_patterns]).to include("logging")
     end
 
+    it "does not take a pattern from a comment" do
+      File.write(File.join(@middleware_dir, "stamp.rb"), <<~RUBY)
+        # Plain pass-through. Unlike the auth middleware it does not log, cache or rescue.
+        class Stamp
+          def initialize(app)
+            @app = app
+          end
+
+          def call(env)
+            @app.call(env)
+          end
+        end
+      RUBY
+
+      stamp = introspector.call[:custom_middleware].find { |m| m[:class_name] == "Stamp" }
+      expect(stamp[:detected_patterns]).to be_nil
+    end
+
     it "extracts middleware stack" do
       expect(result[:middleware_stack]).to be_an(Array)
       expect(result[:middleware_stack]).not_to be_empty
@@ -170,6 +188,37 @@ RSpec.describe RailsAiContext::Introspectors::MiddlewareIntrospector do
 
     it "does not return an error" do
       expect(result[:error]).to be_nil
+    end
+
+    it "keeps a middleware file it could not read, with the error, when no exceptions app is set" do
+      path = File.join(@middleware_dir, "request_logger.rb")
+      allow(RailsAiContext::Introspectors::SourceIntrospector).to receive(:walk).and_call_original
+      allow(RailsAiContext::Introspectors::SourceIntrospector).to receive(:walk).with(path, anything).and_raise(RuntimeError, "boom")
+
+      expect(result[:custom_middleware]).to include({ file: "app/middleware/request_logger.rb", error: "boom" })
+    end
+
+    it "keeps a middleware file over max_file_size, with the reason it was not read" do
+      path = File.join(@middleware_dir, "bulky.rb")
+      File.write(path, "class Bulky\n  def initialize(app) = @app = app\n  def call(env) = @app.call(env)\nend\n#{'#' * 2_000}\n")
+      allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(1_000)
+
+      expect(result[:custom_middleware]).to include({ file: "app/middleware/bulky.rb", error: "unreadable or over max_file_size" })
+    end
+
+    it "lists an unread middleware file an initializer inserts once, under the inserted class" do
+      init = File.join(app.root.to_s, "config/initializers/bulky_mw.rb")
+      FileUtils.mkdir_p(File.dirname(init))
+      File.write(File.join(@middleware_dir, "bulky.rb"), "class Bulky\n  def initialize(app) = @app = app\n  def call(env) = @app.call(env)\nend\n#{'#' * 2_000}\n")
+      File.write(init, "Rails.application.config.middleware.use Bulky\n")
+      allow(RailsAiContext.configuration).to receive(:max_file_size).and_return(1_000)
+
+      bulky = result[:custom_middleware].select { |m| m[:file] == "app/middleware/bulky.rb" }
+
+      expect(bulky).to eq([ { file: "app/middleware/bulky.rb", class_name: "Bulky", error: "unreadable or over max_file_size" } ])
+      expect(result[:middleware_count][:custom]).to eq(3)
+    ensure
+      FileUtils.rm_f(init)
     end
   end
 
@@ -418,7 +467,8 @@ RSpec.describe RailsAiContext::Introspectors::MiddlewareIntrospector do
     it "does not list an inserted middleware that belongs to a gem" do
       names = introspector.call[:custom_middleware].map { |m| m[:class_name] }
 
-      expect(names).not_to include("ActionDispatch::Flash", "Rails::Rack::Logger")
+      # The initializer moves ActionDispatch::RemoteIp; ActionDispatch::Flash and Rails::Rack::Logger only mark where others go.
+      expect(names).not_to include("ActionDispatch::RemoteIp")
     end
 
     it "lists a class the initializer inserts and the directory scan already found only once" do
@@ -520,10 +570,10 @@ RSpec.describe RailsAiContext::Introspectors::MiddlewareIntrospector do
 
     it "does not parse a config.ru that only runs the app" do
       File.write(rackup, "# This file is used by Rack-based servers.\nrun Rails.application\n")
-      allow(RailsAiContext::AstCache).to receive(:parse).and_call_original
+      allow(RailsAiContext::AstCache).to receive(:parse_string).and_call_original
 
       expect(described_class.rackup(app.root.to_s)).to eq([])
-      expect(RailsAiContext::AstCache).not_to have_received(:parse).with(rackup)
+      expect(RailsAiContext::AstCache).not_to have_received(:parse_string)
     end
 
     it "says a config.ru Prism cannot make sense of was not read" do
@@ -546,5 +596,25 @@ RSpec.describe RailsAiContext::Introspectors::MiddlewareIntrospector do
     expect(static[:custom_middleware]).to be_an(Array)
     expect(static).to include(:unavailable_sections)
     expect(static[:unavailable]).to be_nil
+  end
+
+  it "lets a config file it cannot read raise rather than answer with no insertions" do
+    config_file = File.join(Rails.application.root.to_s, "config/application.rb")
+    File.write(config_file, "Rails.application.config.middleware.use RspecErrorTracker\n")
+    introspector = described_class.new(Rails.application)
+    allow(RailsAiContext::Introspectors::SourceIntrospector).to receive(:walk).and_call_original
+    allow(RailsAiContext::Introspectors::SourceIntrospector).to receive(:walk)
+      .with(config_file, anything).and_raise(Errno::EACCES, config_file)
+
+    expect { introspector.call }.to raise_error(Errno::EACCES)
+  ensure
+    FileUtils.rm_f(config_file)
+  end
+
+  it "lets a failing file read raise rather than report the section as needing a boot" do
+    introspector = described_class.new(RailsAiContext::StaticApp.new(IntrospectedFixture::ROOT))
+    allow(introspector).to receive(:exceptions_app).and_raise(RuntimeError, "boom")
+
+    expect { introspector.static_call }.to raise_error(RuntimeError, "boom")
   end
 end

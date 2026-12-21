@@ -25,12 +25,15 @@ module RailsAiContext
         new first_or_create seed
       ].freeze
 
-      def chained_calls(path)
-        @chained_calls ||= {}
-        @chained_calls[path] ||= SourceIntrospector.walk(path, {
-          chained: -> { Listeners::ChainedCallListener.new(*SEED_CALLS) }
-        })[:chained]
+      def walked(path)
+        @walked ||= {}
+        @walked[path] ||= SourceIntrospector.walk(path, {
+          chained: -> { Listeners::ChainedCallListener.new(*SEED_CALLS) },
+          sorted_loads: Listeners::SortedLoadListener
+        })
       end
+
+      def chained_calls(path) = walked(path)[:chained]
 
       def seed_paths
         @seed_paths ||= begin
@@ -44,9 +47,12 @@ module RailsAiContext
         return nil unless File.exist?(path)
 
         content = RailsAiContext::SafeFile.read(path)
-        return { exists: false, error: "unreadable" } unless content
+        # The file is there even when it cannot be read: say so, with why.
+        return { exists: true, error: "unreadable or over max_file_size" } unless content
 
         chained = chained_calls(path)
+        text = RubySource.without_comments(content)
+        code = RubySource.code_only(content)
 
         {
           exists: true,
@@ -60,12 +66,19 @@ module RailsAiContext
           uses_faker: content.match?(/Faker::/),
           uses_factory_bot: content.match?(/FactoryBot/),
           uses_csv: content.match?(/CSV\.|require.*csv/i),
-          loads_directory: content.match?(/Dir\[|Dir\.glob|load.*seeds/),
-          environment_conditional: content.match?(/Rails\.env/),
-          has_ordering: content.match?(/Dir\[.*\*\.rb\]\.sort|load\s+["'].*_\d+\.rb|require_relative\s+["'].*_\d+/)
+          # A load, a branch and an order are code, so a comment or a string naming one is no signal.
+          # Regex on code_only text, and on comment-free text where the match needs a path string but starts in code.
+          loads_directory: code.match?(/\bDir(?:\[|\.glob)/) || starts_in_code?(text, code, /\bload\b.*seeds/),
+          environment_conditional: code.match?(/\bRails\.env\b/),
+          has_ordering: walked(path)[:sorted_loads].any? || starts_in_code?(text, code, /\bload\s+["'].*_\d+\.rb|\brequire_relative\s+["'].*_\d+/)
         }
       rescue => e
-        { exists: false, error: e.message }
+        { exists: true, error: e.message }
+      end
+
+      def starts_in_code?(text, code, pattern)
+        text.scan(pattern) { return true unless code[Regexp.last_match.begin(0)] == " " }
+        false
       end
 
       def discover_seed_files

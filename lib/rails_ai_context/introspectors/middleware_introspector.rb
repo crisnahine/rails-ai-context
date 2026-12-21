@@ -8,7 +8,8 @@ module RailsAiContext
       extend StaticTier
       static_tier :alternate_source
 
-      # Only the two file facts. The stack and the count come from
+      # Only what the files say: the app's own middleware, the insertions its
+      # config makes, the exceptions app and config.ru. The stack and the count come from
       # app.middleware, and answering them from a rescue reported an app
       # with no middleware at all rather than an app nobody could ask.
       def static_call
@@ -20,8 +21,6 @@ module RailsAiContext
           rackup: rackup.presence,
           unavailable_sections: %w[middleware_stack middleware_count]
         }.compact
-      rescue StandardError
-        { unavailable: StaticTier.unavailable_reason }
       end
 
       # @return [Hash] custom middleware files and middleware stack analysis
@@ -45,7 +44,7 @@ module RailsAiContext
       def discover_custom_middleware(inserted)
         exceptions_class = @exceptions_app_name
         from_dirs = MIDDLEWARE_DIRS.flat_map { |dir| middleware_files(File.join(root, dir)) }
-                                   .reject { |entry| entry[:class_name] == exceptions_class }
+                                   .reject { |entry| exceptions_class && entry[:class_name] == exceptions_class }
         from_dirs + inserted_middleware_files(inserted, from_dirs)
       end
 
@@ -53,12 +52,20 @@ module RailsAiContext
       # classes, and the app owns one its autoload roots or its config declare.
       def inserted_middleware_files(inserted, already)
         seen = already.map { |entry| entry[:class_name] }
+        listed = already.to_h { |entry| [ entry[:file], entry ] }
         inserted.filter_map do |entry|
           next if entry[:action] == "delete" || seen.include?(entry[:middleware])
 
           autoloaded = PathResolver.file_for_constant(root, entry[:middleware])
           path = autoloaded || @declared_in_config&.dig(entry[:middleware])
           next unless path
+
+          # A file the directory pass could not read has no declared name; the insertion supplies it.
+          if (same = listed[path.sub("#{root}/", "")])
+            same[:class_name] ||= entry[:middleware]
+            seen << entry[:middleware]
+            next
+          end
 
           described = describe_middleware(path, entry[:middleware])
           # A config file that reopens a gem's class (`class Rack::Attack` adding throttles)
@@ -92,7 +99,9 @@ module RailsAiContext
       # The name comes from the declaration: a class under lib/middleware may
       # be `Middleware::RequestTracker` or a bare `RequestTracker`.
       def describe_middleware(path, name = nil)
-        content = RailsAiContext::SafeFile.read(path) or return nil
+        content = RailsAiContext::SafeFile.read(path)
+        return { file: path.sub("#{root}/", ""), class_name: name, error: "unreadable or over max_file_size" }.compact unless content
+
         own_name = (name || File.basename(path, ".rb").camelize).split("::").last
         class_name = name || declared_name(content, own_name)
 
@@ -115,15 +124,17 @@ module RailsAiContext
         }
 
         # Vocabulary matching, not structure: what a middleware body talks
-        # about is the signal, and no AST node carries that. Regex stays.
+        # about is the signal, and no AST node carries that. Regex stays, on
+        # the code alone, so a comment does not tag the middleware.
+        code = RubySource.without_comments(content)
         patterns = []
-        patterns << "authentication" if content.match?(/auth|token|session|jwt/i)
-        patterns << "rate_limiting" if content.match?(/rate.?limit|throttl/i)
-        patterns << "logging" if content.match?(/log|Logger/i)
-        patterns << "cors" if content.match?(/cors|origin|Access-Control/i)
-        patterns << "caching" if content.match?(/cache|Cache-Control|etag/i)
-        patterns << "error_handling" if content.match?(/rescue|error|exception/i)
-        patterns << "tenant" if content.match?(/tenant|subdomain|account/i)
+        patterns << "authentication" if code.match?(/auth|token|session|jwt/i)
+        patterns << "rate_limiting" if code.match?(/rate.?limit|throttl/i)
+        patterns << "logging" if code.match?(/log|Logger/i)
+        patterns << "cors" if code.match?(/cors|origin|Access-Control/i)
+        patterns << "caching" if code.match?(/cache|Cache-Control|etag/i)
+        patterns << "error_handling" if code.match?(/rescue|error|exception/i)
+        patterns << "tenant" if code.match?(/tenant|subdomain|account/i)
         info[:detected_patterns] = patterns if patterns.any?
 
         info
@@ -224,8 +235,6 @@ module RailsAiContext
         exceptions, stack = additions.uniq.partition { |entry| entry[:action] == "exceptions_app" }
         @exceptions_app_name = exceptions.last&.dig(:middleware)
         stack
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "detect_middleware_from_initializers")
       end
 
       def categorize_middleware(name)

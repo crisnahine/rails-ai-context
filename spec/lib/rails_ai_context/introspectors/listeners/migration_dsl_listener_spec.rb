@@ -92,4 +92,16 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::MigrationDslListener do
     expect(results[0][:location]).to eq(1)
     expect(results[1][:location]).to eq(2)
   end
+
+  it "extracts add_column with type and multiple keyword options" do
+    results = parse_and_dispatch('add_column :users, :role, :integer, default: 0, null: false')
+
+    expect(results.size).to eq(1)
+    result = results.first
+    expect(result[:action]).to eq(:add_column)
+    expect(result[:table]).to eq("users")
+    expect(result[:column]).to eq("role")
+    expect(result[:column_type]).to eq("integer")
+    expect(result[:options]).to include(default: 0, null: false)
+  end
 end

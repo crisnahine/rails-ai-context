@@ -118,14 +118,19 @@ module RailsAiContext
         AUTO_LOADING = /(?:eager|lazy)LoadControllersFrom|stimulus-loading/
 
         def auto_registers?(root)
-          homes = PathResolver.dirs_for(root, "app/javascript").select { |js_root| Dir.exist?(File.join(js_root, "controllers")) }
-          return false if homes.empty?
+          auto_loaded_roots(root).any?
+        end
 
-          homes.any? { |js_root|
+        # The JS roots whose `controllers` folder stimulus-loading registers by path.
+        def auto_loaded_roots(root)
+          homes = PathResolver.dirs_for(root, "app/javascript").select { |js_root| Dir.exist?(File.join(js_root, "controllers")) }
+          return homes if AssetPipelineIntrospector.importmap_pins(root).include?("@hotwired/stimulus-loading")
+
+          homes.select { |js_root|
             %w[index.js index.ts].any? { |name|
               RailsAiContext::SafeFile.read(File.join(js_root, "controllers", name))&.match?(AUTO_LOADING)
             }
-          } || AssetPipelineIntrospector.importmap_pins(root).include?("@hotwired/stimulus-loading")
+          }
         end
 
         # A test registers whatever name it likes for its fixture DOM, so
@@ -159,7 +164,9 @@ module RailsAiContext
 
         # One identifier per controller across every code root, the app's own tree first; a
         # controller left without a free name is qualified by its code root and marked a guess.
-        def resolve_names(paths, referenced, registered = {}, root: nil, loader_dirs: [])
+        # `loaded_roots` are the JS roots a loader registers by path; nil when unknown. A controller in the rails-new
+        # home that no loader reads connects only under the names the app registers it by.
+        def resolve_names(paths, referenced, registered = {}, root: nil, loader_dirs: [], loaded_roots: nil)
           derived = paths.map { |path, js_root| [ path, js_root, identifier_for(path, js_root) ] }
                          .sort_by { |path, js_root, (_name, guess)| [ code_root_of(js_root).count("/"), guess ? 1 : 0, path ] }
           claimed = derived.map { |_path, _js_root, (name, _guess)| name }.to_set
@@ -170,9 +177,10 @@ module RailsAiContext
             taken << name
           }
 
-          derived.each do |path, _js_root, (name, guess)|
+          derived.each do |path, js_root, (name, guess)|
             next if taken.include?(name)
             next if guess && !referenced.include?(name) && !Array(registered[path]).include?(name)
+            next if !guess && loaded_roots && !loaded_roots.include?(js_root) && Array(registered[path]).any? && !Array(registered[path]).include?(name)
 
             assign.call(path, name, false)
           end
@@ -375,14 +383,16 @@ module RailsAiContext
         return { controllers: [], cross_controller_composition: [] } if paths.empty? && packages.empty?
 
         scan = scan_templates
+        loaded_roots = self.class.auto_loaded_roots(root)
         names = self.class.resolve_names(paths, scan[:identifiers], registered[:files], root: root.to_s,
-                                                                                         loader_dirs: self.class.loader_dirs_in(root))
+                                                                                         loader_dirs: self.class.loader_dirs_in(root),
+                                                                                         loaded_roots: loaded_roots)
         controllers = paths.filter_map { |path, js_root| parse_controller(path, js_root, names[path]) }
         taken = controllers.map { |c| c[:name] }.to_set
 
         {
           controllers: controllers + packages.reject { |entry| taken.include?(entry[:name]) },
-          auto_registers: self.class.auto_registers?(root),
+          auto_registers: loaded_roots.any?,
           cross_controller_composition: scan[:compositions]
         }
       end
@@ -397,11 +407,12 @@ module RailsAiContext
         relative = path.sub("#{root}/", "")
         name, inferred = resolved
         content = RailsAiContext::SafeFile.read(path)
-        return { name: File.basename(path), error: "unreadable" } unless content
+        return unread_controller(path, js_root, name, relative, "not read (unreadable or over max_file_size)") unless content
         return nil unless self.class.stimulus?(path, js_root, root.to_s, aliases, content)
 
         path_name = self.class.identifier_for(path, js_root).first
         code = self.class.js_code(content)
+        methods = class_methods(code)
 
         {
           name: name,
@@ -412,19 +423,25 @@ module RailsAiContext
           file: relative,
           targets: static_array(code, "targets", /["'](\w+)["']/),
           values: extract_values(content),
-          actions: extract_actions(code),
+          actions: extract_actions(methods),
           # The methods the controller calls on itself (`this.render()`): one
           # no markup names is a helper the copy-paste markup leaves out.
           self_calls: code.scan(/\bthis\.(\w+)\s*\(/).flatten.uniq.presence,
           outlets: static_array(code, "outlets", /["']([^"']+)["']/),
           classes: static_array(code, "classes", /["']([^"']+)["']/),
-          lifecycle: extract_lifecycle(code),
+          lifecycle: extract_lifecycle(methods),
           import_graph: extract_import_graph(code),
-          complexity: extract_complexity(content),
+          complexity: extract_complexity(content, methods),
           turbo_event_listeners: extract_turbo_event_listeners(code)
         }.compact
       rescue => e
-        { name: File.basename(path), error: e.message }
+        unread_controller(path, js_root, name, relative, e.message)
+      end
+
+      # A controller the walk could not read keeps the identifier markup uses and
+      # its file, so a lookup by either finds it and the entry says why it is thin.
+      def unread_controller(path, js_root, name, relative, error)
+        { name: name || self.class.identifier_for(path, js_root).first, file: relative, error: error }
       end
 
       def static_array(content, name, pattern)
@@ -441,11 +458,25 @@ module RailsAiContext
         object_entries(span[1...-1]).each_with_object({}) do |(name, value), values|
           if value.start_with?("{")
             inner = object_entries(value[1...-1]).to_h
-            type = inner["type"].to_s[/\A\w+/] || "Object"
+            type = inner["type"].to_s[/\A\w+/] || (inner["default"] && default_type(inner["default"])) || "Object"
             values[name] = inner["default"] ? "#{type} (default: #{inner['default']})" : type
           elsif (type = value[/\A[A-Z]\w*/])
             values[name] = type
+          elsif (type = default_type(value))
+            values[name] = "#{type} (default: #{value})"
           end
+        end
+      end
+
+      # The type Stimulus infers from a default alone, as its
+      # parseValueTypeDefault does: `count: 0` and `{ default: 0 }` are Numbers.
+      def default_type(literal)
+        case literal
+        when /\A(?:true|false)\z/ then "Boolean"
+        when /\A[-+]?(?:\d|\.\d)/ then "Number"
+        when /\A["'`]/ then "String"
+        when /\A\[/ then "Array"
+        when /\A\{/ then "Object"
         end
       end
 
@@ -468,8 +499,8 @@ module RailsAiContext
       # an action and pasted as `click->cart#quantityValueChanged`.
       CHANGE_CALLBACK = /\A\w+(?:ValueChanged|TargetConnected|TargetDisconnected|OutletConnected|OutletDisconnected)\z/
 
-      def extract_actions(code)
-        class_methods(code).reject { |m| %w[constructor connect disconnect initialize if else for while switch catch function].include?(m) || m.match?(CHANGE_CALLBACK) }
+      def extract_actions(methods)
+        methods.reject { |m| %w[constructor connect disconnect initialize if else for while switch catch function].include?(m) || m.match?(CHANGE_CALLBACK) }
       end
 
       DEFAULT_CLASS = /\bexport\s+default\s+class\b[^{]*\{/
@@ -504,34 +535,23 @@ module RailsAiContext
 
       def extract_import_graph(code)
         code.scan(STATIC_IMPORT).flatten
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "extract_import_graph")
       end
 
-      JS_KEYWORDS = %w[if else for while switch catch function].freeze
-
-      def extract_complexity(content)
+      # The methods counted are the ones actions and lifecycle come from, so
+      # the two lines get_stimulus prints next to each other agree.
+      def extract_complexity(content, methods)
         loc = content.lines.count { |line| line.strip.length > 0 }
-        methods = content.scan(/^\s+(?:async\s+)?(\w+)\s*\([^)]*\)\s*\{/).flatten
-        method_count = methods.count { |m| !JS_KEYWORDS.include?(m) }
-        { loc: loc, method_count: method_count }
-      rescue => e
-        RailsAiContext.debug_fail(e, { loc: 0, method_count: 0 }, label: "extract_complexity")
+        { loc: loc, method_count: methods.size }
       end
 
       def extract_turbo_event_listeners(content)
         events = content.scan(/["']turbo:([\w:-]+)["']/).flatten.uniq
         events.map { |e| "turbo:#{e}" }
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "extract_turbo_event_listeners")
       end
 
-      def extract_lifecycle(code)
-        methods = class_methods(code)
+      def extract_lifecycle(methods)
         hooks = (methods & %w[connect disconnect initialize]) + methods.grep(CHANGE_CALLBACK).uniq
         hooks.any? ? hooks : nil
-      rescue => e
-        RailsAiContext.debug_fail(e, nil, label: "extract_lifecycle")
       end
 
       # One pass: the elements that combine controllers, and every identifier
@@ -556,8 +576,6 @@ module RailsAiContext
         end
 
         { compositions: compositions.uniq, identifiers: identifiers }
-      rescue => e
-        RailsAiContext.debug_fail(e, { compositions: [], identifiers: Set.new }, label: "scan_templates")
       end
     end
   end

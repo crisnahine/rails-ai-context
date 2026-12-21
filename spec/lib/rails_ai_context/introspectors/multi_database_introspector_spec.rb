@@ -372,26 +372,25 @@ RSpec.describe RailsAiContext::Introspectors::MultiDatabaseIntrospector do
     end
   end
 
+  # Only the app booted at Rails.root reads the live configurations, so the
+  # test runs on Rails.application; spec/internal/config/database.yml is the file.
   describe "a boot that failed, so the live configurations are empty" do
     it "falls back to the file rather than reporting no databases" do
-      allow(ActiveRecord::Base.configurations).to receive(:configs_for).and_return([])
-      Dir.mktmpdir do |dir|
-        FileUtils.mkdir_p(File.join(dir, "config"))
-        File.write(File.join(dir, "config", "database.yml"), <<~YAML)
-          #{Rails.env}:
-            primary:
-              adapter: postgresql
-            replica:
-              adapter: postgresql
-              replica: true
-        YAML
+      allow(ActiveRecord::Base).to receive(:configurations).and_return(ActiveRecord::DatabaseConfigurations.new({}))
 
-        result = described_class.new(RailsAiContext::StaticApp.new(dir)).call
+      result = described_class.new(Rails.application).call
 
-        expect(result[:databases].map { |d| d[:name] }).to eq([ "primary", "replica" ])
-        expect(result[:replicas]).to eq([ { name: "replica", adapter: "postgresql" } ])
-        expect(result[:multi_db]).to be(true)
-      end
+      expect(result[:databases]).to eq([ { name: "primary", adapter: "sqlite3" } ])
+      expect(result[:multi_db]).to be(false)
+    end
+  end
+
+  describe "an app database list that cannot be read" do
+    it "raises rather than answering no databases" do
+      allow(RailsAiContext::AppDatabases).to receive(:for).and_raise(RuntimeError, "boom")
+
+      expect { described_class.new(Rails.application).call }.to raise_error(RuntimeError, "boom")
+      expect { described_class.new(Rails.application).listing }.to raise_error(RuntimeError, "boom")
     end
   end
 
@@ -536,7 +535,11 @@ RSpec.describe RailsAiContext::Introspectors::MultiDatabaseIntrospector do
     it "does not read a shard_count setting as a shard" do
       sharding = sharding_for("production:\n  primary:\n    database: app\n    shard_count: 4\n")
 
-      expect(sharding).not_to have_key(:shard_names)
+      expect(sharding).to be_nil
+    end
+
+    it "reports no sharding where only a comment names the word" do
+      expect(sharding_for("production:\n  primary:\n    database: app\n  # no shards yet\n")).to be_nil
     end
 
     it "reads the guide's shard entries under the environment, leaving out their replicas" do

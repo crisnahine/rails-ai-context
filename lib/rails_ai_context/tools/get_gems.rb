@@ -5,32 +5,21 @@ module RailsAiContext
     class GetGems < BaseTool
       tool_name "rails_get_gems"
       section_renderer!
-      description "Get notable gems from Gemfile.lock grouped by category (auth, jobs, frontend, API, database, testing, deploy and more). " \
-        "Use when: checking what libraries are available before adding a dependency, or understanding the tech stack. " \
-        "Filter with category:\"auth\" or category:\"database\". Omit for all categories."
 
       input_schema(
         properties: {
           category: {
             type: "string",
-            enum: Introspectors::GemIntrospector::NOTABLE_GEMS.values.map { |gem| gem[:category].to_s }.uniq + %w[all],
-            description: "Filter by category. Default: all."
+            enum: Introspectors::GemIntrospector::NOTABLE_GEMS.values.map { |gem| gem[:category].to_s }.uniq + %w[all]
           },
-          offset: {
-            type: "integer",
-            description: "Skip this many gems for pagination. Default: 0."
-          },
-          limit: {
-            type: "integer",
-            description: "Max gems to return. Default: 50."
-          }
+          offset: { type: "integer" },
+          limit: { type: "integer" }
         }
       )
 
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
-
       # A `config/initializers/` hint is resolved through PathResolver, so the
       # spelling the app uses (a load-order prefix, a hyphen) still matches.
+      # Keyed by GemIntrospector::NOTABLE_GEMS names: only those gems are listed.
       GEM_CONFIG_HINTS = {
         "devise" => [ "config/initializers/devise.rb" ],
         "pundit" => "app/policies/",
@@ -46,11 +35,9 @@ module RailsAiContext
         "solid_queue" => %w[config/queue.yml config/recurring.yml],
         "redis" => [ "config/initializers/redis.rb" ],
         "stripe" => [ "config/initializers/stripe.rb" ],
-        "sentry-ruby" => [ "config/initializers/sentry.rb" ],
-        "rollbar" => [ "config/initializers/rollbar.rb" ],
+        "sentry-rails" => [ "config/initializers/sentry.rb" ],
         "aws-sdk-s3" => %w[config/storage.yml],
         "pg_search" => "app/models/ (include PgSearch::Model)",
-        "elasticsearch-rails" => [ "config/initializers/elasticsearch.rb" ],
         "pagy" => [ "config/initializers/pagy.rb" ],
         "kaminari" => [ "config/initializers/kaminari_config.rb" ],
         "rack-cors" => [ "config/initializers/cors.rb" ],

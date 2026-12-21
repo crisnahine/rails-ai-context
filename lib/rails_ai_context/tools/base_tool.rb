@@ -20,7 +20,7 @@ module RailsAiContext
       # ── Auto-registration ────────────────────────────────────────────
       # Every subclass is tracked automatically via inherited.
       # BaseTool itself is abstract - only concrete tools are registered.
-      # Thread-safe: Mutex guards @descendants and @eager_loaded.
+      # Thread-safe: Mutex guards @descendants. @eager_loaded is set without it (see eager_load!).
       @descendants = []
       @abstract = true
       @registry_mutex = Mutex.new
@@ -54,7 +54,10 @@ module RailsAiContext
         end
 
         # A class that renders one rails_get_config section: called through
-        # that tool, and so never registered under its own name.
+        # that tool, and so never registered under its own name. It carries no
+        # description or annotations, which nothing would show: rails_get_config
+        # publishes the section's, from its Section summary in GetConfig. Its
+        # input_schema names the parameters a call checks.
         def section_renderer!
           abstract!
         end
@@ -96,6 +99,8 @@ module RailsAiContext
 
       # Per thread, one list per running tool call of the composed tools it left out.
       LEFT_OUT = :rails_ai_context_left_out
+      # Per thread, the composed tool asked to leave its Schema Hints block out.
+      HINTS_LEFT_OUT = :rails_ai_context_hints_left_out
 
       # What a server last saw of its app's files (a Fingerprinter::Snapshot),
       # when the check now running began, and when the last finished one
@@ -185,9 +190,15 @@ module RailsAiContext
 
         # What a job's or a service's source does beyond its return value.
         def side_effects_of(source)
+          scope = side_effect_scope
+          Introspectors::SideEffects.of(source, enqueue_helpers, models: scope.models, columns: scope.columns)
+        end
+
+        # The app's model names and column names, which tell a record from a value in SideEffects.
+        def side_effect_scope
           models = RunCache.fetch([ :app_model_names, rails_app.root.to_s ]) { Introspectors::SourceScan.model_names(rails_app.root.to_s) }
           columns = Payload.schema_tables(Payload.section(cached_context, :schema)).flat_map { |_, _, table| Array(table[:columns]).map { |column| column[:name].to_s } }.to_set
-          Introspectors::SideEffects.of(source, enqueue_helpers, models: models, columns: columns)
+          Introspectors::SideEffects::Scope.new(models, columns)
         end
 
         # Cache introspection results with TTL + fingerprint invalidation.
@@ -229,9 +240,16 @@ module RailsAiContext
             # covers edits made while the 40 introspectors ran, and the next
             # caller reads a stale context as fresh.
             mark = Fingerprinter.mark(rails_app)
-            SHARED_CACHE[:context] = RailsAiContext.introspect
+            SHARED_CACHE[:building] = {}
+            begin
+              SHARED_CACHE[:context] = RailsAiContext.introspect
+              built = SHARED_CACHE[:building]
+            ensure
+              SHARED_CACHE.delete(:building)
+            end
             SHARED_CACHE[:timestamp] = now
             SHARED_CACHE[:fingerprint] = mark
+            (SHARED_CACHE[:kept] ||= {}).merge!(built.transform_values { |value| { mark: mark, value: value } }) if mark
             SHARED_CACHE[:context].deep_dup
           end
         end
@@ -256,9 +274,11 @@ module RailsAiContext
         end
 
         # kept_with_context for a reader below the tools, which never introspects or waits: with no context held or the
-        # cache busy, it reads anew. Every call shares the value, so it is frozen whole.
+        # cache busy, it reads anew. Every call shares the value, so it is frozen whole. A value the context's own
+        # build reads is kept with that context.
         def kept_beside_context(key)
           mutex = SHARED_CACHE[:mutex]
+          return SHARED_CACHE[:building][key] = Ractor.make_shareable(yield) if mutex.owned? && SHARED_CACHE[:building]
           return yield unless mutex.try_lock
 
           begin
@@ -305,6 +325,7 @@ module RailsAiContext
         # A server that cannot read its files still serves; it only goes
         # without the check.
         def check_files_per_call!(app)
+          CodeReloader.watch_routes_reload(app.routes_reloader) if app.respond_to?(:routes_reloader)
           snapshot = Fingerprinter::Snapshot.new(app.root)
           snapshot.changed?
           FILE_CHECK[:mutex].synchronize { FILE_CHECK.merge!(snapshot: snapshot, running: nil, finished: nil) }
@@ -422,7 +443,7 @@ module RailsAiContext
           with_session(session_from(env), &block)
         end
 
-        def session_record(tool_name, params, summary = nil)
+        def session_record(tool_name, params)
           params = recorded_params(params)
           SESSION_CONTEXT[:mutex].synchronize do
             bucket = touch_session
@@ -434,7 +455,6 @@ module RailsAiContext
             if existing
               existing[:call_count] = (existing[:call_count] || 1) + 1
               existing[:last_timestamp] = Time.now.iso8601
-              existing[:summary] = summary if summary
               bucket[key] = existing
             else
               bucket[key] = {
@@ -442,8 +462,7 @@ module RailsAiContext
                 params: params,
                 call_count: 1,
                 asked: SESSION_CONTEXT[:asked] += 1,
-                timestamp: Time.now.iso8601,
-                summary: summary
+                timestamp: Time.now.iso8601
               }
               drop_oldest_queries(bucket)
             end
@@ -529,6 +548,8 @@ module RailsAiContext
         end
 
         # Standardized pagination: slice items with offset/limit and produce a consistent hint.
+        # Every page of a list longer than one page carries the cache_key, the last
+        # included, so an agent can tell the data changed between pages.
         # Returns { items:, hint:, total:, offset:, limit: }
         # `noun` names what is being counted and `truncated` marks a total that
         # is itself a cap, so the hint cannot restate a cut list as a whole one.
@@ -541,13 +562,16 @@ module RailsAiContext
           counted = noun ? count_phrase(total, noun) : total.to_s
           counted = floor_phrase(counted) if truncated
 
-          hint = if sliced.empty? && total > 0
-            "_No items at offset #{offset}. Total: #{counted}._"
+          lines = if sliced.empty? && total > 0
+            [ "_No items at offset #{offset}. Total: #{counted}._" ]
           elsif offset + limit < total
-            "_Showing #{offset + 1}-#{offset + sliced.size} of #{counted}. Use offset:#{offset + limit} for next page._"
+            [ "_Showing #{offset + 1}-#{offset + sliced.size} of #{counted}. Use offset:#{offset + limit} for next page._" ]
           else
-            ""
+            []
           end
+          key = cache_key if total.positive? && (total > limit || offset.positive?)
+          lines << "_cache_key: #{key}_" if key
+          hint = lines.join("\n")
 
           { items: sliced, hint: hint, total: total, offset: offset, limit: limit }
         end
@@ -742,15 +766,47 @@ module RailsAiContext
           marked?(response, :definition_missing)
         end
 
-        def marked_response(text, key, suffix: nil)
+        # An answer with schema hints says so in `_meta`: `hydrated` when its
+        # text carries the block, `hint_models` for the models the hints name,
+        # so a composer builds one block for all its sections from the names.
+        def hinted_response(text, hydration)
+          return text_response(text) unless hydration&.any?
+
+          marks = { hint_models: hydration.hints.map(&:model_name) }
+          marks[:hydrated] = true unless hints_left_out?
+          marked_response(text, marks)
+        end
+
+        def hydrated?(response)
+          marked?(response, :hydrated)
+        end
+
+        def hint_models(response)
+          Array(response_meta(response)[:hint_models])
+        end
+
+        # The Schema Hints block, or "" when there are no hints or the composer asked for none.
+        def hints_block(hydration)
+          return "" if hints_left_out?
+
+          Hydrators::HydrationFormatter.format(hydration)
+        end
+
+        def hints_left_out?
+          Thread.current[BaseTool::HINTS_LEFT_OUT] == self
+        end
+
+        # `marks` is one key, or a hash of them for `_meta`.
+        def marked_response(text, marks, suffix: nil)
           answered = text_response(text, suffix: suffix)
-          MCP::Tool::Response.new(answered.content, error: answered.error?, meta: { key => true })
+          meta = marks.is_a?(Hash) ? marks : { marks => true }
+          MCP::Tool::Response.new(answered.content, error: answered.error?, meta: meta.empty? ? nil : meta)
         end
 
         def marked?(response, key)
           response_meta(response)[key] ? true : false
         end
-        private :marked_response, :marked?
+        private :marked_response, :marked?, :hinted_response, :hints_block, :hints_left_out?
 
         def response_meta(response)
           meta = response.meta if response.respond_to?(:meta)
@@ -766,16 +822,28 @@ module RailsAiContext
           [ static_tier_banner, stale_code_banner ].compact.reduce(text) { |stripped, banner| stripped.gsub(banner, "") }
         end
 
-        # One-line banner listing introspectors that failed during context
-        # generation. Aggregate tools append this so AI clients know which
-        # sections are missing rather than empty.
+        # A banner naming the introspectors that failed during context
+        # generation and the collectors that failed inside a section.
+        # Aggregate tools append this so AI clients know what is missing
+        # rather than empty.
         def introspection_warnings_note(ctx)
           warnings = ctx.is_a?(Hash) ? ctx[:_warnings] : nil
           return nil unless warnings.is_a?(Array) && warnings.any?
 
-          failed = warnings.map { |w| w[:introspector] }.compact.join(", ")
-          "\n\n---\n_Partial context: introspection failed for #{failed}. " \
-            "Data from those sections is missing, not empty._"
+          parts, sections = warnings.partition { |w| w[:collector] }
+          # The partial banner already names the failures of a section this answer read.
+          read = partial_sections.map(&:to_s)
+          parts = parts.reject { |w| read.include?(w[:introspector].to_s) }
+          notes = []
+          if sections.any?
+            notes << "_Partial context: introspection failed for #{sections.map { |w| w[:introspector] }.compact.join(", ")}. " \
+              "Data from those sections is missing, not empty._"
+          end
+          if parts.any?
+            notes << "_Partial sections: #{parts.map { |w| "#{w[:collector]} failed in #{w[:introspector]} (#{w[:error]})" }.join("; ")}. " \
+              "What those parts read is missing, not empty._"
+          end
+          notes.any? ? "\n\n---\n#{notes.join("\n")}" : nil
         end
 
         # Short honest line for a context section that could not be produced
@@ -856,6 +924,25 @@ module RailsAiContext
         # missing or failing answer is the one placed to report it.
         def report_banner
           "\n\n---\n_#{REPORT_NOTE}_"
+        end
+
+        # The collectors that failed in a section this answer reads, so a part
+        # of it that raised reads as missing rather than as none (ADR 0015).
+        def partial_section_banner
+          notes = partial_section_notes
+          notes.any? ? "\n\n---\n#{notes.map { |note| "_#{note}_" }.join("\n")}" : nil
+        end
+
+        def partial_section_notes
+          sections = partial_sections
+          return [] if sections.empty?
+
+          sections.flat_map { |key| SectionFetch.partial_notes(cached_context, key) }
+        end
+
+        # None for a composed tool: the composer's answer names them, once, at its end.
+        def partial_sections
+          Array(Thread.current[LEFT_OUT]).size > 1 ? [] : SectionFetch.open_sections
         end
 
         # One banner per response in static tier: consumers must never
@@ -1034,9 +1121,13 @@ module RailsAiContext
           (full.any? ? full : short).sort_by { |a| [ a.length, a ] }
         end
 
-        # Cache key for paginated responses - lets agents detect stale data between pages
+        # Cache key for paginated responses - lets agents detect stale data between pages.
+        # A tool that never built the context fingerprints the files the same way;
+        # nil when they cannot be read, since a fixed stand-in would read as unchanged.
         def cache_key
-          SHARED_CACHE[:fingerprint]&.digest || "none"
+          SHARED_CACHE[:fingerprint]&.digest || RunCache.fetch([ :cache_key ]) { Fingerprinter.compute(rails_app) }
+        rescue StandardError => e
+          RailsAiContext.debug_fail(e, nil, label: "cache_key")
         end
 
         # Payload keys, so the rule lives beside the payload readers that need
@@ -1100,6 +1191,13 @@ module RailsAiContext
           labels.find { |key| RailsAiContext::FixtureKeys.name?(key) }
         rescue SystemCallError => e
           RailsAiContext.debug_fail(e, nil, label: "fixture_key_for")
+        end
+
+        # Devise's own setup includes its test helpers once, in test_helper.rb
+        # or a support file, which the test introspector reads into
+        # test_helper_setup. Every surface that writes a Devise test asks here.
+        def devise_app?(tests_data)
+          tests_data[:test_helper_setup]&.any? { |h| h.include?("Devise") } || false
         end
 
         # Fixture set from `set_fixture_class`, then the table name, then the pluralized class
@@ -1263,10 +1361,10 @@ module RailsAiContext
         # every response - caller-suffixed or not - ends with it, and so does
         # the note that app code changed under a server that cannot reload.
         def text_response(text, suffix: nil)
-          suffix = [ suffix, static_tier_banner, stale_code_banner ].compact.join
+          suffix = [ suffix, partial_section_banner, static_tier_banner, stale_code_banner ].compact.join
           suffix = nil if suffix.empty?
 
-          record_call(text)
+          record_call
 
           max = RailsAiContext.configuration.max_tool_response_chars
           if max && text.length > max
@@ -1319,6 +1417,15 @@ module RailsAiContext
 
           Thread.current[BaseTool::LEFT_OUT]&.last&.push(tool.tool_name)
           MCP::Tool::Response.new([ { type: "text", text: "" } ], meta: { empty: true })
+        end
+
+        # A section whose Schema Hints the composer folds into its own one block.
+        def compose_without_hints(tool, **args)
+          previous = Thread.current[BaseTool::HINTS_LEFT_OUT]
+          Thread.current[BaseTool::HINTS_LEFT_OUT] = tool
+          compose(tool, **args)
+        ensure
+          Thread.current[BaseTool::HINTS_LEFT_OUT] = previous
         end
 
         def left_out_note(names)
@@ -1393,6 +1500,7 @@ module RailsAiContext
         # Key the static-tier note rides under in a JSON body. Underscored the
         # way JsonBudget's own report key is, so a reader tells it from data.
         STATIC_TIER_KEY = "_static_tier"
+        PARTIAL_KEY = "_partial"
         STALE_CODE_KEY = "_stale_code"
         REPORT_KEY = "_report"
 
@@ -1401,7 +1509,7 @@ module RailsAiContext
         # elements instead, and the notes ride under reserved keys.
         def json_response(data)
           text = JsonBudget.generate(json_notes(data), RailsAiContext.configuration.max_tool_response_chars)
-          record_call(text)
+          record_call
           MCP::Tool::Response.new([ { type: "text", text: text } ])
         end
 
@@ -1412,7 +1520,7 @@ module RailsAiContext
         def json_notes(data)
           return data unless data.is_a?(Hash)
 
-          data.merge({ STATIC_TIER_KEY => static_tier_note, STALE_CODE_KEY => stale_code_note,
+          data.merge({ PARTIAL_KEY => partial_section_notes.presence, STATIC_TIER_KEY => static_tier_note, STALE_CODE_KEY => stale_code_note,
                       REPORT_KEY => (REPORT_NOTE if RailsAiContext.configuration.report_issue_line) }.compact)
         end
 
@@ -1421,28 +1529,28 @@ module RailsAiContext
         # (non-zero exit). Mirrors the SafeCall rescue wrapper. Use for an
         # execution failure, and for a path refused on policy - outside the
         # app, a traversal, a sensitive file - which is a request the tool
-        # would not answer. Guidance and "found nothing" stay informational
-        # via text_response and empty_response.
+        # would not answer, and for a call it cannot answer as asked (a
+        # parameter missing or a value it cannot use). Guidance and "found
+        # nothing" stay informational via text_response and empty_response.
         def error_response(text)
-          text += [ static_tier_banner, stale_code_banner ].compact.join
+          text += [ partial_section_banner, static_tier_banner, stale_code_banner ].compact.join
           MCP::Tool::Response.new([ { type: "text", text: cli_form(text) } ], error: true)
+        end
+
+        # The locales the app makes available, which a view file's name may carry (ViewFile),
+        # read only when a name needs them, from where the introspectors read them.
+        def view_locales
+          -> { Introspectors::I18nIntrospector.available_locales(rails_app) }
         end
 
         private
 
         # The locale and variant a view file renders for, reading the locales the app makes available.
         def view_alternate_of(path)
-          RailsAiContext::ViewFile.alternate_of(path, RailsAiContext::RunCache.fetch([ :view_locales ]) { available_locales })
+          RailsAiContext::ViewFile.alternate_of(path, view_locales)
         end
 
         def booted_app? = Introspectors::Base.booted?(rails_app)
-
-        # Booted, as I18n holds them; unbooted, as the i18n section read them from config or the locale files.
-        def available_locales
-          return I18n.available_locales.map(&:to_s) if booted_app? && defined?(I18n)
-
-          Array(RailsAiContext::Payload.section(cached_context, :i18n)&.dig(:available_locales)).map(&:to_s)
-        end
 
         STORAGE_UNITS = %w[Bytes KB MB GB TB PB EB ZB].freeze
 
@@ -1462,13 +1570,12 @@ module RailsAiContext
         # can list it: the call SafeCall says the client made, once, with its
         # own params. A tool another tool called answers it, not the client.
         # SessionContext itself is skipped to avoid recursion.
-        def record_call(text)
+        def record_call
           call = Thread.current[:rails_ai_context_call]
           return unless call && call[:tool].equal?(self) && !call[:recorded]
           return unless respond_to?(:tool_name) && tool_name != "rails_session_context"
 
-          summary = text.lines.first&.strip&.truncate(80)
-          session_record(tool_name, call[:params], summary)
+          session_record(tool_name, call[:params])
           call[:recorded] = true
         end
 
@@ -1529,7 +1636,7 @@ module RailsAiContext
         #   (b) not a sensitive file via symlink indirection
         # `real_dir` and `real_root` must already be realpath-resolved.
         # Returns the realpath string (use for File.size / safe_read) or nil if rejected.
-        # Per CLAUDE.md Security Conventions - callers should perform all subsequent
+        # The checks are SafePath's (docs/ARCHITECTURE.md). Callers should perform all subsequent
         # file operations on the returned realpath, not the original glob path.
         def safe_glob_realpath(file_path, real_dir, real_root)
           real = File.realpath(file_path).to_s

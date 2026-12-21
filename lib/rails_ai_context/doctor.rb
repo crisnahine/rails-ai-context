@@ -268,7 +268,7 @@ module RailsAiContext
       else
         Check.new(name: "Pending migrations", status: :fail,
           message: "#{pending_phrase(pending, databases)} - schema data will be stale",
-          fix: "Run `#{database_task("db:migrate")}`#{where_tasks_run}")
+          fix: "Run `#{database_task("db:migrate")}`#{at_engine}")
       end
     end
 
@@ -314,7 +314,7 @@ module RailsAiContext
       said << pending_phrase(pending, databases) if pending.any?
 
       fixes = []
-      fixes << "Run `#{database_task("db:prepare")}`#{where_tasks_run}" if missing.any? || pending.any?
+      fixes << "Run `#{database_task("db:prepare")}`#{at_engine}" if missing.any? || pending.any?
       unloaded, down = failing.partition { |db| db[:error].is_a?(AppDatabases::AdapterMissing) }
       fixes.concat(unloaded.map { |db| db[:error].advice.chomp(".") }.uniq)
       fixes << "Start the database server, or fix its settings in #{fix_path(File.join(app.root.to_s, "config/database.yml"))}" if down.any?
@@ -329,12 +329,8 @@ module RailsAiContext
       env = RailsAiContext.environment_name
       task = "app:#{task}" if task == "db:prepare" && engine_roots_shown.any?
       typed = "#{"RAILS_ENV=#{env} " unless env == "development"}bin/rails #{task}"
-      # The engine's tasks say where they run in words (where_tasks_run).
+      # The engine's tasks say where they run in words (at_engine).
       engine_roots_shown.any? ? typed : in_app(typed)
-    end
-
-    def where_tasks_run
-      at_engine
     end
 
     # The engines an engine's test/dummy runs in, named from where doctor was
@@ -371,7 +367,9 @@ module RailsAiContext
       if File.exist?(routes_path)
         Check.new(name: "Routes", status: :pass, message: "#{typed_path(routes_path)} found", fix: nil)
       else
-        Check.new(name: "Routes", status: :fail, message: "#{typed_path(routes_path)} not found", fix: "Ensure you're in a Rails app root directory")
+        # The app is found wherever doctor was typed, so the file is what is missing, not the folder.
+        Check.new(name: "Routes", status: :fail, message: "#{typed_path(routes_path)} not found",
+          fix: "Create #{fix_path(routes_path)} with `Rails.application.routes.draw do ... end`")
       end
     end
 
@@ -879,7 +877,9 @@ module RailsAiContext
 
       ConfigVerdict.new(label: label, status: status || :pass, problem: problem, fix: fix)
     rescue SystemCallError, IOError => e
-      ConfigVerdict.new(label: label, status: :warn, problem: "cannot be read: #{e.message}", fix: install_fix)
+      # The install reads the file the same way and fails on it the same, so it is the file's permissions to fix.
+      fix = "Make #{fix_path(full_path)} a file you can read and write; the install fails on it the same way until then" if full_path
+      ConfigVerdict.new(label: label, status: :warn, problem: "cannot be read: #{e.message}", fix: fix)
     end
 
     # What the install's write does with this config, as it would run for this app. In a workspace's config the
@@ -1594,9 +1594,15 @@ module RailsAiContext
     def check_introspector_health
       config = RailsAiContext.configuration
       names = config.introspectors.map(&:to_s)
-      failures = Array(introspection[:_warnings]).filter_map do |warning|
-        [ warning[:introspector], warning[:error].to_s ] if names.include?(warning[:introspector])
-      end
+      warnings = Array(introspection[:_warnings]).select { |warning| names.include?(warning[:introspector]) }
+      # A collector that failed leaves its section partial, not gone (ADR 0015).
+      parts, sections = warnings.partition { |warning| warning[:collector] }
+      part_names = parts.map { |warning| "#{warning[:introspector]} #{warning[:collector]}" }
+      # Past five in a section, one warning counts the rest it does not list.
+      counted, listed = parts.partition { |warning| warning[:count] }
+      unlisted = counted.sum { |warning| warning[:count].to_i }
+      failures = sections.map { |warning| [ warning[:introspector], warning[:error].to_s ] } +
+        listed.map { |warning| [ "#{warning[:introspector]} #{warning[:collector]}", warning[:error].to_s ] }
 
       if failures.empty?
         Check.new(name: "Introspector health", status: :pass,
@@ -1604,20 +1610,27 @@ module RailsAiContext
             "(these feed the #{count_phrase(Server.builtin_tools.size, "MCP tool")})",
           fix: nil)
       else
-        Check.new(name: "Introspector health", status: :warn,
-          message: "#{count_phrase(failures.size, "introspector")} returned errors: #{failures.map(&:first).join(', ')}",
-          fix: introspector_failure_hint(failures))
+        message = [
+          ("#{count_phrase(sections.size, "introspector")} returned errors: #{sections.map { |w| w[:introspector] }.join(', ')}" if sections.any?),
+          ("#{count_phrase(listed.size + unlisted, "collector")} failed inside a section: #{part_names.join(', ')}" if parts.any?)
+        ].compact.join("; ")
+        Check.new(name: "Introspector health", status: :warn, message: message,
+          fix: introspector_failure_hint(failures, noun: parts.any? ? "failure" : "introspector", unlisted: unlisted))
       end
+    # The introspection run itself raising is the worst failure this check
+    # can see, so it is a row of its own, not a row that drops out.
     rescue StandardError, ScriptError => e
-      RailsAiContext.debug_fail(e, nil, label: "check_introspector_health")
+      Check.new(name: "Introspector health", status: :fail,
+        message: "Introspection failed: #{e.class}: #{first_error_line(e.message)}",
+        fix: nil)
     end
 
     MAX_SHOWN_FAILURES = 3
 
-    def introspector_failure_hint(failures)
+    def introspector_failure_hint(failures, noun: "introspector", unlisted: 0)
       shown = failures.first(MAX_SHOWN_FAILURES).map { |name, message| "#{name}: #{first_error_line(message)}" }
-      remaining = failures.size - MAX_SHOWN_FAILURES
-      shown << "and #{count_phrase(remaining, "more introspector")}" if remaining.positive?
+      remaining = failures.size + unlisted - shown.size
+      shown << "and #{count_phrase(remaining, "more #{noun}")}" if remaining.positive?
       shown.join("; ")
     end
 
@@ -1683,10 +1696,6 @@ module RailsAiContext
       end
 
       Check.new(name: "Prism parser", status: :pass, message: "Prism #{Prism::VERSION} available for AST-based validation", fix: nil)
-    rescue LoadError
-      Check.new(name: "Prism parser", status: :warn,
-        message: "Prism not installed (validation falls back to subprocess, semantic checks limited)",
-        fix: "Add: `gem 'prism'` (included in Ruby 3.3+)")
     end
 
     # A dependency the app's bundle pins outside what this gem needs, said as
@@ -2008,7 +2017,7 @@ module RailsAiContext
 
       if pct >= 80
         Check.new(name: "View aggregation size", status: :warn,
-          message: "#{count_phrase(count, "erb/haml/slim template")} totaling #{(total_size / 1_000_000.0).round(1)}MB (#{pct}% of #{(limit / 1_000_000.0).round}MB limit for UI pattern extraction)",
+          message: "#{count_phrase(count, "erb/haml/slim template")} totaling #{(total_size / 1_000_000.0).round(1)}MB (#{pct}% of the #{(limit / 1_000_000.0).round}MB `max_view_total_size` warning threshold; no tool stops reading at it)",
           fix: "Increase `config.max_view_total_size`")
       else
         Check.new(name: "View aggregation size", status: :pass,

@@ -506,9 +506,12 @@ RSpec.describe RailsAiContext::SafePath do
       asked = 0
       allow(described_class).to receive(:sensitive_path?).and_wrap_original { |original, path| (asked += 1) && original.call(path) }
 
-      answers = RailsAiContext::RunCache.around { 3.times.map { described_class.sensitive?("app/vault/a.rb") } }
-      allow(RailsAiContext.configuration).to receive(:sensitive_patterns).and_return([ "other/" ])
-      changed = RailsAiContext::RunCache.around { described_class.sensitive?("app/vault/a.rb") }
+      # The list changes inside the same run, so only the key can tell the old answer from the new one.
+      answers, changed = RailsAiContext::RunCache.around do
+        asked_first = 3.times.map { described_class.sensitive?("app/vault/a.rb") }
+        allow(RailsAiContext.configuration).to receive(:sensitive_patterns).and_return([ "other/" ])
+        [ asked_first, described_class.sensitive?("app/vault/a.rb") ]
+      end
 
       expect([ answers, asked, changed ]).to eq([ [ true, true, true ], 2, false ])
     end

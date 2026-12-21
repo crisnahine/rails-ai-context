@@ -50,7 +50,7 @@ module RailsAiContext
         }.freeze
 
         # Their block runs on the class itself, or only yields, so a def in it is the class's.
-        OWN_BLOCKS = (RUN_ONCE + %i[class_eval module_eval class_exec module_exec with_options silence_warnings
+        OWN_BLOCKS = (RUN_ONCE + %i[class_eval module_eval class_exec module_exec silence_warnings
                                     define_singleton_method lambda proc]).to_set.freeze
 
         # Each defines a public method whatever `private` section it sits in;
@@ -71,6 +71,15 @@ module RailsAiContext
         BLOCK_FRAME_NAMES = BLOCK_FRAMES.keys.to_set.freeze
         DELEGATOR_NAMES = DELEGATORS.to_set.freeze
         DEFINERS = Set[*ATTR_DEFINERS.keys, :define_method, :alias_method, *CLASS_ACCESSORS.keys].freeze
+
+        # The parameter groups in the order Ruby writes them, each with the type
+        # `params` gives it. The signature and `params` both walk this one list,
+        # so a group one of them read and the other missed (the required
+        # parameters after a splat or a default) cannot happen again.
+        PARAMETER_GROUPS = [
+          [ :requireds, :required ], [ :optionals, :optional ], [ :rest, :rest ], [ :posts, :required ],
+          [ :keywords, :keyword ], [ :keyword_rest, :keyword_rest ], [ :block, :block ]
+        ].freeze
 
         def on_class_node_enter(node)
           open_frame(:body)
@@ -131,6 +140,10 @@ module RailsAiContext
           when :instance_eval, :instance_exec
             # Ruby defines singleton methods there.
             @scoped_blocks[node.block] = :singleton if node.block.is_a?(Prism::BlockNode)
+          when :with_options
+            # Active Support instance_evals a block with no parameter on an OptionMerger, so a def
+            # there is the merger's; a block that takes the merger is called, and its def is the class's.
+            @scoped_blocks[node.block] ||= :extension if node.block.is_a?(Prism::BlockNode) && zero_arity?(node.block)
           else
             # A macro (`params do`) in a class body usually runs its block on a class it builds, so a def in it is no method of this one.
             @scoped_blocks[node.block] ||= :extension if node.block.is_a?(Prism::BlockNode) && !@owner_stack.empty? && !OWN_BLOCKS.include?(node.name)
@@ -145,7 +158,7 @@ module RailsAiContext
           end
         end
 
-        # ponytail: a Module.new held in a local is read as the enclosing class's, which is where it is
+        # shortcut: a Module.new held in a local is read as the enclosing class's, which is where it is
         # nearly always included; follow the local to its `include` if another use turns up.
         def on_local_variable_write_node_enter(node)
           value = node.value
@@ -215,6 +228,12 @@ module RailsAiContext
         def class_methods_module_own?(receiver)
           kinds = @frames.last(2).map(&:kind)
           (kinds.last == :class_methods && !receiver.nil?) || kinds == %i[class_methods singleton]
+        end
+
+        # `do`, `do ||` and `do |;x|` take no argument; `_1` and `it` take one.
+        def zero_arity?(block)
+          params = block.parameters
+          params.nil? || (params.is_a?(Prism::BlockParametersNode) && params.parameters.nil?)
         end
 
         def open_frame(kind)
@@ -418,36 +437,20 @@ module RailsAiContext
         # the ones after it. Slicing keeps defaults as written, which is the
         # reason for reading source here at all.
         def parameter_slices(parameters)
-          return [] unless parameters
-
-          parts = []
-          %i[requireds optionals].each do |group|
-            next unless parameters.respond_to?(group)
-            parameters.public_send(group).each { |p| parts << p.location.slice }
-          end
-          parts << parameters.rest.location.slice if parameters.respond_to?(:rest) && parameters.rest
-          parameters.posts.each { |p| parts << p.location.slice } if parameters.respond_to?(:posts)
-          parameters.keywords.each { |p| parts << p.location.slice } if parameters.respond_to?(:keywords)
-          parts << parameters.keyword_rest.location.slice if parameters.respond_to?(:keyword_rest) && parameters.keyword_rest
-          parts << parameters.block.location.slice if parameters.respond_to?(:block) && parameters.block
-
-          parts.compact.map { |slice| slice.gsub(/\s+/, " ").strip }
+          each_parameter(parameters).map { |p, _type| p.location.slice.gsub(/\s+/, " ").strip }
         end
 
         def extract_params(node)
-          parameters = node.parameters
+          each_parameter(node.parameters).map { |p, type| { name: param_name(p), type: type } }
+        end
+
+        def each_parameter(parameters)
           return [] unless parameters
 
-          params = []
-
-          parameters.requireds.each { |p| params << { name: param_name(p), type: :required } } if parameters.respond_to?(:requireds)
-          parameters.optionals.each { |p| params << { name: param_name(p), type: :optional } } if parameters.respond_to?(:optionals)
-          params << { name: param_name(parameters.rest), type: :rest } if parameters.respond_to?(:rest) && parameters.rest
-          parameters.keywords.each { |p| params << { name: param_name(p), type: :keyword } } if parameters.respond_to?(:keywords)
-          params << { name: param_name(parameters.keyword_rest), type: :keyword_rest } if parameters.respond_to?(:keyword_rest) && parameters.keyword_rest
-          params << { name: param_name(parameters.block), type: :block } if parameters.respond_to?(:block) && parameters.block
-
-          params
+          PARAMETER_GROUPS.flat_map do |group, type|
+            value = parameters.public_send(group)
+            (value.is_a?(Array) ? value : [ value ]).compact.map { |p| [ p, type ] }
+          end
         end
 
         def param_name(node)
@@ -459,6 +462,9 @@ module RailsAiContext
           when Prism::OptionalKeywordParameterNode  then node.name.to_s
           when Prism::KeywordRestParameterNode      then node.name&.to_s || "**"
           when Prism::BlockParameterNode            then node.name&.to_s || "&"
+          # `(a, b)`, `...` and `**nil` have no single name; they read as written.
+          when Prism::MultiTargetNode, Prism::ForwardingParameterNode, Prism::NoKeywordsParameterNode
+            node.location.slice.gsub(/\s+/, " ")
           else "unknown"
           end
         end

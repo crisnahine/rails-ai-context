@@ -58,6 +58,19 @@ RSpec.describe RailsAiContext::Hydrators::ControllerHydrator do
     path
   end
 
+  describe ".call_trees" do
+    it "hints only the models the given snippets name" do
+      trees = [ "  def index\n    @posts = Post.all\n  end\n", "  def load\n    Post.first\n  end\n" ]
+        .map { |code| RailsAiContext::AstCache.parse_uncached(code) }
+
+      expect(described_class.call_trees(trees, context: context).hints.map(&:model_name)).to eq([ "Post" ])
+    end
+
+    it "returns empty result for no snippet" do
+      expect(described_class.call_trees([ nil ], context: context).any?).to be false
+    end
+  end
+
   describe ".call" do
     it "returns schema hints for models referenced in controller" do
       path = write_controller(<<~RUBY)

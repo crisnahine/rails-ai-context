@@ -32,7 +32,6 @@ RSpec.describe RailsAiContext::ErbSource do
       expect(described_class.tag_bodies("<% x = 1 # @ghost %>").strip).to eq("x = 1")
     end
 
-    # Erubi prints `<%%= @hidden %>` as the text `<%= @hidden %>`.
     it "blanks one tag's trailing comment without reaching the next tag on its line" do
       bodies = described_class.tag_bodies(%(<% # tail %><%= @z %>\n<%= link_to "#", "#" + @y %>))
 
@@ -48,6 +47,7 @@ RSpec.describe RailsAiContext::ErbSource do
       expect(described_class.tag_bodies(source).scan(/@a\d+/).size).to eq(20)
     end
 
+    # Erubi prints `<%%= @hidden %>` as the text `<%= @hidden %>`.
     it "reads an escaped <%% tag as text, not code" do
       expect(described_class.tag_bodies("<p><%%= @hidden %></p>\n<%= @shown %>\n")).to eq(" @shown ")
     end
@@ -85,6 +85,14 @@ RSpec.describe RailsAiContext::ErbSource do
       source = %(<% t = <<~MD\n\#{ENV["X"]}\nMD\n%>)
 
       expect(described_class.ruby_in_place(source)).to include('ENV["X"]')
+    end
+  end
+
+  describe "STRICT_LOCALS" do
+    it "reads the whole list of a strict locals comment closed with -%>, a default with parentheses included" do
+      comment = "<%# locals: (post:, heading: t(\".heading\"), show_author: false) -%>\n<p></p>\n"
+
+      expect(comment[described_class::STRICT_LOCALS, 1]).to eq("post:, heading: t(\".heading\"), show_author: false")
     end
   end
 

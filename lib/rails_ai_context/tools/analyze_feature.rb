@@ -15,7 +15,7 @@ module RailsAiContext
         properties: {
           feature: {
             type: "string",
-            description: "Feature keyword to search for (e.g. 'authentication', 'User', 'payments', 'orders'). Case-insensitive partial match across all layers."
+            description: "Feature keyword to search for (e.g. 'authentication', 'User', 'payments', 'orders'). Case-insensitive whole-word match, singular or plural ('payment' finds PaymentsController, 'pay' does not), across all layers."
           }
         },
         required: [ "feature" ]
@@ -32,16 +32,19 @@ module RailsAiContext
 
       # Map well-known feature keywords to gem-based patterns
       AUTH_KEYWORDS = %w[auth authentication login signup signin session devise omniauth].freeze
+      # The controllers Devise and the Rails 8 authentication generator draw, by their
+      # last segment (devise/sessions, SessionsController), none named "authentication".
+      AUTH_CONTROLLERS = %w[sessions passwords registrations confirmations unlocks omniauth_callbacks].freeze
 
       # Names are matched over every file a glob finds; only the files read per directory, and the
       # matches listed per section, stop at MAX_SCAN_FILES, and the answer says where they did.
       MAX_SCAN_FILES = 500
       # The callers named under each service; rails_get_service_pattern(service:) lists more.
       CALLERS_SHOWN = 5
+      # The views named under each component; the Views section lists them all.
+      VIEWS_SHOWN = 5
       # Receiverless calls that define an example; `def test_*` defines a Minitest one.
       TEST_CALLS = %i[test it specify].freeze
-
-      AUTH_GEM_NAMES = %w[devise omniauth rodauth sorcery clearance authlogic warden jwt].freeze
 
       def self.call(feature:, server_context: nil)
         feature = feature.to_s.strip
@@ -57,32 +60,34 @@ module RailsAiContext
         lines = [ "# Feature Analysis: #{feature}", "" ]
         unread = Set.new
 
+        auth_keys = auth_keys_for(ctx, pattern)
         matched_models = discover_models(ctx, pattern, lines)
-        discover_controllers(ctx, pattern, lines)
-        discover_routes(ctx, pattern, lines)
+        discover_controllers(ctx, pattern, lines, auth_keys)
+        discover_routes(ctx, pattern, lines, auth_keys)
         discover_services(root, pattern, lines, unread)
         discover_admin(root, pattern, lines)
         discover_jobs(ctx, pattern, lines)
-        discover_views(ctx, root, pattern, lines)
+        view_components = discover_views(root, pattern, lines, auth_keys)
         discover_stimulus(ctx, pattern, lines)
-        all_tests = discover_tests(root, pattern, lines)
+        all_tests = discover_tests(root, pattern, lines, auth_keys)
         discover_related_models(ctx, matched_models, lines)
-        discover_concerns(ctx, matched_models, lines)
-        discover_callbacks(ctx, matched_models, lines)
+        discover_concerns(matched_models, lines)
+        discover_callbacks(matched_models, lines)
         discover_channels(ctx, pattern, lines)
         discover_mailers(ctx, pattern, lines)
         discover_env_dependencies(root, pattern, matched_models, lines)
-        discover_test_gaps(root, pattern, matched_models, ctx, all_tests, lines)
-        discover_components(ctx, pattern, lines)
+        discover_test_gaps(root, pattern, matched_models, ctx, all_tests, lines, auth_keys)
+        discover_components(ctx, pattern, lines, view_components)
 
         # For auth-related keywords, also discover auth gems
         if auth_keyword?(pattern)
           notable = Payload.notable_gems(ctx)
           if notable.any?
-            auth_gems = notable.select { |g| AUTH_GEM_NAMES.include?(g[:name]) }
+            auth_gems = notable.select { |g| Introspectors::GemIntrospector::AUTHENTICATION_GEMS.include?(g[:name]) }
             if auth_gems.any?
               lines << "" << "## Auth Gems" << ""
-              auth_gems.each { |g| lines << "- **#{g[:name]}** #{g[:version]}#{g[:config] ? " (config: #{g[:config]})" : ""}" }
+              # A notable gem carries a note (sorcery's names its initializer), not a config path.
+              auth_gems.each { |g| lines << "- **#{g[:name]}** #{g[:version]}#{g[:note] ? ": #{g[:note]}" : ""}" }
             end
           end
         end
@@ -94,6 +99,12 @@ module RailsAiContext
         end
 
         text_response(lines.join("\n") + unread_note(unread))
+      end
+
+      # The controllers this tool lists for a feature keyword, by name.
+      def self.matched_controllers(ctx, feature, auth_keys: auth_keys_for(ctx, feature.to_s.strip))
+        pattern = feature.to_s.strip
+        Payload.controllers(ctx).select { |name, data| data.is_a?(Hash) && !data[:error] && controller_match?(name, pattern, auth_keys) }
       end
 
       # Files past MAX_SCAN_FILES in a directory are matched by name alone, so a match by content may be missing.
@@ -146,6 +157,39 @@ module RailsAiContext
         # SignUp, sign_up and signup alike.
         def auth_keyword?(pattern)
           AUTH_KEYWORDS.include?(pattern.underscore.delete("_"))
+        end
+
+        # A controller (or its route key) the feature names, or for an auth keyword one auth draws.
+        def controller_match?(name, pattern, auth_keys)
+          feature_word_match?(name, pattern) || (!auth_keys.nil? && auth_controller?(name, auth_keys))
+        end
+
+        # An auth-named controller where auth draws one: at the top level as the Rails 8 generator
+        # does, Devise's own, or one inheriting from Devise's. Events::RegistrationsController is not.
+        def auth_controller?(name, auth_keys)
+          key = name.to_s.underscore.delete_suffix("_controller")
+          *namespace, last = key.split("/")
+          AUTH_CONTROLLERS.include?(last) && (namespace.empty? || namespace == [ "devise" ] || auth_keys.include?(key))
+        end
+
+        # For an auth keyword, the controller keys that tell where auth draws a controller; nil for any other.
+        def auth_keys_for(ctx, pattern) = auth_keyword?(pattern) ? devise_controller_keys(ctx) : nil
+
+        # The route keys of the app's controllers with a Devise controller among their ancestors,
+        # and each devise_for's scoped view folders (users/sessions for `devise_for :users`).
+        def devise_controller_keys(ctx)
+          controllers = Payload.controllers(ctx)
+          resolver = Introspectors::ActionResolver
+          routes = ctx[:routes].is_a?(Hash) ? ctx[:routes] : {}
+          scoped = Array(routes[:devise_scoped_paths]).product(AUTH_CONTROLLERS).map { |pair| pair.join("/") }
+          controllers.each_key.with_object(Set.new(scoped)) do |name, keys|
+            chain = [ name, *resolver.entry_superclasses(controllers, name, Introspectors::SuperclassChain::MAX_DEPTH) ]
+            top = controllers[chain.last]
+            outer = top.is_a?(Hash) && resolver.resolve_entry_name(controllers, top[:parent_class], chain.last)
+            next unless [ *chain, outer ].any? { |ancestor| ancestor.to_s.delete_prefix("::").start_with?("Devise::") }
+
+            keys << name.to_s.underscore.delete_suffix("_controller") << Payload.controller_route_key(ctx, name)
+          end
         end
 
         def discover_admin(root, pattern, lines)
@@ -215,9 +259,8 @@ module RailsAiContext
         end
 
         # --- AF: Controllers ---
-        def discover_controllers(ctx, pattern, lines)
-          controllers = Payload.controllers(ctx)
-          matched = controllers.select { |name, data| data.is_a?(Hash) && !data[:error] && feature_word_match?(name, pattern) }
+        def discover_controllers(ctx, pattern, lines, auth_keys)
+          matched = matched_controllers(ctx, pattern, auth_keys: auth_keys)
 
           if matched.any?
             lines << "## Controllers (#{matched.size})"
@@ -247,9 +290,9 @@ module RailsAiContext
         end
 
         # --- AF: Routes ---
-        def discover_routes(ctx, pattern, lines)
+        def discover_routes(ctx, pattern, lines, auth_keys)
           by_controller = RouteCoverage.all_by_controller(ctx[:routes])
-          matched = by_controller.select { |ctrl, _| feature_word_match?(ctrl, pattern) }
+          matched = by_controller.select { |ctrl, _| controller_match?(ctrl, pattern, auth_keys) }
 
           if matched.any?
             route_count = matched.values.sum(&:size)
@@ -332,7 +375,8 @@ module RailsAiContext
           payload_section(Payload.jobs(ctx), pattern, lines, "Jobs") do |job|
             bits = []
             bits << "queue: #{job[:queue]}" if job[:queue]
-            bits << Array(job[:retries]).join("; ") if Array(job[:retries]).any?
+            retries = Array(job[:retry_labels] || job[:retries])
+            bits << retries.join("; ") if retries.any?
             bits << "perform(#{job[:perform_signature]})" if job[:perform_signature]
             bits.any? ? " (#{bits.join(', ')})" : ""
           end
@@ -342,7 +386,8 @@ module RailsAiContext
             bits = []
             queue = (worker[:options] || {}).find { |key, _| key.to_s == "queue" }&.last
             bits << "queue: #{queue}" if queue
-            bits << Array(worker[:retries]).join("; ") if Array(worker[:retries]).any?
+            retries = Array(worker[:retry_labels] || worker[:retries])
+            bits << retries.join("; ") if retries.any?
             bits << "#{worker[:entry_point] || "perform"}(#{worker[:perform_signature]})" if worker[:perform_signature]
             bits.any? ? " (#{bits.join(', ')})" : ""
           end
@@ -364,21 +409,26 @@ module RailsAiContext
         end
 
         # --- AF3: Views + Partials ---
-        def discover_views(ctx, root, pattern, lines)
+        # @return [Hash{String => Array<String>}] the components each listed view renders, by its path under app/views
+        def discover_views(root, pattern, lines, auth_keys)
           views_dir = File.join(root, "app", "views")
-          return unless Dir.exist?(views_dir)
+          return {} unless Dir.exist?(views_dir)
 
           real_root = File.realpath(root).to_s
           real_views_dir = File.realpath(views_dir).to_s
           found = safe_glob(views_dir, "**/*.{erb,haml,slim,jbuilder}", real_root).select do |path|
-            feature_word_match?(path.sub("#{real_views_dir}/", ""), pattern)
+            relative = path.sub("#{real_views_dir}/", "")
+            # A template's folder is its controller's route key.
+            feature_word_match?(relative, pattern) || (!auth_keys.nil? && auth_controller?(File.dirname(relative), auth_keys))
           end
-          return if found.empty?
+          return {} if found.empty?
 
+          components = {}
           lines << "## Views (#{found.size}#{listed_suffix(found)})"
           found.first(MAX_SCAN_FILES).each do |path|
             relative = path.sub("#{real_views_dir}/", "")
             source = RailsAiContext::SafeFile.read(path) or next
+            components[relative] = Introspectors::ViewIntrospector.components_in(path, source)
             line_count = source.lines.size
             partials = rendered_partials(source, path)
             stimulus = Introspectors::ViewTemplateIntrospector.template_stimulus_refs(source)
@@ -388,8 +438,9 @@ module RailsAiContext
             lines << detail
           end
           lines << ""
+          components
         rescue => e
-          RailsAiContext.debug_fail(e, nil, label: "discover_views")
+          RailsAiContext.debug_fail(e, {}, label: "discover_views")
         end
 
         # A render call's partial or template names, and for a record render
@@ -421,6 +472,10 @@ module RailsAiContext
           matched.each do |c|
             name = c[:name] || c[:file]&.gsub("_controller.js", "")
             lines << "" << "### #{name}"
+            if (unread = Serializers::SectionFacts.unread_marker(c))
+              lines << "- **Source:** #{unread}, so its targets, values and actions are unknown"
+              next
+            end
             lines << "- **Targets:** #{Array(c[:targets]).join(', ')}" if c[:targets]&.any?
             if c[:values]&.any?
               val_strs = if c[:values].is_a?(Array)
@@ -439,7 +494,7 @@ module RailsAiContext
 
         # --- AF5: Tests ---
         # @return [Array<String>] every test in the suite, relative to the suite's root
-        def discover_tests(root, pattern, lines)
+        def discover_tests(root, pattern, lines, auth_keys)
           real_root = File.realpath(root).to_s
           found = []
           all = []
@@ -449,16 +504,13 @@ module RailsAiContext
           # An in-repo engine or pack keeps its tests in its own spec/ or test/.
           (PathResolver.dirs_for(base, "spec") + PathResolver.dirs_for(base, "test")).each do |dir|
             suffix_glob = safe_glob(dir, "**/*_{test,spec}.rb", real_base)
+            prefix_glob = safe_glob(dir, "**/{test,spec}_*.rb", real_base)
             # The path, not the basename: the gap checker below matches this
             # way for the same reason, and a spec whose feature word is a
             # directory (billing/invoices/create_spec.rb) is the normal shape
             # of a namespaced suite.
-            suffix_glob.each do |path|
-              found << path if feature_word_match?(TestFramework.test_name(path.delete_prefix("#{real_base}/")), pattern)
-            end
-            prefix_glob = safe_glob(dir, "**/{test,spec}_*.rb", real_base)
-            prefix_glob.each do |path|
-              found << path if feature_word_match?(TestFramework.test_name(path.delete_prefix("#{real_base}/")), pattern)
+            (suffix_glob + prefix_glob).each do |path|
+              found << path if feature_test?(path.delete_prefix("#{real_base}/"), pattern, auth_keys)
             end
             all.concat(suffix_glob, prefix_glob)
           end
@@ -478,6 +530,15 @@ module RailsAiContext
           RailsAiContext.debug_fail(e, [], label: "discover_tests")
         end
 
+        # A test the feature word names, or for an auth keyword a controller test of a controller auth draws.
+        def feature_test?(relative, pattern, auth_keys)
+          name = TestFramework.test_name(relative)
+          return true if feature_word_match?(name, pattern)
+          return false if auth_keys.nil? || !TestFramework::CONTROLLER_TEST_DIRS.include?(TestFramework.suite_folders(relative).last)
+
+          auth_controller?(name.sub(/_(?:controller|request|routing)\z/, ""), auth_keys)
+        end
+
         def test_count(source)
           Introspectors::AstWalk.each(AstCache.parse_uncached(source).value).count do |node|
             case node
@@ -491,7 +552,7 @@ module RailsAiContext
         # --- Test coverage gaps ---
         # A gap is a claim that something has no test, so it reads the name of every test in the suite:
         # a large suite holds thousands of spec files, and the first 500 can miss the ones that cover it.
-        def discover_test_gaps(root, pattern, matched_models, ctx, test_files, lines)
+        def discover_test_gaps(root, pattern, matched_models, ctx, test_files, lines, auth_keys)
           gaps = []
           # Paths, not basenames: a namespaced name underscores to admin/badges,
           # which no basename can contain, so every namespaced controller was
@@ -517,7 +578,7 @@ module RailsAiContext
           controllers = Payload.controllers(ctx)
           routes = RouteCoverage.table(ctx[:routes])
           controllers.each_key do |ctrl_name|
-            next unless feature_word_match?(ctrl_name, pattern)
+            next unless controller_match?(ctrl_name, pattern, auth_keys)
             snake = RailsAiContext::Payload.controller_route_key(ctx, ctrl_name)
             unless suite.tested?(:controller, snake, ctrl_name, file: Payload.controller_file(ctx, ctrl_name), routes: routes)
               gaps << "Controller `#{ctrl_name}` - no test file found"
@@ -531,7 +592,9 @@ module RailsAiContext
             real_dir = File.realpath(path_dir)
             safe_glob(path_dir, "**/*.rb", real_root).each do |path|
               snake = path.delete_prefix("#{real_dir}/").delete_suffix(".rb")
-              next unless feature_word_match?(File.basename(snake), pattern)
+              # The path under the directory, as above: billing/charge.rb is listed
+              # under Services for `billing`, and its test is owed as much.
+              next unless feature_word_match?(snake, pattern)
               next if suite.tested?(kind, snake, TestFramework.declared_constant(path, snake), file: path)
 
               gaps << "#{kind.to_s.capitalize} `#{snake}` - no test file found"
@@ -571,7 +634,7 @@ module RailsAiContext
         end
 
         # --- AF12: Concern Tracing ---
-        def discover_concerns(ctx, matched_models, lines)
+        def discover_concerns(matched_models, lines)
           return if matched_models.empty?
 
           concerns = {}
@@ -593,7 +656,7 @@ module RailsAiContext
         end
 
         # --- AF13: Callback Chains ---
-        def discover_callbacks(ctx, matched_models, lines)
+        def discover_callbacks(matched_models, lines)
           return if matched_models.empty?
 
           callbacks = []
@@ -628,23 +691,28 @@ module RailsAiContext
         end
 
         # --- Component usage in feature views ---
-        def discover_components(ctx, pattern, lines)
+        # view_components: the components each of the feature's views renders, from discover_views.
+        def discover_components(ctx, pattern, lines, view_components = {})
           comp = Payload.section(ctx, :components)
           return unless comp && comp[:components]&.any?
 
-          # Find components whose usage includes views matching the pattern
+          # A component named for the feature, or rendered by one of its views
+          used_in = comp[:components].to_h do |c|
+            [ c[:name], view_components.select { |_, names| names.include?(c[:name]) }.keys ]
+          end
           matched = comp[:components].select do |c|
-            feature_word_match?(c[:name], pattern) ||
-              c[:used_in]&.any? { |v| feature_word_match?(v, pattern) }
+            feature_word_match?(c[:name], pattern) || used_in[c[:name]].any?
           end
           return if matched.empty?
 
-          lines << "## ViewComponents (#{matched.size})"
-          matched.first(10).each do |c|
+          lines << "## ViewComponents (#{matched.size}#{listed_suffix(matched)})"
+          matched.first(MAX_SCAN_FILES).each do |c|
             slots = c[:slots]&.size || 0
             slot_info = slots > 0 ? " (#{count_phrase(slots, "slot")})" : ""
-            used_in = c[:used_in]&.any? ? " - used in: #{c[:used_in].first(5).join(', ')}" : ""
-            lines << "- **#{c[:name]}**#{slot_info}#{used_in}"
+            views = used_in[c[:name]]
+            more = views.size > VIEWS_SHOWN ? " and #{views.size - VIEWS_SHOWN} more" : ""
+            used_in_note = views.any? ? " - used in: #{views.first(VIEWS_SHOWN).join(', ')}#{more}" : ""
+            lines << "- **#{c[:name]}**#{slot_info}#{used_in_note}"
           end
           lines << ""
         rescue => e
@@ -670,6 +738,14 @@ module RailsAiContext
               source = RailsAiContext::SafeFile.read(path) or next
               Introspectors::EnvReferences.references(source).each { |ref| env_vars << ref[:name] }
             end
+          end
+          # A matched model's own file, the one the Models section lists.
+          matched_models.each_value do |data|
+            next unless data[:file]
+
+            path = safe_glob_realpath(File.join(real_root, data[:file].to_s), real_root, real_root) or next
+            source = RailsAiContext::SafeFile.read(path) or next
+            Introspectors::EnvReferences.references(source).each { |ref| env_vars << ref[:name] }
           end
           return if env_vars.empty?
 

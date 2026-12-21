@@ -93,11 +93,26 @@ RSpec.describe RailsAiContext::Introspectors::Listeners::EnvAccessListener do
       expect(results.first).to include(has_default: true, default: nil)
     end
 
+    it "reads a block that only raises as no default" do
+      expect(parse_and_dispatch('ENV.fetch("SECRET_KEY_BASE") { raise "missing" }').first).to include(has_default: false, default: nil)
+      expect(parse_and_dispatch('ENV.fetch("API_KEY") { |key| warn key; abort }').first[:has_default]).to be(false)
+      expect(parse_and_dispatch('ENV.fetch("A") { exit 1 }').first[:has_default]).to be(false)
+      expect(parse_and_dispatch('ENV.fetch("B") { Kernel.raise "x" }').first[:has_default]).to be(false)
+      expect(parse_and_dispatch('ENV.fetch("C") { ::Kernel.exit! }').first[:has_default]).to be(false)
+      expect(parse_and_dispatch('ENV.fetch("D") { Other.raise "x" }').first[:has_default]).to be(true)
+    end
+
     # Rails' own cable.yml and database.yml write their defaults this way.
     it "carries a block's literal default, as a second argument's" do
       expect(parse_and_dispatch('ENV.fetch("REDIS_URL") { "redis://localhost:6379/1" }').first)
         .to include(has_default: true, default: "redis://localhost:6379/1")
       expect(parse_and_dispatch('ENV.fetch("RAILS_MAX_THREADS") { 5 }').first[:default]).to eq("5")
     end
+  end
+
+  it "detects ENV.fetch with block default and reports has_default: true" do
+    results = parse_and_dispatch('ENV.fetch("RAILS_ENV") { "development" }')
+    expect(results.size).to eq(1)
+    expect(results.first).to include(method: "fetch", key: "RAILS_ENV", has_default: true)
   end
 end

@@ -29,6 +29,15 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
     allow(described_class).to receive(:cached_context).and_return({ models: models })
   end
 
+  it "answers a model it could not inspect as an error, so the CLI exits 1" do
+    allow(described_class).to receive(:cached_context).and_return({ models: models.merge("Broken" => { error: "file is unreadable" }) })
+
+    result = described_class.call(model: "Broken")
+    expect(result.content.first[:text]).to start_with("Error inspecting Broken: file is unreadable")
+    expect(result.error?).to be(true)
+    expect(described_class.call(model: "Post").error?).to be(false)
+  end
+
   # No example carried the key the introspector fills for a conditional
   # callback, so the tool could have dropped every condition and stayed green.
   # One `after_commit on: %i[create update] do` block showed as two callbacks.
@@ -39,7 +48,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
         File.write(File.join(dir, "app", "models", "listing.rb"),
                    "class Listing < ApplicationRecord\n  after_commit on: %i[create update] do\n    sync\n  end\nend\n")
         models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-        described_class.reset_cache!
         allow(described_class).to receive(:cached_context).and_return(models: models)
 
         text = described_class.call(model: "Listing").content.first[:text]
@@ -64,7 +72,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
     end
 
     before do
-      described_class.reset_cache!
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
       allow(described_class).to receive(:cached_context).and_return(models: @models)
     end
@@ -128,7 +135,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
         end
         model.define_singleton_method(:name) { "MediaAttachment" }
         details = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).send(:extract_model_details, model)
-        described_class.reset_cache!
         allow(described_class).to receive(:cached_context).and_return(models: { "MediaAttachment" => details })
 
         text = described_class.call(model: "MediaAttachment").content.first[:text]
@@ -154,7 +160,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
       with_fake_gem do |gem_dir|
         Dir.mktmpdir do |dir|
           details = details_for(dir, gem_dir)
-          described_class.reset_cache!
           allow(described_class).to receive(:cached_context).and_return(models: { "PtRec" => details, "Plain" => { callbacks: {} } })
 
           standard = described_class.call(model: "PtRec").content.first[:text]
@@ -195,7 +200,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
 
   describe "a conditional callback" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Order" => {
@@ -220,6 +224,24 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
 
       expect(text).to include("(if: :a?)")
     end
+
+    it "keeps each declaration's condition at detail full" do
+      model = described_class.call(model: "Order", detail: "full").content.first[:text]
+      listing = described_class.call(detail: "full").content.first[:text]
+
+      expect(model).to include("`:sync` (if: :a?)", "`:sync` (if: -> { b? })")
+      expect(listing).to include("`:sync` (if: :a?)", "`:sync` (if: -> { b? })")
+      expect(model).not_to include("`:stamp` (")
+    end
+
+    it "keeps the condition in the heading over a callback's source" do
+      data = described_class.cached_context[:models]["Order"]
+      sourced = data.merge(callback_sources: { "after_save" => [ { code: "def sync\nend", start_line: 7, end_line: 8 } ] })
+      allow(described_class).to receive(:cached_context).and_return(models: { "Order" => sourced })
+
+      expect(described_class.call(model: "Order", detail: "full").content.first[:text]).to include("### :sync (if: :a?) (lines 7-8)")
+      expect(described_class.call(detail: "full").content.first[:text]).to include("### after_save :sync (if: :a?) (lines 7-8)")
+    end
   end
 
   # The payload key the introspector fills, built the way it builds it, so
@@ -233,7 +255,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
 
   describe "transaction callbacks whose order the config cannot say" do
     before do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: {
           "Order" => { callbacks: { "after_commit" => %w[a b] }, commit_order_unread: true },
@@ -274,16 +295,20 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
       end
     end
 
+    # Declared out of event order, so the order printed comes from the tool.
     it "returns callbacks in execution order for detail:standard" do
+      models["Post"][:callbacks] = { "after_create" => %w[notify_subscribers], "before_save" => %w[generate_slug] }
       result = described_class.call(detail: "standard")
       text = result.content.first[:text]
-      expect(text).to include("**before_save**")
       expect(text).to include("`:generate_slug`")
+      expect(text.index("**before_save**")).to be < text.index("**after_create**")
     end
   end
 
   describe "specific model with detail:standard" do
+    # Declared out of event order, so the order printed comes from the tool.
     it "shows callbacks in execution order" do
+      models["Post"][:callbacks] = { "after_create" => %w[notify_subscribers], "before_save" => %w[generate_slug] }
       result = described_class.call(model: "Post", detail: "standard")
       text = result.content.first[:text]
       expect(text).to include("# Post")
@@ -291,6 +316,7 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
       expect(text).to include("`:generate_slug`")
       expect(text).to include("**after_create**")
       expect(text).to include("`:notify_subscribers`")
+      expect(text.index("**before_save**")).to be < text.index("**after_create**")
     end
   end
 
@@ -338,7 +364,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
           end
         RUBY
         models = RailsAiContext::Introspectors::ModelIntrospector.new(RailsAiContext::StaticApp.new(dir)).static_call
-        described_class.reset_cache!
         allow(described_class).to receive(:cached_context).and_return(models: models)
 
         full = described_class.call(model: "Review", detail: "full").content.first[:text]
@@ -372,7 +397,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
       FileUtils.mkdir_p(concern_dir)
       FileUtils.mkdir_p(model_dir)
 
-      # Create concern file with a callback and its method source
       File.write(File.join(concern_dir, "html_sanitizable.rb"), <<~RUBY)
         module HtmlSanitizable
           extend ActiveSupport::Concern
@@ -389,7 +413,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
         end
       RUBY
 
-      # Create model file with callbacks
       File.write(File.join(model_dir, "post.rb"), <<~RUBY)
         class Post < ApplicationRecord
           include HtmlSanitizable
@@ -438,7 +461,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
       result = described_class.call(model: "Post", detail: "full")
       text = result.content.first[:text]
 
-      # Should include model callback source
       expect(text).to include("def generate_slug")
       expect(text).to include("title.parameterize")
     end
@@ -450,7 +472,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
       expect(text).to include("## From Concerns")
       expect(text).to include("**HtmlSanitizable:**")
       expect(text).to include("before_save :sanitize_body")
-      # Should NOT include method source at standard detail
       expect(text).not_to include("def sanitize_body")
     end
   end
@@ -667,7 +688,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
     end
 
     def reads_for(count)
-      described_class.reset_cache!
       reads = 0
       ctx = context_with(count)
       allow(described_class).to receive(:cached_context) do
@@ -772,7 +792,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
   # before_add and the rest run on the collection, not the record's own chain.
   describe "association callbacks" do
     it "lists them for a model with no record callbacks" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "User" => { associations: [
           { type: "has_many", name: "posts", declared_options: { "before_add" => ":check_limit", "after_remove" => ":log_removal", "extend" => "RecentFinder" } },
@@ -789,7 +808,6 @@ RSpec.describe RailsAiContext::Tools::GetCallbacks do
     end
 
     it "lists them for every model, including one with no record callbacks" do
-      described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         models: { "User" => { associations: [ { type: "has_many", name: "posts", declared_options: { "before_add" => ":check_limit" } } ], callbacks: {} },
                   "Post" => { associations: [ { type: "has_many", name: "likes", declared_options: { "after_add" => "[:a, :b]" } } ],

@@ -11,7 +11,8 @@ module RailsAiContext
     # What the walk could not read, and why: `:concern`, `:base`, or `:method` for a method a call reaches.
     Unread = Struct.new(:name, :reason)
     # `declarations` per key in run order, a base's naming it in `declared_in`; `files` by module name.
-    Result = Struct.new(:declarations, :unread, :hidden, :chain, :files, :class_methods, :origins, :unread_calls) do
+    # `base_files` are the files outside the chain whose model base bodies declared some of them.
+    Result = Struct.new(:declarations, :unread, :hidden, :chain, :files, :class_methods, :origins, :unread_calls, :base_files) do
       def origin(entry) = origins[entry]
     end
     # How a class method's declaration reached the class: by a class body's call, via a concern's block, from a file, inherited or not.
@@ -20,6 +21,7 @@ module RailsAiContext
     # Where an entry runs, kept while the walk places it; never in a result.
     CHAIN_KEYS = %i[rank chain_at hook owner].freeze
     ORIGIN = :class_declarations_origin
+    BODY_FILE = :class_declarations_body_file
     # Class-body calls that declare nothing a reader could miss.
     PLAIN_CALLS = %i[private protected public private_class_method public_class_method module_function private_constant
                      primary_abstract_class require require_relative using].to_set.freeze
@@ -35,7 +37,8 @@ module RailsAiContext
     module_function
 
     # @param class_name [String] the class, as the app names it
-    # @param lookup [#call] a constant name to the file that declares it, or nil; walks the superclasses when `bases` is nil
+    # @param lookup [#call, nil] a constant name to the file that declares it, or nil; walks the superclasses, so
+    #   it is needed only when `bases` is nil
     # @param keys [Array<Symbol>] the listener keys to collect; with `:expanded`, a concern method's call reads as
     #   what the method declares even when that is nothing, which costs a read of every such call
     # @param listeners [Hash] the listener map each file is walked with; it must carry `mixins` and `methods`
@@ -49,7 +52,9 @@ module RailsAiContext
     # @param text [#call, nil] a file to its source, for a caller that keeps its own
     # @param cache [Hash, nil] a caller-owned store shared by the run's walks
     # @return [Result]
-    def for(class_name, lookup:, keys:, listeners:, root:, prefer: nil, source: nil, file: nil, bases: nil, read: nil, text: nil, cache: nil)
+    def for(class_name, keys:, listeners:, root:, lookup: nil, prefer: nil, source: nil, file: nil, bases: nil, read: nil, text: nil, cache: nil)
+      raise ArgumentError, "ClassDeclarations.for needs lookup: or bases:" if lookup.nil? && bases.nil?
+
       Walker.new(class_name.to_s, lookup: lookup, keys: keys, listeners: listeners, root: root.to_s, prefer: prefer, source: source, file: file,
                                   bases: bases, read: read, text: text, cache: cache).result
     end
@@ -57,6 +62,18 @@ module RailsAiContext
     # A class file's source, read once per run; nil when it is too big or unreadable.
     def source(path)
       RunCache.fetch([ :class_source, path ]) { SafeFile.read(path, max_size: RailsAiContext.configuration.max_file_size) }
+    end
+
+    # Whether a class file is small enough to read, the one size rule every walk of it asks. Asked for a base
+    # file once per class that inherits it, so a run asks the filesystem once.
+    def readable_source?(path)
+      return false unless path
+
+      RunCache.fetch([ :readable_source, path.to_s ]) do
+        File.exist?(path) && File.size(path) <= RailsAiContext.configuration.max_file_size
+      rescue SystemCallError
+        false
+      end
     end
 
     # A walk over a file's records, trimmed to `name`: a class nested in the file declares for itself.
@@ -109,12 +126,14 @@ module RailsAiContext
         end
         declared = base_declarations(calls, chain)
         expanded = Array(declared.delete(:expanded)).group_by { |call| call[:rank] }
+        from_bodies = body_declarations(chain)
+        from_bodies.each { |key, entries| declared[key] = Array(declared[key]) + entries }
         walks = [ mine, *walked ]
         settled = walks.map { |walk| walk && settle(walk, calls, expanded[walk.rank]) }
         origins = {}.compare_by_identity
         defined = calls.defined_names
         Result.new(declarations(settled, declared, chain, origins), unread(walks, chain), walks.compact.flat_map(&:hidden).uniq, chain, files(walks),
-                   defined, origins, unread_calls(chain, defined))
+                   defined, origins, unread_calls(chain, defined), from_bodies.values.flatten.map { |entry| entry[BODY_FILE] }.uniq)
       end
 
       private
@@ -153,22 +172,11 @@ module RailsAiContext
 
       # A base too big or unreadable costs its own declarations, not the child's whole entry.
       def base_body(name, path)
-        return nil unless readable_source?(path)
+        return nil unless ClassDeclarations.readable_source?(path)
 
         @cache[[ :base_body, @listeners, @keys, name, path ]] ||= own_body(@read.call(path, nil, name), name)
       rescue StandardError => e
         RailsAiContext.debug_fail(e, nil, label: "base class #{name}")
-      end
-
-      # Asked for a base file once per class that inherits it, so a run asks the filesystem once.
-      def readable_source?(path)
-        return false unless path
-
-        RunCache.fetch([ :readable_source, path.to_s ]) do
-          File.exist?(path) && File.size(path) <= RailsAiContext.configuration.max_file_size
-        rescue SystemCallError
-          false
-        end
       end
 
       def walk_class(link, calls, extra: [], rank: 0)
@@ -182,10 +190,10 @@ module RailsAiContext
         included_at = included_at(own, placement)
         every = extra.map(&:name).to_set
         bodies = method_bodies(own)
-        mixins = found.mixins.map do |label, macro, defs, in_module|
+        mixins = found.mixins.map do |label, _macro, defs, in_module|
           line, order = included_at.call(label)
           added, line = in_module || [ ConcernMacros::SingletonLookup.added_in(rank, line, bodies), line ]
-          ConcernMacros::SingletonLookup::Mixin.new(label, macro, defs, added, [ line, order ], every.include?(placement.dig(label, 0)))
+          ConcernMacros::SingletonLookup::Mixin.new(label, defs, added, [ line, order ], every.include?(placement.dig(label, 0)))
         end
         calls.add(rank, found.included_calls, found.block_sites, mixins)
         Walk.new(own, found.collected, found.unread, found.hidden, found.skipped, rank, placement)
@@ -291,7 +299,7 @@ module RailsAiContext
             next entry unless entry.is_a?(Hash)
 
             base = entry[:rank].to_i.positive? && chain[entry[:rank].to_i]
-            bare = entry.except(*CHAIN_KEYS, ORIGIN)
+            bare = entry.except(*CHAIN_KEYS, ORIGIN, BODY_FILE)
             bare = bare.merge(declared_in: base.name) if base
             origins[bare] = entry[ORIGIN] if entry[ORIGIN]
             bare
@@ -385,7 +393,7 @@ module RailsAiContext
         text = rank.zero? && @source ? @source : link.file && @text.call(link.file)
         return AstCache.parse_string(text).value if text
 
-        link.file && readable_source?(link.file) ? AstCache.parse(link.file).value : nil
+        link.file && ClassDeclarations.readable_source?(link.file) ? AstCache.parse(link.file).value : nil
       end
 
       # [node, definition] for each class method a class on the chain defines whose body declares something.
@@ -409,18 +417,69 @@ module RailsAiContext
         (node.location.start_line..node.location.end_line).cover?(entry[:location]) && !declaration_itself?(entry, node.name, node.location.start_line)
       end
 
-      # [node, definition] for each class method a base body outside app/models gives the class: one
-      # reopening ApplicationRecord at that base's rank, the rest at the outermost; each after its base's file.
+      # [node, definition] for each class method a base body outside app/models gives the class.
       def base_defs(chain)
+        ranked_bodies(chain).flat_map { |body, rank| ConcernMacros::SingletonLookup.member_defs(body.statements, rank, body.order) }
+      end
+
+      # [body, rank] for each model base body outside app/models: one reopening ApplicationRecord at that
+      # base's rank, the rest at the outermost.
+      def ranked_bodies(chain)
         return [] unless @prefer == "model"
 
         application = chain.index { |link| link.name == "ApplicationRecord" }
-        BaseMixins.bodies(@root).flat_map do |body|
+        BaseMixins.bodies(@root).filter_map do |body|
           rank = body.target == "ApplicationRecord" ? application : chain.size
-          next [] unless rank
-
-          ConcernMacros::SingletonLookup.member_defs(body.statements, rank, body.order)
+          [ body, rank ] if rank
         end
+      end
+
+      # What the base bodies' own calls declare, by key, each after its base's file as the bodies' defs are.
+      # Their mixins are BaseMixins.models', walked with the class already.
+      def body_declarations(chain)
+        keys = @keys - %i[mixins expanded]
+        ranked_bodies(chain).each_with_object({}) do |(body, rank), found|
+          walked = body_walk(body.file)
+          lines = body_lines(body)
+          keys.each do |key|
+            Array(walked[key]).each do |entry|
+              line = entry.is_a?(Hash) && lines[entry[:location]]
+              next unless line == true || (line && line == entry[:name].to_s)
+
+              placed = entry.merge(rank: rank, chain_at: [ ConcernMacros::SingletonLookup::AFTER_CLASS_FILES, body.order, entry[:location].to_i ], BODY_FILE => body.file)
+              (found[key] ||= []) << (rank.positive? ? placed.merge(declared_in: body.target) : placed)
+            end
+          end
+        end
+      end
+
+      def body_walk(file)
+        @cache[[ :base_body_walk, @listeners, file ]] ||= Introspectors::SourceIntrospector.walk(file, @listeners)
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, {}, label: "base body walk of #{file}")
+      end
+
+      # The lines a body runs with the base as self, each `true`, or a def's name on its first line, where only
+      # the def itself (`def self.default_scope`) declares; a body nested in another keeps its own lines.
+      def body_lines(body)
+        owners = RunCache.fetch([ :base_body_lines, @root, body.file ]) do
+          nested = BaseMixins.bodies(@root).select { |other| other.file == body.file }.sort_by { |other| -span(other) }
+          nested.each_with_object({}) do |other, found|
+            other.statements.flat_map { |node| Introspectors::AstWalk.scope(node) }.each do |node|
+              found[node.location.start_line] = [ body_key(other), node.is_a?(Prism::DefNode) ? node.name.to_s : true ]
+            end
+          end
+        end
+        key = body_key(body)
+        owners.filter_map { |line, (owner, name)| [ line, name ] if owner == key }.to_h
+      end
+
+      # Outside a run each read of the bodies is a new one, so a body is known by where it starts.
+      def body_key(body) = [ body.target, body.statements.first&.location&.start_offset ]
+
+      def span(body)
+        first, last = body.statements.first, body.statements.last
+        first && last ? last.location.end_line - first.location.start_line : 0
       end
 
       # The nodes the class body runs with the class as self: the node opening a

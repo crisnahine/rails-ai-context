@@ -17,18 +17,6 @@ RSpec.describe RailsAiContext::Configuration, "YAML loading" do
     RailsAiContext.configuration = RailsAiContext::Configuration.new
   end
 
-  def capture_stderr
-    captured = StringIO.new
-    orig_err = $stderr
-    begin
-      $stderr = captured
-      yield
-    ensure
-      $stderr = orig_err
-    end
-    captured.string
-  end
-
   describe ".load_from_yaml" do
     it "reports a file that holds no mapping" do
       Dir.mktmpdir do |dir|
@@ -279,17 +267,11 @@ RSpec.describe RailsAiContext::Configuration, "YAML loading" do
         yaml_path = File.join(dir, ".rails-ai-context.yml")
         File.write(yaml_path, YAML.dump({ "http_port" => 0, "cache_ttl" => 120 }))
 
-        captured = StringIO.new
-        orig_err = $stderr
-        begin
-          $stderr = captured
+        captured = capture_stderr do
           expect { RailsAiContext::Configuration.load_from_yaml(yaml_path) }.not_to raise_error
-        ensure
-          $stderr = orig_err
         end
 
-        expect(captured.string).to include("http_port")
-        config = RailsAiContext.configuration
+        expect(captured).to include("http_port")
         expect(config.http_port).not_to eq(0)
         expect(config.cache_ttl).to eq(120)
       end
@@ -300,16 +282,9 @@ RSpec.describe RailsAiContext::Configuration, "YAML loading" do
         yaml_path = File.join(dir, ".rails-ai-context.yml")
         File.write(yaml_path, YAML.dump({ "query_row_limit" => 5000 }))
 
-        captured = StringIO.new
-        orig_err = $stderr
-        begin
-          $stderr = captured
-          RailsAiContext::Configuration.load_from_yaml(yaml_path)
-        ensure
-          $stderr = orig_err
-        end
+        captured = capture_stderr { RailsAiContext::Configuration.load_from_yaml(yaml_path) }
 
-        expect(captured.string).to include("query_row_limit")
+        expect(captured).to include("query_row_limit")
         expect(RailsAiContext.configuration.query_row_limit).not_to eq(5000)
       end
     end

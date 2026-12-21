@@ -17,6 +17,8 @@ module RailsAiContext
     # Reserved key carrying the reduction report on an oversized payload, and
     # the marker left inside a string value that had to be cut.
     TRUNCATION_KEY = "_truncated"
+    # Reserved key for the notes an answer carries, kept ahead of its data.
+    NOTES_KEY = "_notes"
     TRUNCATION_REASON = "response_size_cap"
     STRING_CLIP_MARKER = "... (truncated)"
 
@@ -82,7 +84,12 @@ module RailsAiContext
         compact = JSON.generate(data)
         return compact if compact.length <= max
 
-        reduce_to_budget(data, content.length, max)
+        # A payload fitted before (a note added to a cut answer) keeps the
+        # report of that cut, so what the first fit dropped is still named.
+        prior = data[TRUNCATION_KEY] if data.is_a?(Hash)
+        return reduce_to_budget(data, content.length, max) unless prior.is_a?(Hash)
+
+        reduce_to_budget(data.reject { |key, _| key == TRUNCATION_KEY }, content.length, max, prior)
       end
 
       private
@@ -97,7 +104,8 @@ module RailsAiContext
       # not allowed to push the response over the budget - the assembled string
       # is measured, and an overshoot refits against the measured report size.
       # The loop is bounded; the floor below it is not a guess.
-      def reduce_to_budget(data, original_chars, max)
+      def reduce_to_budget(data, original_chars, max, prior = nil)
+        original_chars = prior.fetch("original_chars", original_chars) if prior
         budget = max - [ NOTE_RESERVE, max / 4 ].min
         attempts = 0
 
@@ -108,9 +116,9 @@ module RailsAiContext
           break if taken.nil?
           # Dropping the indentation was enough on its own: nothing was lost,
           # so nothing is reported.
-          return JSON.generate(taken.value) if clips.empty?
+          return JSON.generate(taken.value) if clips.empty? && prior.nil?
 
-          note = truncation_note(original_chars, max, clips)
+          note = truncation_note(original_chars, max, prior ? merged_clips(prior["clipped"], clips) : clips)
           candidate = JSON.generate(with_note(taken.value, note))
           return candidate if candidate.length <= max
 
@@ -153,6 +161,18 @@ module RailsAiContext
           "clipped" => clips.first(MAX_CLIP_RECORDS),
           "hint" => TRUNCATION_HINT
         }
+      end
+
+      # The first fit's records, each updated by the later fit of the same
+      # path to what is left of the first total, then the later fit's own.
+      def merged_clips(earlier, later)
+        earlier = Array(earlier).grep(Hash)
+        same = ->(a, b) { a["path"] == b["path"] && a["unit"] == b["unit"] }
+        updated = earlier.map do |clip|
+          again = later.find { |record| same.call(record, clip) }
+          again ? clip.merge("kept" => again["kept"]) : clip
+        end
+        updated + later.reject { |record| earlier.any? { |clip| same.call(record, clip) } }
       end
 
       # Decides what one child contributes to its container, or nil when the
@@ -220,10 +240,12 @@ module RailsAiContext
       # payload is `adapter`, `tables`, `total_tables`, `schema_version`, ...
       # in that order, so without this the two counts that tell an agent how
       # much it is missing get dropped to fit two more tables. JSON objects are
-      # unordered, so hoisting them costs nothing.
+      # unordered, so hoisting them costs nothing. The answer's notes go first
+      # of all, since a note dropped to fit data says nothing at all.
       def ordered_pairs(hash)
-        scalars, containers = hash.each_pair.partition { |_, v| !v.is_a?(Hash) && !v.is_a?(Array) }
-        scalars + containers
+        notes, pairs = hash.each_pair.partition { |key, _| key.to_s == NOTES_KEY }
+        scalars, containers = pairs.partition { |_, v| !v.is_a?(Hash) && !v.is_a?(Array) }
+        notes + scalars + containers
       end
 
       def reduce_array(array, budget, depth, path, clips)

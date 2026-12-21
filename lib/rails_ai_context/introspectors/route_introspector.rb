@@ -37,8 +37,18 @@ module RailsAiContext
           result[:dynamic_routes] = dynamic if dynamic.positive?
           engine_routes = booted_engine_routes
           result[:engine_routes] = engine_routes if engine_routes.any?
+          scoped = booted_devise_scoped_paths
+          result[:devise_scoped_paths] = scoped if scoped.any?
           add_grape_endpoints(result)
         end
+      end
+
+      def booted_devise_scoped_paths
+        return [] unless defined?(::Devise) && ::Devise.respond_to?(:mappings)
+
+        ::Devise.mappings.values.map { |mapping| mapping.scoped_path.to_s }.uniq
+      rescue StandardError => e
+        RailsAiContext.debug_fail(e, [], label: "booted_devise_scoped_paths")
       end
 
       def add_grape_endpoints(result)
@@ -94,6 +104,9 @@ module RailsAiContext
         result[:engine_routes] = engine_routes if engine_routes.any?
         unread = (in_repo_route_files - in_repo.keys).size
         result[:in_repo_route_files] = unread if unread.positive?
+        # A devise_for the walk could not read is left out.
+        scoped = records.select { |r| r[:macro] == :devise_for }.flat_map { |r| r[:scoped_paths] || [] }.uniq
+        result[:devise_scoped_paths] = scoped if scoped.any?
         add_grape_endpoints(result)
         result
       end
@@ -146,15 +159,17 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, false, label: "app_route_file? #{path}")
       end
 
-      # What config/routes.rb and every file it draws mount, from source. The
-      # engines section reads this rather than walking config/routes.rb on its
-      # own, so the two sections name one set of mounted apps.
+      # What config/routes.rb, every file it draws and an in-repo engine's
+      # routes.rb that adds to the app's table mount, from source, merged as
+      # static_call merges them. The engines section reads this rather than
+      # walking config/routes.rb on its own, so the two sections name one set
+      # of mounted apps.
       #
       # @return [Array<Hash>] { engine:, path:, location: } per mounted app
       def static_mounts
         top_files, _computed = route_files
         _records, mounts, _files = walk_route_files(top_files)
-        mounts
+        distinct_mounts(mounts + in_repo_routes(mounts).values.flat_map(&:last))
       end
 
       # @return [Array<Array<String>, nil>] per `devise_for` the route files hold, the Devise mapping names; nil for one not read
@@ -180,7 +195,7 @@ module RailsAiContext
             # Merged like the app's table, so the two counts beside each other count alike.
             routes: RouteCoverage.dedupe_put_patch_routes(routes.map do |route|
               route.except(:engine).merge(
-                path: mount && mount != "/" ? "#{mount.chomp("/")}#{route[:path]}" : route[:path],
+                path: path_under_mount(mount, route[:path]),
                 name: route[:name] && "#{proxy}.#{route[:name]}"
               ).compact
             end),
@@ -442,7 +457,8 @@ module RailsAiContext
           routes: -> { routes },
           mounts: -> { Listeners::MountListener.new(prefix: draw[:prefix], name_prefix: draw[:name_prefix], routes: routes) }
         })
-        records = ast[:routes] || []
+        # The scope kind is the walk's own; the route table has no such column.
+        records = (ast[:routes] || []).map { |r| r.key?(:on) ? r.except(:on) : r }
         mounts = (ast[:mounts] || []).map { |m| m[:arm] ? m.merge(arm: [ path, *m[:arm] ]) : m }
         files = [ path ]
 
@@ -541,7 +557,7 @@ module RailsAiContext
       def rails_before_8_1?
         return @rails_before_8_1 if defined?(@rails_before_8_1)
 
-        @rails_before_8_1 = !RailsVersion.at_least?(RailsVersion.of(app.root.to_s), "8.1.0.a")
+        @rails_before_8_1 = !RailsVersion.at_least?(RailsVersion.of(app.root.to_s), "8.1")
       rescue ArgumentError
         @rails_before_8_1 = false
       end
@@ -568,7 +584,7 @@ module RailsAiContext
         nil
       end
 
-      def static_sources_phrase(files, top_files = files.first(1))
+      def static_sources_phrase(files, top_files)
         root = "#{app.root}#{File::SEPARATOR}"
         names = files.map { |f| f.delete_prefix(root) }
         tops = top_files.map { |f| f.delete_prefix(root) }
@@ -587,10 +603,23 @@ module RailsAiContext
       end
 
       def extract_routes
-        # Force Rails to reload routes if routes.rb has changed
-        app.routes_reloader&.execute_if_updated rescue nil
-
+        reload_routes
         table_routes(app.routes)
+      end
+
+      # Reload the routes if a route file changed. A failed reload, by this
+      # call or any reload before it, is raised on each call until one runs
+      # clean (CodeReloader::RoutesReloadOutcome).
+      def reload_routes
+        reloader = app.routes_reloader or return
+        CodeReloader.watch_routes_reload(reloader)
+        begin
+          CodeReloader.routes_reloaded(reloader) if reloader.execute_if_updated
+        rescue StandardError, ScriptError => e
+          CodeReloader.routes_reload_failed(reloader, e)
+        end
+        failure = CodeReloader.routes_reload_failure(reloader)
+        raise failure if failure
       end
 
       # Booted, each mounted engine's table under its mount and the mount's
@@ -601,10 +630,8 @@ module RailsAiContext
           engine = mount.app.respond_to?(:app) ? mount.app.app : mount.app
           next unless engine.is_a?(Class) && engine < ::Rails::Engine
 
-          prefix = mount_path(mount).chomp("/")
           rows = table_routes(engine.routes).map do |route|
-            path = route[:path] == "/" && !prefix.empty? ? prefix : "#{prefix}#{route[:path]}"
-            route.merge(path: path, name: route[:name] && "#{mount.name}.#{route[:name]}").compact
+            route.merge(path: path_under_mount(mount_path(mount), route[:path]), name: route[:name] && "#{mount.name}.#{route[:name]}").compact
           end
           next if rows.empty?
 
@@ -720,6 +747,12 @@ module RailsAiContext
       # not. The path a reader asks about is the one without it.
       def mount_path(route)
         route.path.spec.to_s.sub(/\(\.:format\)\z/, "")
+      end
+
+      # An engine's route under the path it is mounted at, one rule for both tiers. The
+      # engine's root keeps its slash (`/shop/`), as its own helper (`shop.root_path`) gives it.
+      def path_under_mount(mount, path)
+        "#{mount.to_s.chomp("/")}#{path}"
       end
 
       # One rule for both tiers, like total_routes above: a namespace is a

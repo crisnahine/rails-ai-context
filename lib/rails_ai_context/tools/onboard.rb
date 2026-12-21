@@ -31,8 +31,6 @@ module RailsAiContext
         stack data_model auth key_flows jobs frontend payments realtime storage api devops i18n engines env
         testing getting_started all_rake_tasks generators
       ].freeze
-      AUTH_GEMS = %w[devise omniauth rodauth-rails sorcery clearance authlogic].freeze
-      AUTHZ_GEMS = %w[pundit cancancan action_policy rolify].freeze
       PAYMENT_WORDS = %w[payment subscription charge invoice billing].freeze
       RAKE_TASKS_SHOWN = 15
 
@@ -175,7 +173,7 @@ module RailsAiContext
           conv = Payload.section(ctx, :conventions)
           if conv
             arch = conv[:architecture] || []
-            lines << "Architecture: #{arch.join(', ')}." if arch.any?
+            lines << "Architecture: #{arch.map { |a| GetConventions.arch_label(a) }.join(', ')}." if arch.any?
           end
 
           lines << ""
@@ -276,7 +274,7 @@ module RailsAiContext
           { pundit: "Pundit", action_policy: "Action Policy" }.each do |key, label|
             lines << "Authorization via #{label} (#{count_phrase(authz[key].size, "policy")})." if Array(authz[key]).any?
           end
-          lines << "#{count_phrase(authz[:policies].size, "policy class")} in app/policies." if Array(authz[:policies]).any?
+          lines << "#{count_phrase(authz[:policies].size, "policy class")}, no Pundit or Action Policy gem." if Array(authz[:policies]).any?
           lines << "Authorization via CanCanCan (app/models/ability.rb)." if authz[:cancancan]
           lines << "An Ability class in #{authz[:ability_class]}." if authz[:ability_class]
           lines
@@ -285,8 +283,8 @@ module RailsAiContext
         # [authentication lines, authorization lines] named from the notable gems alone.
         def auth_gem_lines(ctx)
           notable = Payload.notable_gems(ctx).select { |g| g.is_a?(Hash) }
-          authn = notable.select { |g| AUTH_GEMS.include?(g[:name].to_s) }
-          authz = notable.select { |g| AUTHZ_GEMS.include?(g[:name].to_s) }
+          authn = notable.select { |g| Introspectors::GemIntrospector::AUTHENTICATION_GEMS.include?(g[:name].to_s) }
+          authz = notable.select { |g| Introspectors::GemIntrospector::AUTHORIZATION_GEMS.include?(g[:name].to_s) }
           [
             authn.any? ? [ "Authentication via #{authn.map { |g| "#{g[:name]}#{" (#{g[:version]})" if g[:version]}" }.join(', ')}." ] : [],
             authz.any? ? [ "Authorization via #{authz.map { |g| g[:name] }.join(', ')}." ] : []
@@ -364,16 +362,15 @@ module RailsAiContext
           if frontend && frontend[:frameworks]&.any?
             lines << "## Frontend" << ""
             frameworks = frontend[:frameworks]
+            # The introspector emits a hash of framework => version requirement.
             if frameworks.is_a?(Hash)
               frameworks.each { |name, version| lines << "- #{name} #{version}".strip }
-            elsif frameworks.is_a?(Array)
-              frameworks.each { |fw| lines << "- #{fw.is_a?(Hash) ? "#{fw[:name]} #{fw[:version]}" : fw}".strip }
             end
             has_content = true
           end
 
           if stimulus
-            count = stimulus[:total_controllers] || stimulus[:controllers]&.size || 0
+            count = Array(stimulus[:controllers]).size
             if count > 0
               lines << "## Frontend" << "" unless has_content
               lines << "Stimulus: #{count_phrase(count, 'controller')} for interactive behavior."
@@ -387,8 +384,8 @@ module RailsAiContext
             if frames > 0 || streams > 0
               lines << "## Frontend" << "" unless has_content
               parts = []
-              parts << "#{frames} Turbo Frames" if frames > 0
-              parts << "#{streams} Turbo Streams" if streams > 0
+              parts << count_phrase(frames, "Turbo Frame") if frames > 0
+              parts << count_phrase(streams, "Turbo Stream") if streams > 0
               lines << "Hotwire: #{parts.join(', ')}."
               has_content = true
             end
@@ -524,8 +521,8 @@ module RailsAiContext
           models = Payload.models(ctx)
           return [] unless gems
 
-          payment_gems = %w[stripe pay braintree paddle_pay]
-          found = Payload.notable_gems(ctx).select { |g| payment_gems.include?(g[:name]) }
+          # notable_gems holds only GemIntrospector::NOTABLE_GEMS, so its category names the payment gems.
+          found = Payload.notable_gems(ctx).select { |g| g.is_a?(Hash) && g[:category].to_s == "payments" }
           # FloorPlan and LessonPlan are plans too, so only a model named Plan itself counts as one.
           named = lambda do |name|
             name.to_s.demodulize == "Plan" ||
@@ -557,8 +554,7 @@ module RailsAiContext
             has_content = true
           end
 
-          # The broadcast_*_to calls as well as the model macros: bazaar's
-          # three explicit broadcasts went uncounted beside its one macro.
+          # The broadcast_*_to calls count beside the model macros.
           macros = Payload.model_broadcasts(ctx).size
           calls = Payload.explicit_broadcasts(ctx).size
           if macros + calls > 0
@@ -572,12 +568,15 @@ module RailsAiContext
             has_content = true
           end
 
-          # Fallback: check for turbo_stream usage in views
+          # Fallback: count turbo_stream templates by file name. view_templates
+          # keys its templates by path; views keys them by directory, with a
+          # list of file names under each.
           unless has_content
             views = Payload.section(ctx, :view_templates) || Payload.section(ctx, :views)
             if views
-              templates = Array(views[:templates])
-              turbo_views = templates.select { |v| v.is_a?(Hash) && (v[:path].to_s.include?("turbo_stream") || Array(v[:turbo_streams]).any?) }
+              templates = views[:templates].is_a?(Hash) ? views[:templates] : {}
+              names = templates.flat_map { |key, value| value.is_a?(Array) ? value : [ key ] }
+              turbo_views = names.select { |name| File.basename(name.to_s).include?(".turbo_stream.") }
               if turbo_views.any?
                 lines << "Turbo Stream templates: #{turbo_views.size}."
                 has_content = true
@@ -617,45 +616,30 @@ module RailsAiContext
         end
 
         def section_devops(ctx)
-          devops = Payload.section(ctx, :devops)
+          # The :standard preset does not run devops: read the app with the
+          # same introspector, so both presets give one answer, and show the
+          # section only when it found something.
+          devops = Payload.section(ctx, :devops) || found_devops
+          return [] unless devops
+
           lines = [ "## Deployment & DevOps", "" ]
-          has_content = false
-
-          if devops
-            lines << "Dockerfile: #{devops[:docker] ? 'present' : 'not found'}."
-            procfiles = Array(devops[:procfile]).map { |procfile| procfile[:file] }
-            lines << "Procfile: #{procfiles.include?('Procfile') ? 'present' : 'not found'}."
-            lines << "Procfile.dev: present." if procfiles.include?("Procfile.dev")
-            deploy = devops[:deployment]
-            lines << "Deployment: #{deploy}." if deploy
-            has_content = true
-          end
-
-          # Fallback: check for Dockerfile/Procfile directly
-          unless has_content
-            root = rails_app.root.to_s
-            has_dockerfile = File.exist?(File.join(root, "Dockerfile")) || File.exist?(File.join(root, "Dockerfile.dev"))
-            has_procfile = File.exist?(File.join(root, "Procfile"))
-            has_ci = Dir.exist?(File.join(root, ".github", "workflows")) || File.exist?(File.join(root, ".gitlab-ci.yml"))
-
-            if has_dockerfile || has_procfile || has_ci
-              lines << "Dockerfile: #{has_dockerfile ? 'present' : 'not found'}."
-              lines << "Procfile: #{has_procfile ? 'present' : 'not found'}."
-              lines << "CI: #{has_ci ? 'detected' : 'not found'}."
-              has_content = true
-            end
-          end
-
-          return [] unless has_content
+          lines << "Dockerfile: #{devops[:docker] ? 'present' : 'not found'}."
+          procfiles = Array(devops[:procfile]).map { |procfile| procfile[:file] }
+          lines << "Procfile: #{procfiles.include?('Procfile') ? 'present' : 'not found'}."
+          lines << "Procfile.dev: present." if procfiles.include?("Procfile.dev")
+          deploy = devops[:deployment]
+          lines << "Deployment: #{deploy}." if deploy
           lines << ""
           lines
         end
 
-        def section_i18n(ctx)
-          i18n = Payload.section(ctx, :i18n)
-          return [] unless i18n
+        def found_devops
+          devops = Introspectors::DevOpsIntrospector.new(rails_app).call
+          devops if devops[:docker] || Array(devops[:procfile]).any? || devops[:deployment]
+        end
 
-          locales = i18n[:locales] || []
+        def section_i18n(ctx)
+          locales = Payload.available_locales(ctx)
           return [] if locales.empty?
 
           [ "## Internationalization", "", "Locales: #{locales.join(', ')}.", "" ]
@@ -680,7 +664,8 @@ module RailsAiContext
         end
 
         def section_env(ctx)
-          # Summarize from models that have encrypts, and auth/payment-related env patterns
+          # Lists the models that encrypt columns with Active Record `encrypts`.
+          # It reads no ENV data; the name is only its key in FULL_SECTIONS.
           models = Payload.models(ctx)
           return [] unless models.any?
 

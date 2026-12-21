@@ -43,11 +43,11 @@ module RailsAiContext
         existing = File.exist?(filepath) ? RailsAiContext::SafeFile.read_text(filepath) : nil
         return write_whole(filepath, content, root: root) if existing.nil? || generated_whole?(existing)
 
-        write_with_markers(filepath, content.sub(Install::Cleanup::GENERATED_LINE, "> #{BLOCK_NOTE}"), root: root)
+        write_with_markers(filepath, content.sub(Install::Cleanup::GENERATED_NOTE_LINE, "> #{BLOCK_NOTE}"), root: root)
       end
 
       def generated_whole?(text)
-        ManagedBlock.state(text) == :none && text.match?(Install::Cleanup::GENERATED_LINE)
+        ManagedBlock.state(text) == :none && text.match?(Install::Cleanup::GENERATED_NOTE_LINE)
       end
 
       # A file the gem owns whole, rewritten only when it says something else.

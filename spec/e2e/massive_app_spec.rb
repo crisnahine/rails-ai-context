@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "yaml"
 require_relative "e2e_helper"
 
 # Massive Rails app - programmatically generate 500 models + 500 tables
@@ -47,12 +48,30 @@ RSpec.describe "E2E: massive Rails app (500 models)", type: :e2e do
       result = @cli.cli_tool(short, args, timeout: PER_TOOL_TIMEOUT)
       expect(result.status.signaled?).to be(false), "#{short} received a signal:\n#{result}"
       expect(result.exit_status).to be < 2, "#{short} crashed (exit #{result.exit_status}):\n#{result}"
+      expect(result.crash).to be_nil, "#{short} raised:\n#{result}"
       expect(result.stdout.strip).not_to be_empty, "#{short} produced no stdout"
-      # Output must be within the configured response cap. A tool that forgot
-      # to truncate would blow past this and we'd fail here loudly rather
-      # than silently overwhelm an AI client's context window.
-      expect(result.stdout.bytesize).to be < 2_000_000, "#{short} returned #{result.stdout.bytesize} bytes - tools must cap response size"
+      # These default answers are paged and stay far under the cap; the example
+      # below pins the truncation itself.
+      cap = RailsAiContext::Configuration.new.max_tool_response_chars
+      expect(result.stdout.length).to be < cap + 5_000, "#{short} returned #{result.stdout.length} chars - tools must cap response size at #{cap}"
     end
+  end
+
+  it "schema cuts a full answer for every table at the app's response cap and says so" do
+    yml = File.join(@builder.app_path, ".rails-ai-context.yml")
+    original = File.exist?(yml) ? File.read(yml) : nil
+    cap = 20_000
+    File.write(yml, YAML.dump((original ? YAML.safe_load(original) || {} : {}).merge("max_tool_response_chars" => cap)))
+
+    result = @cli.cli_tool("schema", %w[--detail full --limit 600], timeout: PER_TOOL_TIMEOUT)
+
+    expect(result.success?).to be(true), result.to_s
+    expect(result.stdout).to match(/_Response truncated \((\d+) chars\)/)
+    expect(result.stdout[/_Response truncated \((\d+) chars\)/, 1].to_i).to be > cap
+    # The slack covers the truncation footer and the notes that ride after it.
+    expect(result.stdout.length).to be < cap + 5_000, "schema returned #{result.stdout.length} chars past a cap of #{cap}"
+  ensure
+    original ? File.write(yml, original) : FileUtils.rm_f(yml)
   end
 
   it "the migration actually created all 500 tables" do
@@ -84,9 +103,9 @@ RSpec.describe "E2E: massive Rails app (500 models)", type: :e2e do
       install_path: :in_gemfile
     )
     # Override the default scaffold step with: scaffold ONE Post model for
-    # realism + programmatically generate 1500 more tables + 1500 model
-    # files. Generating via `rails g model` 1500 times would take 30+ min;
-    # writing files directly takes seconds.
+    # realism + programmatically generate MODEL_COUNT more tables + MODEL_COUNT
+    # model files. Generating via `rails g model` that many times would take
+    # many minutes; writing files directly takes seconds.
     count = MODEL_COUNT
     builder.define_singleton_method(:scaffold_sample_model!) do
       in_app("bin/rails", "generate", "scaffold", "Post", "title:string", "body:text", "published:boolean")

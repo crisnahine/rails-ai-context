@@ -62,12 +62,15 @@ module RailsAiContext
       end
 
       # A list that has to stay whole, over as many lines of the width as it
-      # takes, the later ones indented under the lead.
+      # takes, the later ones indented two spaces whatever the lead.
       def wrap(items, lead: "", width: LINE_WIDTH)
         lines = [ lead.dup ]
-        Array(items).map(&:to_s).each_with_index do |item, i|
+        items = Array(items).map(&:to_s)
+        items.each_with_index do |item, i|
           piece = i.zero? ? item : ", #{item}"
-          if lines.last.size + piece.size > width && lines.last.strip != lead.strip
+          # A line the list goes on after ends with a comma, so it keeps a place for one.
+          comma = i == items.size - 1 ? 0 : 1
+          if lines.last.size + piece.size + comma > width && lines.last.strip != lead.strip
             lines[-1] = "#{lines.last},"
             lines << "  #{item}"
           else

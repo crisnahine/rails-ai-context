@@ -6,6 +6,8 @@ module RailsAiContext
       # What both routes listeners track as the walk goes: the constants the file writes, Module.nesting, and the
       # calls made on the mapper a `tap { |m| }`, `then` or `yield_self` block hands its parameter.
       module RoutesWalk
+        MAX_SPLAT_DEPTH = 8
+
         def initialize(...)
           super
           @nesting = []
@@ -92,6 +94,22 @@ module RailsAiContext
             first = list && (list.requireds.first || list.posts.first || list.optionals.first)
             first.name if first.is_a?(Prism::RequiredParameterNode) || first.is_a?(Prism::OptionalParameterNode)
           end
+        end
+
+        # A hash's pairs in the order Ruby builds it, each `**` read in place where the walk can read it.
+        def option_assocs(hash, depth = 0)
+          hash.elements.flat_map { |element| element.is_a?(Prism::AssocSplatNode) ? held_assocs(element.value, element, depth) : [ element ] }
+        end
+
+        # The pairs a value holds: a literal hash, or a constant the file assigns one. One the walk cannot read gives
+        # `unread` alone, which may set any key.
+        def held_assocs(value, unread, depth = 0)
+          value = written_value(value) if value
+          value = value.receiver while value.is_a?(Prism::CallNode) && value.name == :freeze && value.arguments.nil? && value.receiver
+          return [] if value.is_a?(Prism::NilNode)
+
+          # A constant whose hash splats itself would never end.
+          value.is_a?(Prism::HashNode) && depth < MAX_SPLAT_DEPTH ? option_assocs(value, depth + 1) : [ unread ]
         end
 
         # Ruby reads a constant the walked file assigns once as that value; one assigned twice (as in both arms of an

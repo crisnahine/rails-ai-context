@@ -23,6 +23,16 @@ module RailsAiContext
     def self.running_environment
       [ ENV["RAILS_ENV"], ENV["RACK_ENV"] ].find { |name| name.to_s.match?(/\A\w+\z/) } || "development"
     end
+    # Ruby's own error classes, which a `rescue` naming one of them or none catches; a raise of any other class may
+    # not be caught. Shared with InitializerSettings.
+    ERRORS = %w[Exception ScriptError LoadError NotImplementedError SyntaxError StandardError ArgumentError EncodingError
+                FiberError IOError EOFError IndexError KeyError StopIteration LocalJumpError NameError NoMethodError RangeError
+                FloatDomainError RegexpError RuntimeError FrozenError SecurityError SystemCallError ThreadError TypeError
+                ZeroDivisionError NoMatchingPatternError NoMatchingPatternKeyError SystemExit SignalException Interrupt]
+             .to_h { |name| [ name, Object.const_get(name) ] }.freeze
+    # What exit and abort raise; exit! raises nothing, and the process ends.
+    EXIT_RAISES = { "exit" => SystemExit, "abort" => SystemExit, "exit!" => nil }.freeze
+
     # Why a write is not read, by what keeps it from the configuration at boot.
     UNREAD = {
       COMPUTED => "is computed at boot",
@@ -53,10 +63,10 @@ module RailsAiContext
     # Lists that hide things from the tools: a line this reader cannot follow never takes what it read of one away.
     HIDING = %i[excluded_models excluded_controllers excluded_route_prefixes excluded_filters excluded_middleware
                 excluded_association_names excluded_concerns query_redacted_columns].freeze
-    # A literal edit of a key's value in place, and a write this reader cannot follow with the literals it did read, which a
-    # list that hides things keeps.
     # What a list of names holds.
     NAME = ->(value) { value.is_a?(String) || value.is_a?(Symbol) }
+    # A literal edit of a key's value in place, and a write this reader cannot follow with the literals it did read, which a
+    # list that hides things keeps.
     Edit = Struct.new(:name, :values)
     Unread = Struct.new(:reason, :floor)
 
@@ -137,7 +147,8 @@ module RailsAiContext
           if $1 then $1.split.map { |code| code.hex.chr(Encoding::UTF_8) }.join
           elsif $2 then $2.hex.chr(Encoding::UTF_8)
           elsif $3 then $3.hex.chr.force_encoding(Encoding::UTF_8)
-          elsif $4 then $4.oct.chr.force_encoding(Encoding::UTF_8)
+          # Ruby keeps the low byte of an octal escape past \377.
+          elsif $4 then ($4.oct & 0xFF).chr.force_encoding(Encoding::UTF_8)
           elsif $5 then joined ? "" : $5
           else
             @meta ||= %w[C c M].include?($6)
@@ -154,6 +165,9 @@ module RailsAiContext
       parser = Parser.new(source)
       tree = parser.parse
       tree unless parser.error?
+    rescue RangeError
+      # A surrogate or out-of-range `\u` codepoint, which Ruby refuses to parse.
+      nil
     end
 
     # Whether a recorded write is one this reader does not take as the setting's value.
@@ -173,7 +187,7 @@ module RailsAiContext
 
     # Each write of a key in one file's source, as #read takes it: [[line, column], key, value]. nil when the source does not parse.
     def writes(source)
-      tree = Ripper.sexp(source)
+      tree = sexp(source)
       tree && Walk.assignments(tree)
     end
 
@@ -188,13 +202,14 @@ module RailsAiContext
       def assignments(tree)
         found = []
         claimed = {}.compare_by_identity
+        leaving = Hash.new { |tables, context| tables[context] = {}.compare_by_identity }
         stack = [ [ tree, false, [].freeze, nil ] ]
         until stack.empty?
           node, conditional, roots, use = stack.pop
           next unless node.is_a?(Array)
 
           found.concat(records(node, conditional, roots, use, claimed))
-          children(node, conditional, roots).each do |entry|
+          children(node, conditional, roots, leaving).each do |entry|
             stack << [ *entry, use_for(node, entry.first, use, roots) ] if entry.first.is_a?(Array)
           end
         end
@@ -323,7 +338,7 @@ module RailsAiContext
 
       # Each child with whether it may not run, and the names that hold the configuration in it. A block's own
       # params hide the names outside it, and a method's body sees none of them.
-      def children(node, conditional, roots)
+      def children(node, conditional, roots, leaving)
         if node[0] == :method_add_block
           receiver, name = call_of(node[1])
           block = node[2]
@@ -339,47 +354,133 @@ module RailsAiContext
         return [ [ node[2], conditional, roots ] ] if node[0] == :if_mod && guard?(node[1])
 
         inner = conditional || CONDITIONAL.include?(node[0]) || (node[0] == :binary && %i[&& || and or].include?(node[2]))
-        return statements(node, inner, roots) if node[0].is_a?(Array)
+        return statements(node, inner, roots, leaving) if node[0].is_a?(Array)
 
         node.map { |child| [ child, inner, roots ] }
       end
 
       # A statement list: whatever follows a return, next or raise that a condition may take runs only when it does not.
-      def statements(list, conditional, roots)
+      def statements(list, conditional, roots, leaving)
         list.map do |statement|
           entry = [ statement, conditional, roots ]
-          conditional ||= leaves?(statement)
+          conditional ||= leaves?(statement, leaving)
           entry
         end
       end
 
-      LEAVES = %w[return next break raise exit exit! abort fail].freeze
+      LEAVES = %w[raise exit exit! abort fail].freeze
+      # Where a node sits: inside a loop or not, and the error classes a `rescue` around it catches.
+      OUTSIDE = [ false, [].freeze ].freeze
 
-      # A statement that may end the file, block or method early, apart from one that leaves only where the gem is not there.
-      def leaves?(node)
-        return false unless node.is_a?(Array)
+      # A statement that may end the file, block or method early, apart from one that leaves only where the gem is not
+      # there. A stack and the walk's table of answers per context, so each node is read once and no nesting runs out of
+      # stack.
+      def leaves?(node, tables)
+        stack = [ [ node, OUTSIDE, false ] ]
+        until stack.empty?
+          current, context, done = stack.pop
+          table = tables[context]
+          next if table.key?(current)
 
-        case node[0]
-        when :if_mod, :if, :elsif then !absent_guard?(node[1]) && exits?(node[2])
-        when :unless_mod, :unless then !guard?(node[1]) && exits?(node[2])
-        when :ifop then exits?(node[2]) || exits?(node[3])
-        when :binary then %i[&& || and or].include?(node[2]) && exits?(node[3])
-        else false
+          found, parts = exit_parts(current, context)
+          if found || parts.empty? then table[current] = found
+          elsif done then table[current] = parts.any? { |part, inner| tables[inner][part] }
+          else stack.push([ current, context, true ], *parts.map { |part, inner| [ part, inner, false ] })
+          end
         end
+        tables[OUTSIDE][node]
+      end
+
+      # Whether the node itself leaves, and the parts that leave when it does. Inside a loop a break or next ends only
+      # the loop, a `case`/`in` with no else raises when nothing matches, and a raise its own `rescue` catches stays.
+      def exit_parts(node, context)
+        return [ false, [] ] unless node.is_a?(Array)
+        return [ false, along(node, context) ] if node[0].is_a?(Array)
+
+        looping, caught = context
+        case node[0]
+        when :return, :return0 then [ true, [] ]
+        when :next, :break then [ !looping, [] ]
+        when :vcall, :fcall, :command then [ leaving_call?(node[1][1], node[0] == :command ? node[2] : nil, caught), [] ]
+        when :method_add_arg
+          return [ leaving_call?(node[1][1][1], node[2][1], caught), [] ] if node[1][0] == :fcall && LEAVES.include?(node[1][1][1])
+
+          [ false, along([ node[1] ], context) ]
+        when :while, :until, :while_mod, :until_mod then [ false, along([ node[2] ], [ true, caught ]) ]
+        when :for then [ false, along([ node[3] ], [ true, caught ]) ]
+        when :in then [ node[3].nil?, along(node[2..3], context) ]
+        when :bodystmt then [ false, along([ node[1] ], [ looping, caught | rescued(node[2]) ]) + along(node[2..], context) ]
+        when :rescue_mod then [ false, along([ node[1] ], [ looping, caught | [ StandardError ] ]) + along([ node[2] ], context) ]
+        else [ false, along(branches(node), context) ]
+        end
+      end
+
+      # A raise, fail, exit or abort leaves unless a `rescue` around it catches what it raises.
+      def leaving_call?(name, args, caught)
+        return false unless LEAVES.include?(name)
+
+        raised = EXIT_RAISES.fetch(name) { raised_class(args) }
+        raised.nil? || caught.none? { |klass| raised <= klass }
+      end
+
+      # The class `raise "x"`, `raise KeyError` or `raise KeyError.new("x")` raises; nil for a bare raise, which raises
+      # again what a `rescue` holds, and for a class that is not Ruby's own.
+      def raised_class(args)
+        args = args[1] if args.is_a?(Array) && args[0] == :args_add_block
+        first = args.is_a?(Array) ? args.first : nil
+        first = first[1] if first.is_a?(Array) && first[0] == :method_add_arg
+        first = first[1] if first.is_a?(Array) && first[0] == :call && first[3].is_a?(Array) && first[3][1] == "new"
+        return unless first.is_a?(Array)
+        return RuntimeError if %i[string_literal string_concat].include?(first[0])
+
+        ERRORS[first[1][1]] if %i[var_ref top_const_ref].include?(first[0]) && first[1][0] == :@const
+      end
+
+      # The classes a chain of `rescue` clauses catches: StandardError for one that names none.
+      def rescued(clause)
+        caught = []
+        while clause.is_a?(Array) && clause[0] == :rescue
+          caught.concat(clause[1].nil? ? [ StandardError ] : rescue_classes(clause[1]))
+          clause = clause[4]
+        end
+        caught
+      end
+
+      def rescue_classes(list)
+        case list[0]
+        when :mrhs_new_from_args then rescue_classes(list[1]) + rescue_classes([ list[2] ])
+        when :var_ref, :top_const_ref then [ ERRORS[list[1][1]] ].compact
+        when Array then list.flat_map { |each| each.is_a?(Array) ? rescue_classes(each) : [] }
+        else []
+        end
+      end
+
+      def branches(node)
+        case node[0]
+        when :paren, :else, :ensure, :begin then [ node[1] ]
+        when :if, :elsif, :if_mod then [ (node[2] unless absent_guard?(node[1])), node[3] ]
+        when :unless, :unless_mod then [ (node[2] unless guard?(node[1])), node[3] ]
+        when :ifop, :case, :when then node[2..3]
+        when :binary then %i[&& || and or].include?(node[2]) ? [ node[1], node[3] ] : []
+        when :rescue then node[3..4]
+        else []
+        end
+      end
+
+      def along(parts, context) = parts.select { |part| part.is_a?(Array) }.map { |part| [ part, context ] }
+
+      # A body that leaves once it runs: an exit among its own statements.
+      def exits?(node)
+        return false unless node.is_a?(Array)
+        return true if %i[return return0 next break].include?(node[0])
+        return node.any? { |statement| exits?(statement) } if node[0].is_a?(Array)
+
+        %i[vcall fcall command].include?(node[0]) && LEAVES.include?(node[1][1])
       end
 
       # `!defined?(RailsAiContext)`: true only where the gem is not there, so an exit under it never runs.
       def absent_guard?(node)
         node[0] == :unary && %i[! not].include?(node[1]) && guard?(node[2])
-      end
-
-      def exits?(node)
-        return false unless node.is_a?(Array)
-        return true if %i[return return0 next break].include?(node[0])
-        return exits?(node[1]) if node[0] == :void_stmt
-        return node.any? { |statement| exits?(statement) } if node[0].is_a?(Array)
-
-        %i[vcall fcall command].include?(node[0]) && LEAVES.include?(node[1][1])
       end
 
       # A key's value changed in place, or a key written by its name: [key, position, late, an Edit or :edited], or nil.
@@ -759,7 +860,7 @@ module RailsAiContext
       end
 
       def follow(key, edit, relative, line)
-        before = @code.key?(key) ? @code[key] : (list_base(key) unless @unread.key?(key) || relative.match?(InitializerSettings::BEFORE_YAML))
+        before = @code.key?(key) ? @code[key] : (list_base(key) unless @unread.key?(key) || relative.match?(Configuration::BEFORE_YAML))
         after = edited(edit, before) if before.is_a?(Array) && before.all?(&NAME)
         return refuse(key, :edited, relative, line) unless after
 

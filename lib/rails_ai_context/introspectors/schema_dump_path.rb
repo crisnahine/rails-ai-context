@@ -46,16 +46,19 @@ module RailsAiContext
 
       # HashConfig#schema_format (8.0.3+) reads database.yml first; the environment's file sets it after application.rb.
       def schema_format(root, config)
-        declared = config["schema_format"].to_s
-        return declared.to_sym if FILE_NAMES.key?(declared.to_sym) && reads_database_schema_format?(root)
+        declared_format(root, config) || ActiveRecordSettings.for(root)[:schema_format] || :ruby
+      end
 
-        ActiveRecordSettings.for(root)[:schema_format] || :ruby
+      # The schema_format database.yml gives this database, when the app's Rails reads it there; nil otherwise.
+      def declared_format(root, config)
+        declared = config["schema_format"].to_s.to_sym
+        declared if FILE_NAMES.key?(declared) && reads_database_schema_format?(root)
       end
 
       # An app whose lockfile does not say its Active Record is taken to read it.
       def reads_database_schema_format?(root)
         locked = RailsAiContext::GemLock.for(root).version("activerecord")
-        locked.nil? || Gem::Version.new(locked) >= Gem::Version.new("8.0.3")
+        RailsVersion.at_least?(locked, "8.0.3")
       rescue ArgumentError
         true
       end

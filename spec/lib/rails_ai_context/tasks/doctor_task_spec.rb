@@ -14,6 +14,15 @@ RSpec.describe "ai:doctor rake task" do
     expect(invoke_rake_task("ai:doctor")).to include("AI Readiness Score: 100/100")
   end
 
+  # `rails ai:doctor STRICT=1 > report.txt` keeps the report in the file and the reason the step failed in the CI log.
+  it "writes the STRICT failure line to stderr, not into the report" do
+    failing = instance_double(RailsAiContext::Doctor, run: { checks: [ RailsAiContext::Doctor::Check.new(name: "Schema", status: :fail, message: "no schema", fix: nil) ], score: 0 })
+    allow(RailsAiContext::Doctor).to receive(:new).and_return(failing)
+    stub_const("ENV", ENV.to_h.merge("STRICT" => "1"))
+
+    expect { invoke_rake_task("ai:doctor") }.to raise_error(SystemExit).and output(/1 check failed \(STRICT mode\)/).to_stderr
+  end
+
   # Typed in app/models, Rails' `rails` command and rake each moved up to
   # the app's root before the task ran, and every command a fix gave was
   # one for the root: `bin/rails` is no file in app/models. The shell's PWD

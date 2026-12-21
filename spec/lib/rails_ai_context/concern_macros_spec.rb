@@ -17,7 +17,7 @@ RSpec.describe RailsAiContext::ConcernMacros do
   end
 
   def mixin(name)
-    [ { name: name, kind: :include, ancestor: true } ]
+    [ { name: name, macro: :include, ancestor: true } ]
   end
 
   describe "a run's base mixins" do
@@ -1047,7 +1047,7 @@ RSpec.describe RailsAiContext::ConcernMacros do
     end
     indexes = 0
     allow(RailsAiContext::Introspectors::DeclaredConstant).to receive(:module_nodes).and_wrap_original do |original, *args|
-      indexes += 1 if args.size == 1
+      indexes += 1
       original.call(*args)
     end
 
@@ -1246,7 +1246,7 @@ RSpec.describe RailsAiContext::ConcernMacros do
     def mixin(label, at, source = nil, inside: nil, hook_defs: nil)
       defs = { prepended: [], mixed: source ? [ definition(label, source) ] : [], block: [], hook: hook_defs ? [ definition(label, hook_defs) ] : [],
                hook_mixed: [], hook_prepended: [] }
-      klass::Mixin.new(label, :include, defs, inside && [ :body, inside ], at, false)
+      klass::Mixin.new(label, defs, inside && [ :body, inside ], at, false)
     end
 
     def lookup(sites, own, outer: 1)
@@ -1376,6 +1376,12 @@ RSpec.describe RailsAiContext::ConcernMacros do
   it "exposes collect, and the body lookup, call expansion and line moves its classes share" do
     expect(described_class.moved({ location: 2, proc_lines: [ 3 ] }) { |line| line + 10 }).to eq(location: 12, proc_lines: [ 13 ])
     expect(described_class.singleton_methods(false)).to contain_exactly(:collect, :enclosing, :expand_calls, :moved)
+  end
+
+  # A callback carries its end line too (CallbacksListener#declaration); moving only the start
+  # told get_callbacks "lines 16-7" for a block callback in a module nested in the class's file.
+  it "moves a declaration's end line with its start line" do
+    expect(described_class.moved({ location: 2, end_location: 4 }) { |line| line + 10 }).to eq(location: 12, end_location: 14)
   end
 
   it "does not reach outside the owner kind's concerns directory" do

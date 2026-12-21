@@ -2,7 +2,6 @@
 
 require "bigdecimal"
 require "set"
-require "strscan"
 
 module RailsAiContext
   module Introspectors
@@ -247,7 +246,7 @@ module RailsAiContext
           end
           return if columns.empty?
 
-          nulls_not_distinct = options[:nulls_not_distinct] if RailsVersion.at_least?(rails_version, "8.0")
+          nulls_not_distinct = options[:nulls_not_distinct] if RailsVersion.at_least?(rails_version, "8.0.0.rc2")
           (table_data[:unique_constraints] ||= []) << SchemaConventions.unique_constraint_entry(options[:name], columns, options[:deferrable], nulls_not_distinct)
         end
 

@@ -94,21 +94,38 @@ and required manually).
 For access to caching, pagination, and helper methods, you can use `RailsAiContext::Tools::BaseTool` utilities directly:
 
 ```ruby
-class RailsGetDeployStatus < MCP::Tool
-  tool_name "rails_get_deploy_status"
-  description "Returns current deployment status"
+# app/mcp_tools/rails_list_model_names.rb
+require "mcp"
 
-  def self.call(server_context: nil)
-    # Use SafeFile for safe reading
-    version = RailsAiContext::SafeFile.read(Rails.root.join("REVISION"))
-    deployed_at = File.mtime(Rails.root.join("tmp/restart.txt")) rescue nil
+class RailsListModelNames < MCP::Tool
+  tool_name "rails_list_model_names"
+  description "Lists the app's model names, a page at a time"
+
+  input_schema(
+    properties: {
+      offset: { type: "integer", description: "Names to skip" },
+      limit: { type: "integer", description: "Names per page (default 50)" }
+    }
+  )
+
+  def self.call(offset: 0, limit: nil, server_context: nil)
+    base = RailsAiContext::Tools::BaseTool
+    # The introspection the built-in tools share: cached, rebuilt when a file changes
+    models = base.cached_context[:models]
+    names = models.is_a?(Hash) && !models.key?(:error) ? models.keys.sort : []
+    # Slices the list and writes the "Use offset:N for next page" hint
+    page = base.paginate(names, offset: offset, limit: limit, noun: "model")
 
     MCP::Tool::Response.new([
-      { type: "text", text: "Version: #{version&.strip}\nDeployed: #{deployed_at}" }
+      { type: "text", text: [ *page[:items], page[:hint] ].reject(&:empty?).join("\n") }
     ])
   end
 end
 ```
+
+`RailsAiContext::SafeFile.read(path)` reads a file with the `max_file_size` cap
+and returns `nil` instead of raising. It does not check `sensitive_patterns`,
+so never pass it a path a caller gave you.
 
 ## Naming conventions
 
@@ -121,11 +138,14 @@ end
 Use the built-in `TestHelper` module.
 
 With the gem in `group: :development`, the initializer's guard makes
-`config.custom_tools` a no-op in the test environment, so name-based lookup
-(`execute_tool("rails_get_business_metrics")`) won't find custom tools
-there. Either install the gem with `group: %i[development test]`, or pass
-the class itself: `execute_tool(RailsGetBusinessMetrics)`. Built-in tools
-resolve by name in any environment.
+`config.custom_tools` a no-op in the test environment, so the server serves
+no custom tool there. Name-based lookup
+(`execute_tool("rails_get_business_metrics")`) won't find it, and
+`assert_tool_findable` fails for it by name or by class, since it checks
+what the server serves. Install the gem with `group: %i[development test]`
+to test both. Passing the class itself only helps `execute_tool`:
+`execute_tool(RailsGetBusinessMetrics)` runs it in any setup. Built-in
+tools resolve by name in any environment.
 
 ### With RSpec
 
@@ -185,7 +205,7 @@ end
 |:-------|:------------|
 | `execute_tool(name_or_class, **args)` | Execute a tool by name, short name, or class. Returns `MCP::Tool::Response`, and raises with the tool's text when it returns an error. |
 | `execute_tool_with_error(name_or_class, **args)` | Execute a tool expecting an error response. Returns it, and fails the test when the call succeeds. |
-| `assert_tool_findable(name_or_class)` | Assert the tool is registered and discoverable. |
+| `assert_tool_findable(name_or_class)` | Assert the server serves the tool. A custom tool needs the gem in `group: %i[development test]`. |
 | `assert_tool_response_includes(response, text)` | Assert response contains the given text. |
 | `assert_tool_response_excludes(response, text)` | Assert response does NOT contain the given text. |
 | `extract_response_text(response)` | Extract plain text from an `MCP::Tool::Response`. |

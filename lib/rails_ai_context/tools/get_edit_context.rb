@@ -42,11 +42,11 @@ module RailsAiContext
       def self.call(file:, near: nil, context_lines: 5, line: nil, server_context: nil)
         # Reject empty parameters
         if file.nil? || file.strip.empty?
-          return text_response("The `file` parameter is required. Provide a path relative to Rails root (e.g. 'app/models/post.rb').")
+          return error_response("The `file` parameter is required. Provide a path relative to Rails root (e.g. 'app/models/post.rb').")
         end
 
         if line.nil? && (near.nil? || near.strip.empty?)
-          return text_response("The `near` or `line` parameter is required. Provide a method name, keyword, or string to find, or a line number.")
+          return error_response("The `near` or `line` parameter is required. Provide a method name, keyword, or string to find, or a line number.")
         end
 
         located = RailsAiContext::SafePath.locate(file, under: rails_app.root.to_s)

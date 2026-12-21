@@ -34,6 +34,20 @@ RSpec.describe RailsAiContext::RubySource do
     end
   end
 
+  describe ".without_comments_bytes" do
+    it "blanks each comment byte to a space, so Prism's offsets into the file slice the same code" do
+      source = "# café ☕\nx = 1 # ü\n=begin\nnaïve\n=end\nlog(:room)\n__END__\nü\n"
+      text = described_class.without_comments_bytes(source)
+      call = Prism.parse(source).value.statements.body.last
+
+      expect(text.bytesize).to eq(source.bytesize)
+      expect(text.byteslice(call.location.start_offset, call.location.length)).to eq("log(:room)")
+      expect(text).not_to include("café", "ü", "naïve")
+      expect(text.lines.size).to eq(source.lines.size)
+      expect(text.encoding).to eq(source.encoding)
+    end
+  end
+
   describe ".code_only" do
     it "blanks string bodies and keeps the quotes and interpolated code" do
       text = described_class.code_only(%(log "render x"\nmail "a\#{user.email}b"\n))
@@ -51,10 +65,12 @@ RSpec.describe RailsAiContext::RubySource do
       expect(text.lines.size).to eq(source.lines.size)
     end
 
+    # Each body holds text of its own, so a regex left whole fails the
+    # check even when the comment is blanked.
     it "blanks regex bodies and comments" do
-      text = described_class.code_only("x =~ /Post\\.all/ # Post.all\nPost.first\n")
+      text = described_class.code_only("x =~ /Post.all/ # Post.where\nPost.first\n")
 
-      expect(text).not_to include("Post.all")
+      expect(text).not_to include("Post.all", "Post.where")
       expect(text).to include("Post.first")
     end
 

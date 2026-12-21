@@ -60,9 +60,17 @@ RSpec.describe RailsAiContext::Hydrators::ViewHydrator do
       expect(result.hints.map(&:model_name)).to contain_exactly("Post", "User")
     end
 
-    it "skips framework ivars like page, query, flash" do
+    it "reads framework ivars like page, query, flash as no model when the app has none" do
       result = described_class.call(%w[page query flash], context: context)
       expect(result.any?).to be false
+    end
+
+    it "resolves @order to the app's Order model, as it does @orders" do
+      context[:models]["Order"] = { table_name: "orders", associations: [], validations: [] }
+      context[:schema][:tables]["orders"] = { columns: [ { name: "id", type: "integer" } ], primary_key: "id" }
+
+      expect(described_class.call(%w[order], context: context).hints.map(&:model_name)).to eq([ "Order" ])
+      expect(described_class.call(%w[page], context: context).any?).to be false
     end
 
     it "returns empty for nil input" do

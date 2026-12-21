@@ -209,19 +209,17 @@ module RailsAiContext
         RailsAiContext::TestFramework.unread_gemfile(suite_root) if suite_root == rails_app.root.to_s
       end
 
-      private_class_method def self.find_test_file(name, type, detail = "full")
+      # type is :model or :controller; TestFramework.candidates also tries a
+      # model's singular form (posts → post).
+      private_class_method def self.find_test_file(name, type, detail)
         # Normalize: accept "Admin::PostsController", "admin/posts", "Posts", "posts" (plural)
-        snake = case type
-        when :controller
+        snake = if type == :controller
           RailsAiContext::Payload.controller_route_key(cached_context, name)
-        when :model
+        else
           # The spec mirrors the model's own path, which a pack or an engine
           # moves out from under app/models.
           RailsAiContext::Payload.model_stem(cached_context, name)
-        else
-          name.to_s.tr("/", "::").underscore.sub(/_controller$/, "")
         end
-        # For models, also try singular form (posts → post)
         # A model or controller name is never a path. Without this the name is
         # interpolated into a spec path, which cannot escape the root but
         # answers "No test file found for /etc/passwd" at exit 0 where every
@@ -405,7 +403,8 @@ module RailsAiContext
         lines = []
         framework = data[:framework]
 
-        if framework&.include?("RSpec") || framework&.include?("rspec")
+        # TestFramework.for answers in lower case: "rspec", "rspec, minitest", ...
+        if framework.to_s.include?("rspec")
           lines << "" << "## Test Template (follow this pattern for new tests)"
           lines << "```ruby"
           lines << "require \"rails_helper\""
@@ -441,8 +440,9 @@ module RailsAiContext
           lines << "end"
           lines << "```"
         else
-          # Detect Devise + sign_in pattern from existing tests
-          has_devise = false
+          # Detect Devise from the helper setup, as rails_generate_test does,
+          # and Devise + sign_in from existing tests
+          has_devise = devise_app?(data)
           has_sign_in = false
           test_dir = File.join(suite_root, "test")
           if Dir.exist?(test_dir)
@@ -485,7 +485,7 @@ module RailsAiContext
             lines << "require \"test_helper\""
             lines << ""
             lines << "class FeatureControllerTest < ActionDispatch::IntegrationTest"
-            lines << "  include Devise::Test::IntegrationHelpers" if has_devise
+            lines << "  include Devise::Test::IntegrationHelpers"
             lines << ""
             lines << "  test \"requires authentication\" do"
             lines << "    get feature_path"
@@ -493,10 +493,10 @@ module RailsAiContext
             lines << "  end"
             lines << ""
             lines << "  test \"shows page for signed in user\" do"
-            if has_sign_in
-              user_key = fixture_key_for("users", data)
-              lines << (user_key ? "    sign_in users(:#{user_key})" : "    # TODO: sign in a user built from this app's own test data")
-            end
+            # A test named for a signed-in user must sign one in, or it
+            # asserts :success on the request the test above sees redirect.
+            user_key = has_sign_in && fixture_key_for("users", data)
+            lines << (user_key ? "    sign_in users(:#{user_key})" : "    # TODO: sign in a user built from this app's own test data")
             lines << "    get feature_path"
             lines << "    assert_response :success"
             lines << "  end"
@@ -679,9 +679,10 @@ module RailsAiContext
               if key.to_s.end_with?("_id") && entry_lookup[str_value]
                 parent_file = entry_lookup[str_value]
                 relationships["#{parent_file} (#{str_value})"] << "#{file}.#{entry_name}"
-              elsif parsed_fixtures.key?(key.to_s) && parsed_fixtures[key.to_s].key?(str_value)
-                # Rails fixture reference: e.g. user: one where "user" is a fixture file
-                relationships["#{key} (#{str_value})"] << "#{file}.#{entry_name}"
+              elsif (parent_set = [ key.to_s.pluralize, key.to_s ].find { |set| parsed_fixtures[set]&.key?(str_value) })
+                # Rails fixture label reference: the association name names the label,
+                # e.g. user: alice in posts.yml where alice is a label in users.yml
+                relationships["#{parent_set} (#{str_value})"] << "#{file}.#{entry_name}"
               elsif key.to_s =~ /\A(\w+)_id\z/
                 # Foreign key with integer value - note the relationship type
                 parent_table = $1.pluralize

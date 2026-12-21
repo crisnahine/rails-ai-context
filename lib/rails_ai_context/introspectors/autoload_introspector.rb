@@ -4,7 +4,7 @@ module RailsAiContext
   module Introspectors
     # Extracts the autoloading configuration: Zeitwerk's loaders, custom
     # inflections, autoload/eager-load paths, collapsed dirs, and ignored
-    # paths. Covers RAILS_NERVOUS_SYSTEM.md §3 (Autoloading - Zeitwerk).
+    # paths.
     class AutoloadIntrospector < Base
       extend StaticTier
       static_tier :runtime_only
@@ -30,7 +30,7 @@ module RailsAiContext
 
       private
 
-      # 7.1+ keeps config.paths entries (app/models, ...) out of
+      # 7.1.2+ keeps config.paths entries (app/models, ...) out of
       # config.autoload_paths and adds them in config.all_autoload_paths.
       def config_paths(name)
         config = app.config
@@ -46,30 +46,14 @@ module RailsAiContext
 
           entry = { name: kind.to_s }
           entry[:tag] = loader.tag.to_s if loader.respond_to?(:tag)
-          entry[:collapsed] = relativize(extract_collapsed(loader))
-          entry[:ignored]   = relativize(extract_ignored(loader))
+          entry[:collapsed] = relativize(loader_set(loader, :@collapse_dirs))
+          entry[:ignored]   = relativize(loader_set(loader, :@ignored_paths))
           entry[:root_dirs] = relativize(root_dirs_with_namespaces(loader).keys)
           entry[:not_eager_loaded] = relativize(loader_set(loader, :@eager_load_exclusions))
           entry
         rescue => e
           RailsAiContext.debug_fail(e, { name: kind.to_s, error: e.message }, label: "extract autoloader #{kind}")
         end
-      end
-
-      def extract_collapsed(loader)
-        collapsed = loader.instance_variable_get(:@collapse_dirs)
-        return [] unless collapsed
-        collapsed.respond_to?(:to_a) ? collapsed.to_a.map(&:to_s) : []
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "extract_collapsed")
-      end
-
-      def extract_ignored(loader)
-        ignored = loader.instance_variable_get(:@ignored_paths)
-        return [] unless ignored
-        ignored.respond_to?(:to_a) ? ignored.to_a.map(&:to_s) : []
-      rescue => e
-        RailsAiContext.debug_fail(e, [], label: "extract_ignored")
       end
 
       def loader_set(loader, ivar)

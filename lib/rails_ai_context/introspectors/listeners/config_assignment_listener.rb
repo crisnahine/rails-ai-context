@@ -23,6 +23,12 @@ module RailsAiContext
       # The param can be named, `_1`, or `it`.
       class ConfigAssignmentListener < BaseListener
         include LiteralPaths
+        # The branch an assignment sits in. Rails' own generated
+        # `config/environments/development.rb` assigns `perform_caching` in
+        # both halves of one `if`, and reporting the first as the value made
+        # this tool disagree with the running app. The shared module reads
+        # case arms, elsif and nested ifs the way the route and macro listeners do.
+        include BranchConditions
 
         DEFAULT_ROOTS = %w[config].freeze
         SETTER = /\A[A-Za-z_]\w*=\z/
@@ -34,8 +40,7 @@ module RailsAiContext
           super()
           names = roots.flatten.map(&:to_s)
           @roots = (names.empty? ? DEFAULT_ROOTS : names).to_set
-          @conditions = []
-          @statements = Set.new.compare_by_identity
+          @statement_nodes = Set.new.compare_by_identity
           @chain_heads = {}.compare_by_identity
           @def_params = []
           # The root `self` and each block-bound local stand for here.
@@ -45,11 +50,11 @@ module RailsAiContext
         # A call with arguments changes a setting only when it runs as a statement;
         # `x = config.root.join("tmp")` reads one.
         def on_statements_node_enter(node)
-          @statements.merge(node.body)
+          @statement_nodes.merge(node.body)
         end
 
         def on_rescue_modifier_node_enter(node)
-          @statements << node.expression if @statements.include?(node)
+          @statement_nodes << node.expression if @statement_nodes.include?(node)
         end
 
         # Inside `def initialize(config)` the local is that argument, not the app's config.
@@ -72,34 +77,6 @@ module RailsAiContext
         def on_singleton_class_node_enter(_node) = @scopes.push(self: nil, locals: {})
         def on_singleton_class_node_leave(_node) = @scopes.pop
 
-        # The branch an assignment sits in. Rails' own generated
-        # `config/environments/development.rb` assigns `perform_caching` in
-        # both halves of one `if`, and reporting the first as the value made
-        # this tool disagree with the running app.
-        def on_if_node_enter(node)
-          @conditions.push(condition_text(node.predicate))
-        end
-
-        def on_if_node_leave(_node)
-          @conditions.pop
-        end
-
-        def on_unless_node_enter(node)
-          @conditions.push("not #{condition_text(node.predicate)}")
-        end
-
-        def on_unless_node_leave(_node)
-          @conditions.pop
-        end
-
-        def on_else_node_enter(_node)
-          @conditions.push("else")
-        end
-
-        def on_else_node_leave(_node)
-          @conditions.pop
-        end
-
         def on_call_node_enter(node)
           @scopes.push(block_scope(node)) if node.block.is_a?(Prism::BlockNode)
           return if node.receiver.nil?
@@ -107,7 +84,7 @@ module RailsAiContext
           if node.name.to_s.match?(SETTER)
             record_assignment(node)
           elsif node.arguments
-            return unless node.name.to_s.match?(MUTATOR) && (@statements.include?(node) || @chain_heads.key?(node))
+            return unless node.name.to_s.match?(MUTATOR) && (@statement_nodes.include?(node) || @chain_heads.key?(node))
 
             # `config.hosts << "a" << "b"` writes through the inner call, which records the whole chain.
             receiver = node.receiver
@@ -215,9 +192,11 @@ module RailsAiContext
             assignment: true,
             value:      redacted[:value],
             source:     redacted[:source],
-            condition:  @conditions.compact.last,
+            condition:  current_condition,
             location:   node.location.start_line
           }
+          else_of = else_of_condition
+          entry[:else_of] = else_of if else_of
           entry[:literal] = true if LITERAL_NODES.any? { |kind| value_node.is_a?(kind) } && value != RailsAiContext::Confidence::INFERRED
           # Each element as written, the constant it names or builds, and which are no literal; kept out of a redacted value.
           if value_node && redacted[:source] == NodeSource.text(value_node)
@@ -270,12 +249,6 @@ module RailsAiContext
 
         def rails_call?(node, text)
           node.is_a?(Prism::CallNode) && NodeSource.text(node).delete_prefix("::") == text
-        end
-
-        def condition_text(node)
-          return nil unless node
-
-          NodeSource.text(node).gsub(/\s+/, " ").strip
         end
 
         # A bare `config.jwt` reference, with or without a block. Enough to tell

@@ -107,8 +107,8 @@ module RailsAiContext
         parts << "Pundit" if auth.dig(:authorization, :pundit)&.any?
         parts << "Action Policy" if auth.dig(:authorization, :action_policy)&.any?
         parts << "CanCanCan" if auth.dig(:authorization, :cancancan)
-        # No gem behind it, so it is named as a directory, not a framework.
-        parts << "policies in app/policies" if auth.dig(:authorization, :policies)&.any?
+        # No gem behind it, so it is named as classes, not a framework. They may sit in packs or engines.
+        parts << "policy classes" if auth.dig(:authorization, :policies)&.any?
         ability = auth.dig(:authorization, :ability_class)
         parts << "Ability class in #{ability}" if ability
         parts.any? ? "- Auth: #{parts.join(' + ')}" : nil
@@ -153,7 +153,6 @@ module RailsAiContext
           .map { |a| "#{a[:type]} #{association_name(a)}" }
       end
 
-      # The validator class a `validates_with` names, else the attributes; never a bare "on ".
       # An enum's values as a reader names them; computed ones as their source.
       def enum_values(values)
         enum_names(values).join(", ")
@@ -173,6 +172,7 @@ module RailsAiContext
         text.to_s.gsub(MARKDOWN_SPECIAL_CHARS, '\\\\\1')
       end
 
+      # The validator class a `validates_with` names, else the attributes; never a bare "on ".
       def validation_target(validation)
         attrs = Array(validation[:attributes]).join(", ")
         computed = Array(validation[:computed_attributes]).map { |source| "`#{source}`" }.join(", ")
@@ -287,8 +287,8 @@ module RailsAiContext
       end
 
       # What every controller listing states under the name, in one order.
-      # `rescue_handlers:` because only the per-controller listing renders
-      # them; the compressed group and the generated files do not.
+      # `rescue_handlers:` because only the tool's full listing renders
+      # them; the generated files do not.
       def controller_summary_lines(controller_data, ctx:, name:, rescue_handlers: false, root: nil)
         unread = unread_marker(controller_data)
         return [ "- #{unread}" ] if unread
@@ -363,7 +363,9 @@ module RailsAiContext
         return [] if list.nil? || list.empty?
 
         lines = [ "", "## Warnings", "" ]
-        list.each { |w| lines << "- **#{w[:introspector]}** skipped: #{w[:error]}" }
+        list.each do |w|
+          lines << (w[:collector] ? "- **#{w[:introspector]}** partial: #{w[:collector]} failed: #{w[:error]}" : "- **#{w[:introspector]}** skipped: #{w[:error]}")
+        end
         lines
       end
     end

@@ -9,17 +9,12 @@ module RailsAiContext
     class GetEnv < BaseTool
       tool_name "rails_get_env"
       section_renderer!
-      description "Discover environment variables, external service dependencies, and credentials keys used by the app. " \
-        "Use when: setting up a development environment, debugging missing config, or auditing external dependencies. " \
-        "Scans .rb, .rake, ERB views and config YAML for ENV[], plus .env.example, Dockerfile, the env Kamal's config/deploy.yml sets, config gem settings and Anyway::Config keys, external HTTP calls, and credentials keys (never values)."
 
       input_schema(
         properties: {
-          detail: RailsAiContext::DetailLevel.schema("Detail level. summary: env var names only. standard: env vars grouped by source + external services (default). full: everything including per-file locations, Dockerfile vars, and credentials keys.")
+          detail: RailsAiContext::DetailLevel.schema
         }
       )
-
-      annotations(read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false)
 
       # One wording for the same fact on both detail levels.
       DEFAULTS_DIFFER = "defaults differ by call site"
@@ -51,7 +46,9 @@ module RailsAiContext
         anyway_configs.each { |c| c[:attributes].each { |a| all_var_names << a[:env] if a[:env] } }
         deploy_and_settings = kamal_lines(kamal_env, root) + settings_lines(settings) + anyway_lines(anyway_configs)
 
-        text = if all_var_names.empty? && external_services.empty? && credentials_keys.empty? && deploy_and_settings.empty?
+        # An encrypted column or a credentials file it could not open is still something to say.
+        nothing = credentials_keys.empty? && encrypted_columns.empty? && !credentials_file_present?
+        text = if all_var_names.empty? && external_services.empty? && deploy_and_settings.empty? && nothing
           "No environment variables, external services, or credentials keys detected."
         else
           case detail
@@ -420,14 +417,7 @@ module RailsAiContext
           data = RailsAiContext::ConfigYaml.read(root, file, label: "config gem settings")
           next unless data.is_a?(Hash) && data.any?
 
-          { file: file, keys: setting_keys(data) }
-        end
-      end
-
-      private_class_method def self.setting_keys(hash, prefix = nil)
-        hash.flat_map do |key, value|
-          path = [ prefix, key ].compact.join(".")
-          value.is_a?(Hash) && value.any? ? setting_keys(value, path) : [ path ]
+          { file: file, keys: key_paths(data) }
         end
       end
 
@@ -676,34 +666,23 @@ module RailsAiContext
       end
 
       private_class_method def self.detect_credentials_keys
-        keys = []
-
         begin
           creds = Rails.application.credentials
           return [] unless creds
 
-          # Recursively extract key paths (never values)
-          extract_key_paths(creds.config, [], keys)
+          # Key paths only, never values
+          config = creds.config
+          keys = config.is_a?(Hash) ? key_paths(config) : []
+          # With no master key Rails answers {} and raises nothing, unless the
+          # app sets require_master_key, so the example file is all there is.
+          keys = parse_credentials_structure if keys.empty? && creds.respond_to?(:key) && creds.key.nil?
         rescue => _e
-          # Credentials not accessible (missing master key, etc.) - graceful degradation
-          # Try parsing credentials file structure without decrypting
+          # No booted app, or a key that does not open the file: read the
+          # credentials example's structure instead.
           keys = parse_credentials_structure
         end
 
         keys.sort
-      end
-
-      private_class_method def self.extract_key_paths(hash, prefix, keys)
-        return unless hash.is_a?(Hash)
-
-        hash.each do |key, value|
-          path = prefix + [ key.to_s ]
-          if value.is_a?(Hash)
-            extract_key_paths(value, path, keys)
-          else
-            keys << path.join(".")
-          end
-        end
       end
 
       private_class_method def self.parse_credentials_structure
@@ -724,15 +703,16 @@ module RailsAiContext
         rescue StandardError, ScriptError => e
           RailsAiContext.debug_fail(e, nil, label: "credentials example #{file}")
         end
-        data.is_a?(Hash) ? example_key_paths(data) : credentials_keys_by_line(content)
+        data.is_a?(Hash) ? key_paths(data) : credentials_keys_by_line(content)
       end
 
-      # `{{SECRET}}` loads as a mapping keyed by a mapping, which is a placeholder value, not nested keys.
-      private_class_method def self.example_key_paths(hash, prefix = nil)
+      # An empty mapping is a key of its own; `{{SECRET}}` loads as a mapping
+      # keyed by a mapping, a placeholder value.
+      private_class_method def self.key_paths(hash, prefix = nil)
         hash.flat_map do |key, value|
           path = [ prefix, key.to_s ].compact.join(".")
           names = value.is_a?(Hash) && value.any? && value.keys.all? { |inner| inner.is_a?(String) || inner.is_a?(Symbol) }
-          names ? example_key_paths(value, path) : [ path ]
+          names ? key_paths(value, path) : [ path ]
         end
       end
 
@@ -791,12 +771,14 @@ module RailsAiContext
       # Matched on whole `_`-delimited segments: unanchored, PORT matched
       # inside PORTAL and SUPPORT, and MAIL inside VOICEMAIL. The mail keys
       # carry their own spellings, because MAILER_SENDER and MAILGUN_DOMAIN
-      # are mail settings whose segment is not the bare word.
+      # are mail settings whose segment is not the bare word. New Relic and
+      # Datadog agents read NEW_RELIC_* and DD_*, the prefixes the service
+      # map in detect_external_services uses too.
       CATEGORY_SEGMENTS = [
         [ "API Keys & Secrets", %w[API_KEY SECRET TOKEN] ],
         [ "Mail", %w[MAIL MAILER MAILGUN SENDGRID POSTMARK IMAP SMTP] ],
         [ "Database", %w[DATABASE DB REDIS] ],
-        [ "Monitoring", %w[OTEL SENTRY DATADOG NEWRELIC APPSIGNAL] ],
+        [ "Monitoring", %w[OTEL SENTRY DATADOG DD NEWRELIC NEW_RELIC APPSIGNAL] ],
         [ "Push Notifications", %w[PUSH VAPID FCM] ],
         [ "Infrastructure", %w[PORT CONCURRENCY THREADS WORKERS TIMEOUT QUEUE PIDFILE] ]
       ].freeze

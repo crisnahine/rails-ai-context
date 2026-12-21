@@ -1,0 +1,41 @@
+{
+  "manifest_version": "0.3",
+  "name": "rails-ai-context",
+  "display_name": "Rails AI Context",
+  "version": "0.0.0",
+  "description": "Live schema, routes, models and conventions of a Rails app for AI agents. Runs rails-ai-context serve, so the gem must be installed for the app's Ruby.",
+  "long_description": "Pick the Rails app's folder, or a folder holding several apps, when you install. The bundle runs `rails-ai-context serve` there and holds no Ruby of its own: install the gem first with `gem install rails-ai-context`, or add it to the app's Gemfile. When the client's PATH lacks the gem's executable, as it does under rbenv, rvm, asdf or mise, or runs it on a Ruby other than the one the app's .ruby-version, .tool-versions or mise.toml names, the launcher takes the PATH, GEM_HOME and GEM_PATH your login shell sets.",
+  "author": {
+    "name": "crisnahine",
+    "url": "https://github.com/crisnahine"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/crisnahine/rails-ai-context"
+  },
+  "homepage": "https://crisnahine.github.io/rails-ai-context/",
+  "documentation": "https://crisnahine.github.io/rails-ai-context/docs.html",
+  "support": "https://github.com/crisnahine/rails-ai-context/issues",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/rails-ai-context-mcp.sh",
+    "mcp_config": {
+      "command": "/bin/sh",
+      "args": ["${__dirname}/server/rails-ai-context-mcp.sh", "${user_config.app_path}"]
+    }
+  },
+  "tools_generated": true,
+  "user_config": {
+    "app_path": {
+      "type": "directory",
+      "title": "Rails app",
+      "description": "The Rails app's folder, or a folder holding several apps.",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "linux"]
+  },
+  "keywords": ["rails", "ruby", "mcp", "schema", "routes", "models"],
+  "license": "MIT"
+}

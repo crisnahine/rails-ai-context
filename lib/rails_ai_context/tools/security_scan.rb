@@ -75,11 +75,17 @@ module RailsAiContext
         return refused if refused
 
         # Before the scan, which takes minutes on a large app: a path that
-        # names nothing is answered at once.
+        # names nothing is answered at once. One missing among real files is
+        # left out of the scope and named, so a typo never reads as clean.
+        not_found = nil
         if files&.any?
           missing = files.select { |f| !File.exist?(rails_app.root.join(f)) }
           if missing.size == files.size
             return text_response("File(s) not found: #{missing.map { |f| echo_input(f) }.join(', ')}. Provide paths relative to Rails root.")
+          end
+          if missing.any?
+            files -= missing
+            not_found = "File(s) not found, not scanned: #{missing.map { |f| echo_input(f) }.join(', ')}. Provide paths relative to Rails root."
           end
         end
 
@@ -114,7 +120,8 @@ module RailsAiContext
 
         warnings = warnings.sort_by.with_index { |w, i| [ w.confidence, w.file.relative, w.line || 0, i ] }
 
-        format_response(warnings, checks_run, detail, files, source_note)
+        notes = [ not_found, source_note ].compact
+        format_response(warnings, checks_run, detail, files, notes.empty? ? nil : notes.join("\n\n"))
       end
 
       # The scan brakeman runs in this process, when the app's bundle carries
@@ -234,6 +241,25 @@ module RailsAiContext
       # wait this timeout exists to bound.
       KILL_GRACE = 5
 
+      # A frame says where brakeman stopped, not why: Ruby prints the error
+      # first (`file:12:in 'scan': message (Class)`) and the frames after it.
+      BACKTRACE_FRAME = /\A(?:from\s+)?\S+:\d+:in\s/
+      ERROR_LOCATION = /\A\S+:\d+:in\s+[`'][^`']*[`']:\s+/
+
+      # The answer leaves the machine: PortablePath.portable_text names a file in the app
+      # from its root and any other by its base name.
+      private_class_method def self.portable_error(message)
+        RailsAiContext::PortablePath.portable_text(message, rails_app.root, base_names: true)
+      end
+
+      private_class_method def self.brakeman_error_line(err)
+        lines = err.to_s.lines.map(&:strip).reject(&:empty?)
+        raised = lines.find { |line| line.match?(ERROR_LOCATION) }
+        return raised.sub(ERROR_LOCATION, "") if raised
+
+        lines.reject { |line| line.match?(BACKTRACE_FRAME) }.last || lines.last
+      end
+
       # Brakeman as its own process, with the app's bundle out of the way.
       # `-w` counts the other direction from the API's min_confidence: level 3
       # is high-only, level 1 is everything.
@@ -245,64 +271,6 @@ module RailsAiContext
       # gem manager installs can print there first (RVM's executable-hooks
       # writes "Resolving dependencies..."), and a report parsed off stdout
       # died on that first byte.
-      # A frame says where brakeman stopped, not why: Ruby prints the error
-      # first (`file:12:in 'scan': message (Class)`) and the frames after it.
-      BACKTRACE_FRAME = /\A(?:from\s+)?\S+:\d+:in\s/
-      ERROR_LOCATION = /\A\S+:\d+:in\s+[`'][^`']*[`']:\s+/
-
-      PATH_TAIL = %r{(?:[^\s'"`:,/]+/)*([^\s'"`:,/]+)}
-      ABSOLUTE_PATH = %r{(?<![\w.:/~])/(?:[^\s'"`:,/]+/)+([^\s'"`:,/]+)}
-      # Below a known root, a folder may hold an inner space when the file it leads to exists.
-      SPACED_FOLDER = %r{[^\s'"`:,/](?:[^\n'"`:,/]*[^\s'"`:,/])?/}
-      FILE_NAME = %r{[^\s'"`:,/]+\.\w+(?![^\s'"`:,/]*/)}
-
-      # The answer leaves the machine: a file in the app is named from its root, any other by its base name.
-      # The roots go by name first, since a space in one (/home/John Doe) breaks the folder run before it.
-      private_class_method def self.portable_error(message)
-        text = RailsAiContext::PortablePath.relativize_text(message, rails_app.root)
-        roots = [ Dir.home, *Gem.path, Gem.dir ].map(&:to_s).reject { |root| root.empty? || root == "/" }
-        unless roots.empty?
-          known = roots.uniq.sort_by { |root| -root.length }.map { |root| Regexp.escape(root) }.join("|")
-          text = existing_files_by_name(text, %r{(?:#{known})/})
-          text = text.gsub(%r{(?:#{known})/#{PATH_TAIL}}, '\1')
-        end
-        text.gsub(ABSOLUTE_PATH, '\1')
-      end
-
-      # Each path after a known root that is a file on this machine, by its base name: the
-      # first file-name end on the line that exists, as a dotted folder (`v1.2 build/`) ends one too.
-      private_class_method def self.existing_files_by_name(text, root)
-        out = +""
-        pos = 0
-        while (found = root.match(text, pos))
-          start = found.begin(0)
-          line = text[start...(text.index("\n", start) || text.size)]
-          path = existing_path(line, found[0].size)
-          out << text[pos...start] << (path ? File.basename(path) : found[0])
-          pos = start + (path || found[0]).size
-        end
-        out << text[pos..]
-      end
-
-      private_class_method def self.existing_path(line, from)
-        tail = line[from..]
-        tail.to_enum(:scan, FILE_NAME).map { Regexp.last_match.end(0) }.each do |stop|
-          next unless tail[0...stop].match?(%r{\A(?:#{SPACED_FOLDER})*#{FILE_NAME}\z})
-
-          path = line[0, from + stop]
-          return path if File.exist?(path)
-        end
-        nil
-      end
-
-      private_class_method def self.brakeman_error_line(err)
-        lines = err.to_s.lines.map(&:strip).reject(&:empty?)
-        raised = lines.find { |line| line.match?(ERROR_LOCATION) }
-        return raised.sub(ERROR_LOCATION, "") if raised
-
-        lines.reject { |line| line.match?(BACKTRACE_FRAME) }.last || lines.last
-      end
-
       private_class_method def self.run_brakeman_unbundled(min_confidence, resolved_checks)
         brakeman = brakeman_command or return [ nil, nil ]
 

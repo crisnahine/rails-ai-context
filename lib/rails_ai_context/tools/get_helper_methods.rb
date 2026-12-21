@@ -42,8 +42,11 @@ module RailsAiContext
         return blank if blank
 
         root = rails_app.root.to_s
+        real_root = File.realpath(root).to_s
         helper_dirs = PathResolver.dirs_for(root, "app/helpers")
         max_size = RailsAiContext.configuration.max_file_size
+        # The places dirs_for looked, extra_app_paths and code roots included.
+        searched = PathResolver.search_patterns(root, "app/helpers").map { |pattern| "#{pattern}/" }
 
         if helper_dirs.empty?
           # "not found" invites an agent to add helpers to an app that chose
@@ -51,18 +54,23 @@ module RailsAiContext
           note = api_only_note("app/helpers", dir: "app/helpers")
           return text_response(note) if note
 
-          return text_response("No helpers directory found. Searched app/helpers/, packs/*/app/helpers/ and engines/*/app/helpers/.")
+          # A helper_method in a controller hands the views a helper too, so an app
+          # with no helper files still has helpers to list.
+          declared = declared_helper_methods(real_root) unless helper
+          if declared.blank?
+            return text_response("No helpers directory found. Searched #{searched.to_sentence(two_words_connector: " and ", last_word_connector: " and ")}.")
+          end
         end
 
-        real_root = File.realpath(root).to_s
         real_helper_dirs = helper_dirs.map { |d| File.realpath(d).to_s }
         helper_files = helper_dirs.flat_map { |d| safe_glob(d, "**/*.rb", real_root) }.uniq.sort.select do |path|
           source = RailsAiContext::SafeFile.read(path)
           source.nil? || Introspectors::HelperNames.view_helper?(source, path, real_helper_dirs.find { |d| path.start_with?("#{d}/") } || File.dirname(path))
         end
 
-        if helper_files.empty?
-          return text_response("No helper files found in app/helpers/, packs/*/app/helpers/ or engines/*/app/helpers/.")
+        declared ||= declared_helper_methods(real_root) unless helper
+        if helper_files.empty? && declared.blank?
+          return text_response("No helper files found in #{searched.to_sentence(two_words_connector: " or ", last_word_connector: " or ")}.")
         end
 
         # Specific helper - full detail
@@ -71,7 +79,7 @@ module RailsAiContext
         end
 
         # List all helpers
-        list_helpers(helper_files, real_helper_dirs, real_root, detail, offset: offset, limit: limit)
+        list_helpers(helper_files, real_helper_dirs, real_root, detail, declared, offset: offset, limit: limit)
       end
 
       # A helper lives under app/helpers, a pack, an in-repo engine or a
@@ -192,7 +200,7 @@ module RailsAiContext
         text_response(lines.join("\n"))
       end
 
-      private_class_method def self.list_helpers(helper_files, helper_dirs, root, detail, offset: 0, limit: nil)
+      private_class_method def self.list_helpers(helper_files, helper_dirs, root, detail, declared, offset: 0, limit: nil)
         helpers_data = helper_files.filter_map do |file_path|
           relative = file_path.sub("#{root}/", "")
           module_name = module_name_for(file_path, helper_dirs)
@@ -210,8 +218,6 @@ module RailsAiContext
 
         sorted = helpers_data.sort_by.with_index { |h, i| [ -h[:method_count], i ] }
         page = paginate(sorted, offset: offset, limit: limit, default_limit: 50)
-        declared = controller_helper_methods(root)
-        declared += runtime_helper_methods(declared, root)
 
         lines = [ "# Helpers (#{helpers_data.size})", "" ]
 
@@ -223,7 +229,7 @@ module RailsAiContext
           lines << "- **helper_method in controllers** - #{count_phrase(declared.size, "method")}" if declared.any?
           lines << "" << "_Use `helper:\"Name\"` for method signatures._"
 
-        when "standard"
+        when "standard", "full"
           page[:items].each do |h|
             lines << "## #{h[:name]} (`#{h[:path]}`)"
             if h[:methods].any?
@@ -234,19 +240,9 @@ module RailsAiContext
             lines << ""
           end
           append_declared(lines, declared)
+        end
 
-        when "full"
-          page[:items].each do |h|
-            lines << "## #{h[:name]} (`#{h[:path]}`)"
-            if h[:methods].any?
-              h[:methods].each { |m| lines << "- `#{m}`" }
-            else
-              lines << "- _(no public methods)_"
-            end
-            lines << ""
-          end
-          append_declared(lines, declared)
-
+        if detail == "full"
           locked = booted_app? ? [] : locked_gem_helpers(root)
           if locked.any?
             lines << "## Framework Helpers" << "_Named from the gems the lockfile holds; the helpers were not read from the gems._"
@@ -261,7 +257,6 @@ module RailsAiContext
             "_Helpers that gems or on_load hooks add are not listed here._"
           end
           lines << "_Use `helper:\"Name\"` with `detail:\"full\"` for view cross-references._"
-
         end
 
         lines << "" << page[:hint] unless page[:hint].empty?
@@ -278,10 +273,24 @@ module RailsAiContext
         [ "SimpleForm", "simple_form", %w[simple_form_for simple_fields_for] ],
         [ "Pundit", "pundit", %w[policy pundit_user] ],
         [ "CanCanCan", "cancancan", %w[can? cannot?] ],
-        [ "MetaTags", "meta-tags", %w[set_meta_tags display_meta_tags] ]
+        [ "MetaTags", "meta-tags", %w[set_meta_tags display_meta_tags] ],
+        [ "Shakapacker", "shakapacker", %w[asset_pack_path asset_pack_url image_pack_path image_pack_url] ],
+        [ "Webpacker", "webpacker", %w[asset_pack_path asset_pack_url image_pack_path image_pack_url], ">= 6.0.0.beta.1" ],
+        [ "Webpacker", "webpacker", %w[asset_pack_path asset_pack_url], "< 6.0.0.beta.1" ],
+        [ "Vite", "vite_rails", %w[vite_asset_path vite_asset_url], ">= 3.0.9" ],
+        [ "Vite", "vite_rails", %w[vite_asset_path], "< 3.0.9" ]
       ].freeze
       DEVISE_PATTERN = "names follow each `devise_for` scope: `current_<scope>`, `<scope>_signed_in?`, `<scope>_session`"
       private_constant :LOCKED_GEM_HELPERS, :DEVISE_PATTERN
+
+      # The helper names the gems the lockfile holds ship at their locked versions.
+      def self.locked_gem_helper_names(root)
+        lock = GemLock.for(root)
+        LOCKED_GEM_HELPERS.each_with_object(Set.new) do |(_label, gem_name, names, bound), found|
+          version = lock.version(gem_name)
+          found.merge(names) if version && ships?(version, bound)
+        end
+      end
 
       # Static only: one line per locked gem, its helper names checked against the locked version.
       private_class_method def self.locked_gem_helpers(root)
@@ -335,6 +344,19 @@ module RailsAiContext
           .map { |m| Introspectors::ActionResolver.signature(m) }.uniq
       end
 
+      # The names `helper_method` hands the views, which a template calls and is never passed.
+      def self.helper_method_names(root)
+        declared_helper_methods(File.realpath(root).to_s).to_set { |d| d[:name] }
+      rescue SystemCallError
+        Set.new
+      end
+
+      # Every helper_method the views get: the app's own source, and booted, what the running app declares.
+      private_class_method def self.declared_helper_methods(real_root)
+        declared = controller_helper_methods(real_root)
+        declared + runtime_helper_methods(declared, real_root)
+      end
+
       # What `helper_method` in a controller, or in a lib module a controller includes, hands
       # the views that controller renders. Only a file that names the macro is walked, once.
       private_class_method def self.controller_helper_methods(real_root)
@@ -386,7 +408,7 @@ module RailsAiContext
       end
 
       # The lib modules the controllers include, as [path, constant, range]; concerns are read as controllers already.
-      # ponytail: one level, lib only; a module those modules include is not followed.
+      # shortcut: one level, lib only; a module those modules include is not followed.
       class LibModules
         attr_reader :found
 
@@ -440,14 +462,13 @@ module RailsAiContext
 
       private_class_method def self.find_view_references(method_names, real_root)
         # A strict locals comment (Rails 7.1 on) makes each name it declares a local, which a bare read never sends to a helper.
-        strict = Introspectors::RailsVersion.at_least?(Introspectors::RailsVersion.of(real_root), "7.1.0.a")
+        strict = Introspectors::RailsVersion.at_least?(Introspectors::RailsVersion.of(real_root), "7.1")
         views = markup_views(real_root).filter_map do |real, relative|
           content = RailsAiContext::SafeFile.read(real)
           next unless content
 
           declared = strict ? Array(GetPartialInterface.extract_magic_comment_locals(content)) : []
-          code = Introspectors::ViewTemplateIntrospector.code_in(content, path: real)
-          [ relative, called_names(code) - (declared - code.scan(PAREN_CALL).flatten) ]
+          [ relative, template_ruby(content, real).flat_map { |ruby| called_names(ruby, declared) }.to_set ]
         end
 
         method_names.each_with_object({}) do |method_name, references|
@@ -458,16 +479,26 @@ module RailsAiContext
         RailsAiContext.debug_fail(e, {}, label: "find_view_references")
       end
 
-      # The names a template calls by themselves: not `@post.subtitle`, `:title`,
-      # the `icon` of `icon-edit` or a `title:` key.
-      CALLED_NAME = /(?<![\w@.:-])[A-Za-z_]\w*[?!]?(?![\w?!:-])/
-      # `title("x")` goes to the method even where a local `title` exists.
-      # shortcut: a call with arguments and no parentheses (`title "x"`) still reads as the local.
-      PAREN_CALL = /(?<![\w@.:-])([A-Za-z_]\w*[?!]?)\(/
-      private_constant :CALLED_NAME, :PAREN_CALL
+      # The Ruby a markup template runs, in sources that each parse alone: ERB compiled, the HAML or Slim
+      # code joined, and each line those readers could not split, parsed alone.
+      # shortcut: HAML and Slim code carries no `end`, so a block there keeps its locals to the template's end.
+      private_class_method def self.template_ruby(content, path)
+        pieces = RailsAiContext::MarkupSource.pieces(content, path)
+        return [ RailsAiContext::ErbSource.compiled(content) ] unless pieces
 
-      private_class_method def self.called_names(code)
-        code.scan(CALLED_NAME).to_set
+        code, whole = pieces.partition { |_, ruby| ruby }
+        [ code.map(&:first).join("\n"), *whole.map(&:first) ]
+      end
+
+      # The names the template's Ruby calls on the view, as Prism scopes its locals: a block parameter or an
+      # assignment makes a bare read a local, and a strict local is one where Ruby would read a local.
+      private_class_method def self.called_names(ruby, strict_locals)
+        Introspectors::AstWalk.each(AstCache.parse_string(ruby).value).filter_map do |node|
+          next unless node.is_a?(Prism::CallNode) && (node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode))
+          next if node.variable_call? && strict_locals.include?(node.name.to_s)
+
+          node.name.to_s
+        end
       end
 
       # Every markup view across the app's views roots, as [realpath, name it renders by].

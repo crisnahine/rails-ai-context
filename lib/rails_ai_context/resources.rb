@@ -124,8 +124,11 @@ module RailsAiContext
       end
 
       # What a read can name: each static resource, then each template.
-      def served_uris
-        STATIC_RESOURCES.keys + resource_templates.map { |template| template.to_h[:uriTemplate] }
+      # With the context, a static URI whose section was never introspected is left out: its read fails.
+      def served_uris(context = nil)
+        static = STATIC_RESOURCES.keys
+        static = static.select { |uri| context.key?(STATIC_RESOURCES[uri][:key]) } if context
+        static + resource_templates.map { |template| template.to_h[:uriTemplate] }
       end
 
       def register(server)
@@ -220,9 +223,17 @@ module RailsAiContext
         context = Tools::BaseTool.cached_context
 
         if STATIC_RESOURCES.key?(uri)
-          [ VFS.json_content(uri, context[STATIC_RESOURCES[uri][:key]] || {}) ]
+          key = STATIC_RESOURCES[uri][:key]
+          # A section the configuration leaves out was never introspected: an
+          # empty body would read as an app with none, so the read fails as
+          # the tools refuse the same section.
+          unless context.key?(key)
+            raise ResourceUnavailable.new("#{STATIC_RESOURCES[uri][:name]} not available. Add :#{key} to introspectors.", available: served_uris(context))
+          end
+
+          [ VFS.json_content(uri, context[key]) ]
         else
-          raise ResourceUnavailable.new("Resource not found: #{Tools::BaseTool.echo_input(uri)}", available: served_uris)
+          raise ResourceUnavailable.new("Resource not found: #{Tools::BaseTool.echo_input(uri)}", available: served_uris(context))
         end
       end
     end

@@ -109,7 +109,28 @@ RSpec.describe RailsAiContext::Tools::SessionContext do
       expect(replies.map(&:error?)).to eq([ false, false ])
       expect(replies.first.content.first[:text]).to eq("Marked `rails_get_config` with params `category:auth,section:gems` as queried.")
       expect(RailsAiContext::Tools::BaseTool.session_queries.map { |q| [ q[:tool], q[:params] ] })
-        .to eq([ [ "rails_get_config", "category:auth,section:gems" ], [ "rails_get_config", "section:env" ] ])
+        .to eq([ [ "rails_get_config", { category: "auth", section: "gems" } ], [ "rails_get_config", { section: "env" } ] ])
+    end
+
+    it "joins a mark written as the call's own params to the call it stands for" do
+      RailsAiContext::Tools::GetSchema.call(table: "users")
+      RailsAiContext::Tools::GetConfig.call(section: "gems", category: "auth")
+      [ "get_schema:table:users", "get_gems:category:auth", "rails_get_config:section:gems,category:auth" ].each do |mark|
+        described_class.call(mark: mark)
+      end
+
+      queries = RailsAiContext::Tools::BaseTool.session_queries
+      expect(queries.map { |q| [ q[:tool], q[:call_count] ] }).to eq([ [ "rails_get_schema", 2 ], [ "rails_get_config", 3 ] ])
+      expect(described_class.call(action: "status").content.first[:text].scan("`rails_get_schema`").size).to eq(1)
+    end
+
+    it "keeps a mark as written when a part is not a param the tool takes" do
+      [ "get_schema:users", "get_schema:table:users,users", "get_schema:tables:users", "get_gems:auth" ].each do |mark|
+        described_class.call(mark: mark)
+      end
+
+      expect(RailsAiContext::Tools::BaseTool.session_queries.map { |q| q[:params] })
+        .to eq([ "users", "table:users,users", "tables:users", "auth,section:gems" ])
     end
 
     it "refuses a mark that names a retired tool whose section is turned off" do
@@ -219,6 +240,12 @@ RSpec.describe "BaseTool session helpers" do
   end
 
   it "is thread-safe for concurrent marks" do
+    # Ten short threads run one after another under the GVL, lock or no lock.
+    # A pause where touch_session takes the bucket out lets them overlap, so
+    # a record that drops the lock loses marks here.
+    queries = RailsAiContext::Tools::BaseTool::SESSION_CONTEXT[:queries]
+    allow(queries).to receive(:delete).and_wrap_original { |original, *args| original.call(*args).tap { sleep 0.001 } }
+
     threads = 10.times.map do |i|
       Thread.new { RailsAiContext::Tools::BaseTool.session_record("tool_#{i}", { param: i }) }
     end

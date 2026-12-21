@@ -241,22 +241,13 @@ module RailsAiContext
         scanner.rest
       end
 
+      # Raises where SQLite was built without dbstat; rails_runtime_info then says the sizes were not read.
       def table_sizes(conn)
         # dbstat lists every b-tree, indexes and SQLite internals too.
         app_tables = conn.select_values("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").to_set
 
-        begin
-          rows = conn.select_all("SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC")
-            .filter_map { |r| { name: r["name"], bytes: r["bytes"].to_i } if app_tables.include?(r["name"]) }
-          return rows if rows.any?
-        rescue => e
-          RailsAiContext.debug_fail(e, label: "SqliteRuntime.table_sizes (dbstat)")
-        end
-
-        # Without dbstat, the whole file split across the tables.
-        total = conn.select_value("PRAGMA page_count").to_i * conn.select_value("PRAGMA page_size").to_i
-        tables = app_tables.to_a.sort
-        tables.map { |t| { name: t, bytes: total / [ tables.size, 1 ].max } }
+        conn.select_all("SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC")
+          .filter_map { |r| { name: r["name"], bytes: r["bytes"].to_i } if app_tables.include?(r["name"]) }
       end
 
       # SQLite keeps no row estimate a query can read without ANALYZE; a table past the cap is a floor.

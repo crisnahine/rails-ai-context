@@ -3,7 +3,10 @@
 require "spec_helper"
 
 RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
-  before { described_class.reset_cache! }
+  before do
+    described_class.reset_cache!
+    expect(RailsAiContext).not_to receive(:debug_fail)
+  end
 
   let(:mock_context) do
     {
@@ -129,7 +132,6 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
       expect(text).to include("has_many :posts")
       expect(text).to include("presence on email")
       expect(text).to include("active, admins")
-      expect(text).to include("active, admins")
     end
 
     it "names the class macros of a model that has any" do
@@ -206,6 +208,16 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
       expect(text).to include("### Post")
       expect(text).to include("### PostsController")
       expect(text).to include("`GET` `/posts`")
+    end
+
+    # The agent reads the parameter's description to pick a keyword; a word's start matches nothing.
+    it "describes the whole-word match it makes" do
+      described = described_class.input_schema.to_h.dig(:properties, :feature, :description)
+      text = described_class.call(feature: "use").content.first[:text]
+
+      expect(described).to include("whole-word")
+      expect(described).not_to include("partial")
+      expect(text).to start_with("No matches found for 'use'")
     end
 
     it "does not treat an unrelated word that merely starts the same as a match" do
@@ -460,7 +472,7 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
           FileUtils.mkdir_p(jobs_dir)
           (described_class::MAX_SCAN_FILES + 25).times do |i|
             File.write(File.join(jobs_dir, "dos_job_#{i}.rb"),
-                       "class DosJob#{i}\n  def perform; ENV['DOS_JOB_KEY']; end\nend\n")
+                       "class DosJob#{i}\n  def perform; ENV['DOS_JOB_KEY_#{i}']; end\nend\n")
           end
 
           allow(described_class).to receive(:cached_context).and_return({})
@@ -470,6 +482,8 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
           text = result.content.first[:text]
 
           expect(text).to include("## Environment Dependencies (first #{described_class::MAX_SCAN_FILES} per dir scanned)")
+          # Each job reads its own key, so a scan past the cap lists more keys.
+          expect(text.scan(/`DOS_JOB_KEY_\d+`/).size).to eq(described_class::MAX_SCAN_FILES)
         end
       end
 
@@ -554,27 +568,35 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
         end
       end
 
-      it "does NOT emit a truncation note when file count is below the cap" do
-        Dir.mktmpdir("rac_below_cap") do |tmp|
+      it "lists every one of exactly MAX_SCAN_FILES matching services with no truncation note" do
+        Dir.mktmpdir("rac_matches_at_cap") do |tmp|
           services_dir = File.join(tmp, "app", "services")
           FileUtils.mkdir_p(services_dir)
-          # Strictly below MAX_SCAN_FILES - guard against a `>= cap` off-by-one
-          # that would falsely emit the truncation note.
-          (described_class::MAX_SCAN_FILES - 50).times do |i|
+          # Exactly MAX_SCAN_FILES matches, all listed - a `>= cap` off-by-one
+          # would falsely emit the truncation note.
+          described_class::MAX_SCAN_FILES.times do |i|
             File.write(File.join(services_dir, "small_service_#{i}.rb"),
                        "class SmallService#{i}\n  def call; end\nend\n")
           end
 
-          allow(described_class).to receive(:cached_context).and_return({})
-          allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmp)))
+          text = analyze(tmp, "small_service")
 
-          result = described_class.call(feature: "small_service")
-          text = result.content.first[:text]
-
-          expect(text).to include("## Services")
+          expect(text).to include("## Services (#{described_class::MAX_SCAN_FILES})\n")
+          expect(text.scan(%r{`app/services/small_service_\d+\.rb`}).size).to eq(described_class::MAX_SCAN_FILES)
           expect(text).not_to include("first #{described_class::MAX_SCAN_FILES} listed")
         end
       end
+    end
+  end
+
+  # The Auth Gems line read a :config key no notable gem record has, and left out the note it does have.
+  describe "an auth gem's line" do
+    it "carries the gem's note" do
+      mock_context[:gems] = { notable_gems: [ { name: "sorcery", version: "0.17.0", category: "auth", note: "Authentication via Sorcery. Check config/initializers/sorcery.rb." } ] }
+
+      text = described_class.call(feature: "login").content.first[:text]
+
+      expect(text).to include("- **sorcery** 0.17.0: Authentication via Sorcery. Check config/initializers/sorcery.rb.")
     end
   end
 
@@ -761,14 +783,18 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
   # analysis read only the ActiveJob list: `feature=reminder` found no job and
   # printed four blank lines under its heading, one per empty layer.
   describe "a feature run by a Sidekiq worker" do
+    let(:tmpdir) { Dir.mktmpdir("rac_workers") }
+
     before do
       described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(
         jobs: { jobs: [], workers: [ { name: "InvoiceReminderJob", file: "app/sidekiq/invoice_reminder_job.rb",
                                        options: { "queue" => "mailers" }, perform_signature: "invoice_id" } ] }
       )
-      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(Dir.mktmpdir("rac_workers"))))
+      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmpdir)))
     end
+
+    after { FileUtils.remove_entry(tmpdir) }
 
     it "lists the worker" do
       text = described_class.call(feature: "reminder").content.first[:text]
@@ -830,6 +856,27 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
     end
   end
 
+  # Auth Gems lists the authentication gems among the notable gems.
+  describe "the auth gems an auth keyword lists" do
+    it "lists a passkey app's gem and leaves authorization gems out" do
+      mock_context[:gems] = { notable_gems: [ { name: "webauthn", version: "3.4.1", category: "auth" },
+                                              { name: "pundit", version: "2.4.0", category: "auth" } ] }
+
+      text = described_class.call(feature: "authentication").content.first[:text]
+
+      expect(text).to include("## Auth Gems", "**webauthn** 3.4.1")
+      expect(text).not_to include("**pundit**")
+    end
+
+    it "lists a Rodauth app's gem" do
+      mock_context[:gems] = { notable_gems: [ { name: "rodauth-rails", version: "2.0.0", category: "auth", note: "Authentication via Rodauth." } ] }
+
+      text = described_class.call(feature: "authentication").content.first[:text]
+
+      expect(text).to include("## Auth Gems", "**rodauth-rails** 2.0.0")
+    end
+  end
+
   # The auth rule matches User for `authentication`, and the gap check looked
   # only at the tests that word names, so test/models/user_test.rb went
   # unseen and User read as untested.
@@ -847,6 +894,80 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
 
         expect(text).to include("### User")
         expect(text).not_to include("Model `User` - no test file found")
+      end
+    end
+  end
+
+  # Devise and the Rails 8 generator draw sessions and passwords controllers,
+  # none of which the word "authentication" names.
+  describe "an auth keyword and the controllers auth draws" do
+    it "lists the sessions and passwords controllers and their routes" do
+      mock_context[:controllers][:controllers]["SessionsController"] = { actions: %w[new create destroy], filters: [] }
+      mock_context[:controllers][:controllers]["Users::PasswordsController"] =
+        { actions: %w[new create], filters: [], parent_class: "Devise::PasswordsController" }
+      mock_context[:routes][:by_controller]["sessions"] = [ { verb: "POST", path: "/session", action: "create", name: "session" } ]
+      mock_context[:routes][:by_controller]["devise/registrations"] = [ { verb: "POST", path: "/users", action: "create", name: "user_registration" } ]
+
+      text = described_class.call(feature: "authentication").content.first[:text]
+
+      expect(text).to include("### SessionsController", "### Users::PasswordsController")
+      expect(text).to include("`POST` `/session` → sessions#create", "`POST` `/users` → devise/registrations#create")
+      expect(text).not_to include("### PostsController")
+    end
+
+    it "lists a namespaced one only when it inherits from a Devise controller" do
+      controllers = mock_context[:controllers][:controllers]
+      controllers["Users::BaseSessionsController"] = { actions: [], filters: [], parent_class: "Devise::SessionsController" }
+      controllers["Users::SessionsController"] = { actions: %w[new], filters: [], parent_class: "BaseSessionsController" }
+      controllers["Events::RegistrationsController"] = { actions: %w[new create], filters: [], parent_class: "ApplicationController" }
+      controllers["Checkout::ConfirmationsController"] = { actions: %w[show], filters: [], parent_class: "ApplicationController" }
+      mock_context[:routes][:by_controller]["events/registrations"] = [ { verb: "POST", path: "/events/registrations", action: "create", name: nil } ]
+      mock_context[:routes][:by_controller]["users/sessions"] = [ { verb: "POST", path: "/users/sign_in", action: "new", name: nil } ]
+
+      text = described_class.call(feature: "authentication").content.first[:text]
+
+      expect(text).to include("### Users::SessionsController", "`POST` `/users/sign_in` → users/sessions#new")
+      expect(text).not_to include("RegistrationsController", "ConfirmationsController", "events/registrations")
+    end
+
+    it "lists the views and tests of the controllers auth draws, and not of a namesake" do
+      Dir.mktmpdir("rac_auth") do |tmp|
+        write_files(tmp, {
+          "app/views/sessions/new.html.erb" => "<%= form_with url: session_path do |f| %><% end %>\n",
+          "app/views/devise/passwords/new.html.erb" => "<p>reset</p>\n",
+          "app/views/events/registrations/new.html.erb" => "<p>sign up for the event</p>\n",
+          "spec/requests/sessions_spec.rb" => "it 'signs in' do\nend\n",
+          "test/controllers/passwords_controller_test.rb" => "test 'resets' do\nend\n",
+          "spec/requests/events/registrations_spec.rb" => "it 'registers' do\nend\n",
+          "spec/models/session_spec.rb" => "it 'expires' do\nend\n"
+        })
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmp)))
+
+        text = described_class.call(feature: "authentication").content.first[:text]
+
+        expect(text).to include("`sessions/new.html.erb`", "`devise/passwords/new.html.erb`")
+        expect(text).to include("`spec/requests/sessions_spec.rb`", "`test/controllers/passwords_controller_test.rb`")
+        expect(text).not_to include("events/registrations", "spec/models/session_spec.rb")
+      end
+    end
+  end
+
+  # `devise_for :users` with config.scoped_views renders users/sessions/new before devise/sessions/new.
+  describe "an auth keyword and the views under a devise_for scope" do
+    it "lists the views in each mapping's folder and not a namesake's" do
+      Dir.mktmpdir("rac_auth_scoped") do |tmp|
+        %w[users/sessions/new.html.erb club/members/passwords/new.html.erb events/registrations/new.html.erb].each do |rel|
+          path = File.join(tmp, "app", "views", rel)
+          FileUtils.mkdir_p(File.dirname(path))
+          File.write(path, "<p>form</p>\n")
+        end
+        mock_context[:routes][:devise_scoped_paths] = [ "users", "club/members" ]
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmp)))
+
+        text = described_class.call(feature: "authentication").content.first[:text]
+
+        expect(text).to include("`users/sessions/new.html.erb`", "`club/members/passwords/new.html.erb`")
+        expect(text).not_to include("events/registrations")
       end
     end
   end
@@ -895,6 +1016,8 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
   # The glob tier read queue_as out of the job's own file, so a queue
   # inherited from ApplicationJob printed as "default".
   describe "jobs, mailers and channels read from the payload" do
+    let(:tmpdir) { Dir.mktmpdir("rac_payload") }
+
     let(:jobs_section) do
       {
         jobs: [
@@ -913,8 +1036,10 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
     before do
       described_class.reset_cache!
       allow(described_class).to receive(:cached_context).and_return(jobs: jobs_section)
-      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(Dir.mktmpdir("rac_payload"))))
+      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmpdir)))
     end
+
+    after { FileUtils.remove_entry(tmpdir) }
 
     it "reports the resolved queue, not the one the job's own file declares" do
       text = described_class.call(feature: "order").content.first[:text]
@@ -922,6 +1047,16 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
       expect(text).to include("## Jobs (1)")
       expect(text).to include("`app/jobs/order_export_job.rb` (queue: low, retry_on Timeout::Error, attempts: 3, perform(order_id))")
       expect(text).not_to include("queue: default")
+    end
+
+    it "names a retry block in the job's row, leaving its body to the job's page" do
+      jobs_section[:jobs].first.merge!(retries: [ "retry_on Timeout::Error do |job, error| Alerts.notify(error); end" ],
+                                       retry_labels: [ "retry_on Timeout::Error (block)" ])
+
+      text = described_class.call(feature: "order").content.first[:text]
+
+      expect(text).to include("(queue: low, retry_on Timeout::Error (block), perform(order_id))")
+      expect(text).not_to include("Alerts.notify")
     end
 
     it "lists mailer actions and channel stream methods from the payload" do
@@ -942,6 +1077,30 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
       expect(text).not_to include("## Jobs")
       expect(text).not_to include("## Mailers")
       expect(text).not_to include("## Channels")
+    end
+  end
+
+  describe "a Stimulus controller the walk could not read" do
+    let(:tmpdir) { Dir.mktmpdir("rac_stim") }
+
+    before do
+      described_class.reset_cache!
+      allow(described_class).to receive(:cached_context).and_return(
+        stimulus: { controllers: [
+          { name: "big-report", file: "app/javascript/controllers/big_report_controller.js",
+            error: "not read (unreadable or over max_file_size)", targets: %w[stale] }
+        ] }
+      )
+      allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmpdir)))
+    end
+
+    after { FileUtils.remove_entry(tmpdir) }
+
+    it "says why the entry is thin and shows nothing read from it" do
+      text = described_class.call(feature: "report").content.first[:text]
+
+      expect(text[/### big-report\n.*/]).to eq("### big-report\n- **Source:** [UNAVAILABLE: not read (unreadable or over max_file_size)], so its targets, values and actions are unknown")
+      expect(text).not_to include("**Targets:**")
     end
   end
 
@@ -1048,11 +1207,8 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
     it "matches each service and job by its path under its own directory" do
       Dir.mktmpdir("rac_env") do |tmp|
         root = File.join(tmp, "shop")
-        { "app/services/billing_service.rb" => "class BillingService\n  def key = ENV[\"STRIPE_SECRET_KEY\"]\nend\n",
-          "app/jobs/cleanup_job.rb" => "class CleanupJob\n  def bucket = ENV.fetch(\"S3_BUCKET\")\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(root, rel)))
-          File.write(File.join(root, rel), body)
-        end
+        write_files(root, { "app/services/billing_service.rb" => "class BillingService\n  def key = ENV[\"STRIPE_SECRET_KEY\"]\nend\n",
+          "app/jobs/cleanup_job.rb" => "class CleanupJob\n  def bucket = ENV.fetch(\"S3_BUCKET\")\nend\n" })
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(root)))
         allow(described_class).to receive(:cached_context).and_return({})
 
@@ -1108,6 +1264,26 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
         expect(text).to include("## Environment Dependencies\n- `ARTICLE_A`\n- `ARTICLE_B`\n- `ARTICLE_I`\n- `ARTICLE_L`\n\n")
       end
     end
+
+    it "lists what a matched model's own file reads" do
+      Dir.mktmpdir("rac_env") do |tmp|
+        FileUtils.mkdir_p(File.join(tmp, "app", "models"))
+        File.write(File.join(tmp, "app", "models", "payment.rb"), <<~RUBY)
+          class Payment < ApplicationRecord
+            def self.key = ENV["STRIPE_KEY"]
+          end
+        RUBY
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmp)))
+        allow(described_class).to receive(:cached_context).and_return(
+          models: { "Payment" => { table_name: "payments", file: "app/models/payment.rb" } }
+        )
+
+        text = described_class.call(feature: "payment").content.first[:text]
+
+        expect(text).to include("### Payment")
+        expect(text).to include("## Environment Dependencies\n- `STRIPE_KEY`\n\n")
+      end
+    end
   end
 
   # spec/models/postmark_event_spec.rb tests PostmarkEvent, and user_mailer_spec.rb a mailer.
@@ -1124,7 +1300,7 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
 
     it "still reports the subject as untested, and counts the test files that are its own" do
       Dir.mktmpdir("rac_gap_word") do |tmp|
-        { "app/jobs/post_job.rb" => "class PostJob\nend\n",
+        write_files(tmp, { "app/jobs/post_job.rb" => "class PostJob\nend\n",
           "spec/models/postmark_event_spec.rb" => "RSpec.describe PostmarkEvent do\nend\n",
           "spec/models/user_mailer_spec.rb" => "RSpec.describe UserMailer do\nend\n",
           "spec/requests/posts_controller_spec.rb" => "RSpec.describe PostsController do\nend\n",
@@ -1132,10 +1308,7 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
           "app/jobs/badge_job.rb" => "class BadgeJob\nend\n",
           "spec/jobs/admin/badge_job_spec.rb" => "RSpec.describe Admin::BadgeJob do\nend\n",
           "app/jobs/admin/badge_sync_job.rb" => "class Admin::BadgeSyncJob\nend\n",
-          "spec/jobs/admin/badge_sync_job_spec.rb" => "RSpec.describe Admin::BadgeSyncJob do\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-          File.write(File.join(tmp, rel), body)
-        end
+          "spec/jobs/admin/badge_sync_job_spec.rb" => "RSpec.describe Admin::BadgeSyncJob do\nend\n" })
 
         post = gaps(tmp, "post", %w[Post PostmarkEvent])
         expect(post).to include("- Model `Post` - no test file found\n")
@@ -1152,11 +1325,8 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
 
     it "counts a model spec or test named with the _model suffix test_info also looks up" do
       Dir.mktmpdir("rac_gap_suffix") do |tmp|
-        { "spec/models/widget_model_spec.rb" => "RSpec.describe Widget do\nend\n",
-          "test/models/gadget_model_test.rb" => "class GadgetTest < ActiveSupport::TestCase\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-          File.write(File.join(tmp, rel), body)
-        end
+        write_files(tmp, { "spec/models/widget_model_spec.rb" => "RSpec.describe Widget do\nend\n",
+          "test/models/gadget_model_test.rb" => "class GadgetTest < ActiveSupport::TestCase\nend\n" })
 
         expect(gaps(tmp, "widget", %w[Widget])).not_to include("Model `Widget` - no test file found")
         expect(gaps(tmp, "gadget", %w[Gadget])).not_to include("Model `Gadget` - no test file found")
@@ -1165,12 +1335,9 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
 
     it "counts the test an in-repo engine keeps in its own spec folder" do
       Dir.mktmpdir("rac_gap_engine") do |tmp|
-        { "engines/billing/app/controllers/invoices_controller.rb" => "class InvoicesController < ApplicationController\nend\n",
+        write_files(tmp, { "engines/billing/app/controllers/invoices_controller.rb" => "class InvoicesController < ApplicationController\nend\n",
           "engines/billing/spec/controllers/invoices_controller_spec.rb" => "RSpec.describe InvoicesController do\nend\n",
-          "spec/rails_helper.rb" => "" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-          File.write(File.join(tmp, rel), body)
-        end
+          "spec/rails_helper.rb" => "" })
         allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmp)))
         allow(described_class).to receive(:cached_context).and_return(
           controllers: { controllers: { "InvoicesController" => { file: "engines/billing/app/controllers/invoices_controller.rb", actions: [ "index" ] } } }
@@ -1186,7 +1353,7 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
       around do |example|
         Dir.mktmpdir("rac_gap_other") do |tmp|
           @tmp = tmp
-          { "app/models/invoice.rb" => "class Invoice < ApplicationRecord\nend\n",
+          write_files(tmp, { "app/models/invoice.rb" => "class Invoice < ApplicationRecord\nend\n",
             "engines/billing/app/models/billing/invoice.rb" => "module Billing\n  class Invoice < ApplicationRecord\n  end\nend\n",
             "engines/billing/spec/models/invoice_spec.rb" => "RSpec.describe Billing::Invoice do\nend\n",
             "app/models/receipt.rb" => "class Receipt < ApplicationRecord\nend\n",
@@ -1203,10 +1370,7 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
             "app/controllers/admin/gizmos_controller.rb" => "module Admin\n  class GizmosController < ApplicationController\n  end\nend\n",
             "test/controllers/admin/gizmos_controller_test.rb" => "class OrdersControllerTest < ActionController::TestCase\nend\n",
             "spec/requests/reports_controller_spec.rb" => "RSpec.describe Archive::Receipt do\nend\n",
-            "spec/controllers/gadgets_controller_spec.rb" => "RSpec.describe OrdersController do\nend\n" }.each do |rel, body|
-            FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-            File.write(File.join(tmp, rel), body)
-          end
+            "spec/controllers/gadgets_controller_spec.rb" => "RSpec.describe OrdersController do\nend\n" })
           example.run
         end
       end
@@ -1261,17 +1425,14 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
 
     it "counts a test filed elsewhere whose described class is the subject's declared constant" do
       Dir.mktmpdir("rac_gap_described") do |tmp|
-        { "app/jobs/scheduled/sweep_widgets.rb" => "module Jobs\n  class SweepWidgets < ::Jobs::Base\n  end\nend\n",
+        write_files(tmp, { "app/jobs/scheduled/sweep_widgets.rb" => "module Jobs\n  class SweepWidgets < ::Jobs::Base\n  end\nend\n",
           "spec/jobs/sweep_widgets_spec.rb" => "require \"rails_helper\"\n\nRSpec.describe Jobs::SweepWidgets do\nend\n",
           "app/jobs/regular/rotate_widgets.rb" => "module Jobs\n  class RotateWidgets < ::Jobs::Base\n  end\nend\n",
           "test/jobs/rotate_widgets_test.rb" => "module Jobs\n  class RotateWidgetsTest < ActiveSupport::TestCase\n  end\nend\n",
           "app/jobs/regular/prune_widgets.rb" => "module Jobs\n  class PruneWidgets < ::Jobs::Base\n  end\nend\n",
           "spec/jobs/prune_widgets_spec.rb" => "RSpec.describe \"Jobs::PruneWidgets\" do\nend\n",
           "app/services/widget_tools/create_widget.rb" => "module WidgetTools\n  class CreateWidget < Base\n  end\nend\n",
-          "spec/requests/api/widget_tools/create_widget_spec.rb" => "RSpec.describe ::WidgetTools::CreateWidget, type: :request do\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-          File.write(File.join(tmp, rel), body)
-        end
+          "spec/requests/api/widget_tools/create_widget_spec.rb" => "RSpec.describe ::WidgetTools::CreateWidget, type: :request do\nend\n" })
 
         text = gaps(tmp, "widget", [])
         expect(text).not_to include("Job `scheduled/sweep_widgets` - no test file found")
@@ -1281,16 +1442,27 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
       end
     end
 
+    it "reports a service or job whose feature word is the folder it sits in" do
+      Dir.mktmpdir("rac_gap_folder") do |tmp|
+        write_files(tmp, { "app/services/billing/charge.rb" => "module Billing\n  class Charge\n  end\nend\n",
+          "app/jobs/billing/sync_job.rb" => "module Billing\n  class SyncJob\n  end\nend\n",
+          "app/services/billing/refund.rb" => "module Billing\n  class Refund\n  end\nend\n",
+          "spec/services/billing/refund_spec.rb" => "RSpec.describe Billing::Refund do\nend\n" })
+
+        text = gaps(tmp, "billing", [])
+        expect(text).to include("- Service `billing/charge` - no test file found")
+        expect(text).to include("- Job `billing/sync_job` - no test file found")
+        expect(text).not_to include("Service `billing/refund` - no test file found")
+      end
+    end
+
     it "counts a nested example group whose first argument is the subject, as RSpec's described_class does" do
       Dir.mktmpdir("rac_gap_nested") do |tmp|
-        { "app/jobs/badge_job.rb" => "class BadgeJob\nend\n",
+        write_files(tmp, { "app/jobs/badge_job.rb" => "class BadgeJob\nend\n",
           "spec/jobs/badge_flows_spec.rb" => "RSpec.describe \"badge flows\" do\n  xcontext BadgeJob do\n  end\nend\n",
           "spec/permissions/badges_access_spec.rb" =>
             "RSpec.describe \"badge access\", type: :controller do\n  describe Admin::BadgeSerializer do\n" \
-            "    feature Admin::BadgesController do\n    end\n  end\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-          File.write(File.join(tmp, rel), body)
-        end
+            "    feature Admin::BadgesController do\n    end\n  end\nend\n" })
 
         text = gaps(tmp, "badge", [])
         expect(text).not_to include("Job `badge_job` - no test file found")
@@ -1300,13 +1472,10 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
 
     it "counts a group describing the subject in a test whose name shares none of its words" do
       Dir.mktmpdir("rac_gap_any_name") do |tmp|
-        { "app/jobs/regular/sweep_badges.rb" => "module Jobs\n  class SweepBadges < ::Jobs::Base\n  end\nend\n",
+        write_files(tmp, { "app/jobs/regular/sweep_badges.rb" => "module Jobs\n  class SweepBadges < ::Jobs::Base\n  end\nend\n",
           "spec/permissions/access_spec.rb" =>
             "RSpec.describe \"access\" do\n  describe Admin::BadgesController do\n  end\n  context Jobs::SweepBadges do\n  end\nend\n",
-          "spec/permissions/other_spec.rb" => "RSpec.describe \"other\" do\n  # BadgesController\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-          File.write(File.join(tmp, rel), body)
-        end
+          "spec/permissions/other_spec.rb" => "RSpec.describe \"other\" do\n  # BadgesController\nend\n" })
 
         text = gaps(tmp, "badge", [])
         expect(text).not_to include("Controller `Admin::BadgesController` - no test file found")
@@ -1316,14 +1485,11 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
 
     it "resolves a described constant written inside a module the way Ruby looks it up there" do
       Dir.mktmpdir("rac_gap_lexical") do |tmp|
-        { "app/controllers/admin/badges_controller.rb" => "module Admin\n  class BadgesController < ApplicationController\n  end\nend\n",
+        write_files(tmp, { "app/controllers/admin/badges_controller.rb" => "module Admin\n  class BadgesController < ApplicationController\n  end\nend\n",
           "app/controllers/admin/posts_controller.rb" => "module Admin\n  class PostsController < ApplicationController\n  end\nend\n",
           "app/controllers/posts_controller.rb" => "class PostsController < ApplicationController\nend\n",
           "spec/permissions/admin_access_spec.rb" => "module Admin\n  RSpec.describe BadgesController do\n  end\nend\n",
-          "spec/permissions/admin_posts_access_spec.rb" => "module Admin\n  RSpec.describe PostsController do\n  end\nend\n" }.each do |rel, body|
-          FileUtils.mkdir_p(File.dirname(File.join(tmp, rel)))
-          File.write(File.join(tmp, rel), body)
-        end
+          "spec/permissions/admin_posts_access_spec.rb" => "module Admin\n  RSpec.describe PostsController do\n  end\nend\n" })
 
         expect(gaps(tmp, "badge", [])).not_to include("Controller `Admin::BadgesController` - no test file found")
         expect(gaps(tmp, "post", [])).to include("- Controller `PostsController` - no test file found")
@@ -1371,6 +1537,43 @@ RSpec.describe RailsAiContext::Tools::AnalyzeFeature do
         allow(described_class).to receive(:cached_context).and_return({})
 
         expect(described_class.call(feature: "post").content.first[:text]).to include("renders: posts/row, posts/frame, posts/box\n")
+      end
+    end
+  end
+
+  describe "the ViewComponents a feature's views render" do
+    it "lists a component the feature's views render, with the views, and none only other views render" do
+      Dir.mktmpdir("rac_views") do |tmp|
+        write_files(tmp, { "app/views/orders/index.html.erb" => "<%= render(ButtonComponent.new(label: \"Pay\")) %>\n<%# render BadgeComponent.new %>\n",
+          "app/views/posts/show.html.erb" => "<%= render BadgeComponent.new %>\n" })
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmp)))
+        allow(described_class).to receive(:cached_context).and_return(
+          components: { components: [ { name: "ButtonComponent", slots: [] }, { name: "BadgeComponent", slots: [] } ] }
+        )
+
+        text = described_class.call(feature: "orders").content.first[:text]
+
+        expect(text).to include("## ViewComponents (1)\n- **ButtonComponent** - used in: orders/index.html.erb\n")
+        expect(text).not_to include("BadgeComponent")
+      end
+    end
+
+    it "lists every matching component, and says how many views past the first five render one" do
+      Dir.mktmpdir("rac_views") do |tmp|
+        (1..7).each do |i|
+          FileUtils.mkdir_p(File.join(tmp, "app", "views", "orders"))
+          File.write(File.join(tmp, "app", "views", "orders", "step#{i}.html.erb"), "<%= render ButtonComponent.new %>\n")
+        end
+        allow(described_class).to receive(:rails_app).and_return(double(root: Pathname.new(tmp)))
+        allow(described_class).to receive(:cached_context).and_return(
+          components: { components: [ { name: "ButtonComponent", slots: [] } ] + (1..12).map { |i| { name: "OrderStep#{i}Component", slots: [] } } }
+        )
+
+        text = described_class.call(feature: "orders").content.first[:text]
+
+        expect(text).to include("## ViewComponents (13)\n")
+        expect(text).to include("- **OrderStep12Component**\n")
+        expect(text[/^- \*\*ButtonComponent\*\*.*$/]).to end_with(" and 2 more")
       end
     end
   end

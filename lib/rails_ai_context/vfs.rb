@@ -103,7 +103,7 @@ module RailsAiContext
         # the answer is why, as the controller's own entry gives it.
         if info[:error]
           answer = { controller: key, action: action_name, error: info[:error], file: info[:file] }.compact
-          return [ { uri: uri, mimeType: "application/json", text: JsonBudget.for_resource(answer) } ]
+          return [ json_content(uri, answer) ]
         end
 
         actions = info[:actions] || []
@@ -146,7 +146,7 @@ module RailsAiContext
 
       def resolve_view(uri, path)
         root = RailsAiContext.default_app.root.to_s
-        content, result = RailsAiContext::ViewFile.read(root, path)
+        content, result = RailsAiContext::ViewFile.read(root, path, Tools::BaseTool.view_locales)
         case result.refusal
         when :traversal, :outside then raise RailsAiContext::Error, "Path not allowed: #{echo(path)}"
         when :sensitive then raise RailsAiContext::Error, "Path not allowed: #{echo(path)} (sensitive file)"

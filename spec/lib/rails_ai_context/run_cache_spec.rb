@@ -87,4 +87,73 @@ RSpec.describe RailsAiContext::RunCache do
   ensure
     described_class.keeper = keeper
   end
+
+  # A section that reads a value another section's run already cached reads the same partial answer.
+  describe "a collector failure inside a cached block" do
+    let(:failure) { { collector: "shared read", error: "boom" } }
+
+    def shared_read
+      described_class.fetch(:shared) { RailsAiContext.debug_fail(RuntimeError.new("boom"), [], label: "shared read") }
+    end
+
+    it "is recorded for each section that reads the value" do
+      first, second = described_class.around do
+        [ RailsAiContext.collecting_failures { shared_read }, RailsAiContext.collecting_failures { shared_read } ]
+      end
+
+      expect(first).to eq([ [], [ failure ] ])
+      expect(second).to eq([ [], [ failure ] ])
+    end
+
+    it "is recorded for a section that reads a value first read outside any section" do
+      _, failures = described_class.around do
+        shared_read
+        RailsAiContext.collecting_failures { shared_read }
+      end
+
+      expect(failures).to eq([ failure ])
+    end
+
+    it "is recorded for each section that reads a value kept per object" do
+      object = Object.new
+      read = -> { described_class.fetch_for(:per_object, object, :k) { RailsAiContext.debug_fail(RuntimeError.new("boom"), [], label: "shared read") } }
+      results = described_class.around { Array.new(2) { RailsAiContext.collecting_failures { read.call } } }
+
+      expect(results).to eq([ [ [], [ failure ] ], [ [], [ failure ] ] ])
+    end
+
+    it "is recorded again on every later run that reads a value the keeper kept" do
+      keeper = described_class.keeper
+      kept = {}
+      reads = 0
+      described_class.keeper = ->(key, &read) { kept.fetch(key) { kept[key] = read.call } }
+      runs = Array.new(2) do
+        described_class.around do
+          RailsAiContext.collecting_failures do
+            described_class.kept(:k) { reads += 1; RailsAiContext.debug_fail(RuntimeError.new("boom"), :value, label: "shared read") }
+          end
+        end
+      end
+
+      expect(reads).to eq(1)
+      expect(runs).to eq([ [ :value, [ failure ] ], [ :value, [ failure ] ] ])
+    ensure
+      described_class.keeper = keeper
+    end
+
+    it "still reaches the section when the block raises after recording it" do
+      _, failures = RailsAiContext.collecting_failures do
+        described_class.around do
+          described_class.fetch(:raising) do
+            RailsAiContext.debug_fail(RuntimeError.new("boom"), [], label: "shared read")
+            raise ArgumentError, "later"
+          end
+        rescue ArgumentError
+          nil
+        end
+      end
+
+      expect(failures).to eq([ failure ])
+    end
+  end
 end

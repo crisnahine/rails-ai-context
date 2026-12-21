@@ -4,16 +4,13 @@ require_relative "e2e_helper"
 
 # The static tier headline: an app that cannot boot still answers real
 # questions - routes from routes.rb, schema from schema.rb, controllers from
-# source - over both the CLI and MCP stdio, with an honest banner. A
-# dedicated app because these examples mutate config/initializers and
-# config/routes.rb.
+# source - over both the CLI and MCP stdio, with an honest banner. A copy
+# of the shared in-Gemfile app because these examples mutate
+# config/initializers and config/routes.rb.
 RSpec.describe "E2E: static tier", type: :e2e do
   before(:all) do
-    @builder = E2E::TestAppBuilder.new(
-      parent_dir: E2E.root,
-      name: "static_tier_app",
-      install_path: :in_gemfile
-    ).build!
+    source = E2E.shared_app(install_path: :in_gemfile)
+    @builder = source.copy_to(parent_dir: File.join(E2E.root, "static_tier"), name: "blog")
     @cli = E2E::CliRunner.new(@builder)
     @initializer_dir = File.join(@builder.app_path, "config", "initializers")
 
@@ -61,7 +58,10 @@ RSpec.describe "E2E: static tier", type: :e2e do
       with_initializer("zz_kaboom.rb", %(raise "FATAL_ENV_MISSING"\n)) do
         result = @cli.cli_tool("runtime_info")
         expect(result.exit_status).to eq(0), result.to_s
-        expect(result.stdout).to match(/UNAVAILABLE|not booted|static/i)
+        # The static banner on every answer says "[UNAVAILABLE]" and "static"
+        # too, so only the refusal line shows the tool did not half-run.
+        expect(result.stdout).to match(/^\[UNAVAILABLE: static tier\] .+ requires a booted Rails app/), result.to_s
+        expect(result.stdout).not_to include("# Runtime Info"), result.to_s
       end
     end
 
@@ -94,13 +94,8 @@ RSpec.describe "E2E: static tier", type: :e2e do
       with_initializer("zz_kaboom.rb", %(raise "FATAL_ENV_MISSING"\n)) do
         client = E2E::McpStdioClient.new(@builder).start!
         begin
-          response = client.request("initialize", {
-            protocolVersion: "2024-11-05",
-            capabilities: {},
-            clientInfo: { name: "e2e-harness", version: "0.0.0" }
-          })
+          response = client.initialize!
           expect(response["result"]).to be_a(Hash), "handshake failed: #{response.inspect}"
-          client.notify("notifications/initialized")
 
           tools = client.request("tools/list")
           expect(tools.dig("result", "tools")).to be_an(Array)
@@ -250,20 +245,14 @@ RSpec.describe "E2E: static tier", type: :e2e do
 
   describe "--app-path from outside the app directory" do
     it "resolves the app root from a foreign cwd" do
-      # CliRunner#run always chdirs into the app directory before running a
-      # command, so it cannot exercise --app-path resolving the app root from
-      # somewhere else. Build the same command line CliRunner would build and
-      # run it directly via Open3 with a cwd outside the app entirely - the
-      # only way to prove --app-path (not an ambient cwd match) is what finds
-      # the app. Flag order matters: `stop_on_unknown_option! :tool` passes
-      # anything after the positional tool name straight through as tool args,
-      # so --app-path must precede the "routes" tool name.
-      cmd = @cli.send(:cli_prefix) + [
-        "tool", "--app-path", @builder.app_path, "--no-boot", "routes"
-      ]
-      stdout, stderr, status = Open3.capture3(@builder.env, *cmd, chdir: Dir.tmpdir)
-      expect(status.exitstatus).to eq(0), "cmd=#{cmd.inspect}\nstdout:\n#{stdout}\nstderr:\n#{stderr}"
-      expect(stdout).to include("static_probe")
+      # Runs with a cwd outside the app entirely - the only way to prove
+      # --app-path (not an ambient cwd match) is what finds the app. Flag
+      # order matters: `stop_on_unknown_option! :tool` passes anything after
+      # the positional tool name straight through as tool args, so
+      # --app-path must precede the "routes" tool name.
+      result = @cli.cli("tool", "--app-path", @builder.app_path, "--no-boot", "routes", chdir: Dir.tmpdir)
+      expect(result.exit_status).to eq(0), result.to_s
+      expect(result.stdout).to include("static_probe")
     end
   end
 end

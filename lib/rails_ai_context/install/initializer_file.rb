@@ -16,7 +16,7 @@ module RailsAiContext
     # `.configure` exists.
     module InitializerFile
       BARE_GUARD = /^([ \t]*)if defined\?\(RailsAiContext\)(?=[ \t]*(?:#.*)?\r?$)/
-      CURRENT_GUARD = /^[ \t]*if defined\?\(RailsAiContext\)\s*&&\s*RailsAiContext\.respond_to\?\(:configure\)$/
+      CURRENT_GUARD = /^[ \t]*if defined\?\(RailsAiContext\)\s*&&\s*RailsAiContext\.respond_to\?\(:configure\)(?=[ \t]*(?:#.*)?\r?$)/
       GUARD_LINE = "if defined?(RailsAiContext) && RailsAiContext.respond_to?(:configure)"
 
       # The first `RailsAiContext.configure` call with a block. Lines count
@@ -78,7 +78,7 @@ module RailsAiContext
       def configure_block_of(receiver, block, walk)
         param = walk.block_params(block).first if block[1]
         body = block[2][0] == :bodystmt ? block[2][1] : block[2]
-        ConfigureBlock.new(param: param, call_line: receiver[1][2][0], head_line: param && block[1][1][1][0][2][0],
+        ConfigureBlock.new(param: param, call_line: first_line(receiver), head_line: param && block[1][1][1][0][2][0],
                            close_line: block.last[0], close_column: block.last[1], empty: body.all? { |stmt| stmt[0] == :void_stmt })
       end
       private_class_method :configure_block_of
