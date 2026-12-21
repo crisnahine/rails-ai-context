@@ -1752,7 +1752,7 @@ RSpec.describe RailsAiContext::Redaction do
           .to eq(value: "[FILTERED]", source: %("[FILTERED]")), name
         expect(described_class.call(%(#{name}: "#{literal}"))).to eq(%(#{name}: "[FILTERED]")), name
       end
-      %w[bypass spin tokenizer password_length passphrase_min].each do |name|
+      %w[bypass spin tokenizer password_length passphrase_min accessTokenLength tokenExpiry secretCount].each do |name|
         expect(described_class.secret_name?(name)).to be(false), name
       end
     end

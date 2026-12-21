@@ -535,7 +535,8 @@ module RailsAiContext
         return true if path.match?(SECRET_PATH)
 
         leaf = path.split(".").last.to_s
-        leaf.match?(WHOLE_SECRET_OR_PASSWORD_NAME) && !leaf.match?(DESCRIPTOR_SUFFIX)
+        # A camel-cased descriptor reads as its snake form: `tokenExpiry` is `token_expiry`.
+        leaf.match?(WHOLE_SECRET_OR_PASSWORD_NAME) && !leaf.gsub(/([a-z\d])([A-Z])/, '\1_\2').match?(DESCRIPTOR_SUFFIX)
       end
 
       # Redaction and shortening are one operation because their order is the
