@@ -1731,6 +1731,20 @@ RSpec.describe RailsAiContext::Redaction do
       end
     end
 
+    # A config value and its slice read the names a log line and a source line read.
+    it "takes a password word and a camel-cased secret name as a log line does" do
+      literal = "Zx9kQ2mP7vLrT4wN"
+      %w[vendor_passphrase pgpassword requirepass accessToken clientSecret].each do |name|
+        expect(described_class.secret_name?(name)).to be(true), name
+        expect(described_class.redact_assignment([ :x, name.to_sym ], value: literal, source: %("#{literal}")))
+          .to eq(value: "[FILTERED]", source: %("[FILTERED]")), name
+        expect(described_class.call(%(#{name}: "#{literal}"))).to eq(%(#{name}: "[FILTERED]")), name
+      end
+      %w[bypass spin tokenizer password_length passphrase_min].each do |name|
+        expect(described_class.secret_name?(name)).to be(false), name
+      end
+    end
+
     # `primary_key` is ordinary ActiveRecord vocabulary; only the encryption
     # one is a credential, and the path is what tells them apart.
     it "leaves a bare primary_key alone but filters the encryption one" do

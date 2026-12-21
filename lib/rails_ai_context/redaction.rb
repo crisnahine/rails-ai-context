@@ -86,14 +86,6 @@ module RailsAiContext
     # on Ruby 3.1; `\d{0,4}+` would be a repeat in Ruby, not possessive.
     NAME_USER = /\A(?:[a-z_.-]*+|[A-Z_.-]*+)(?>\d{0,4})(?:[a-z_.-]*+|[A-Z_.-]*+)\z/
     GROUPED_HEX = /\A\h{16,}\z/
-    QUOTED_SECRET = /#{SECRET_NAME}#{ASSIGN}["'][^"']*["']/
-    # Stops before a collection: the value pattern ends at the first comma or
-    # bracket, so matching `token: ["a", "b"]` would cut mid-literal and
-    # leave the tail of the credential in place. Collections are handled by
-    # filtering the whole slice instead. Symbols are skipped for the reason
-    # policy_value? skips them - `password: :from_env` names where the value
-    # comes from, it is not the value.
-    BARE_SECRET = /#{SECRET_NAME}#{ASSIGN}(?!["'\[{:])[^\s,;)\]}]+/
 
     COLLECTION_LITERAL = /\A\s*[\[{]/
 
@@ -196,6 +188,17 @@ module RailsAiContext
     CAMEL_SECRET_NAME = /(?<!\w)(?>(?:secret|token|[a-z][a-z\d]*(?:[A-Z][a-z\d]*)*?(?:Secret|Token|RecoveryCode|BackupCode))(?:s(?!\w)|(?:[A-Z][a-z\d]*)*(?!\w)))/
     # Each of these takes a whole word, and when two of them can, they take the same one.
     KEY_NAME = /(?>#{SECRET_NAME}|#{PASSWORD_NAME}|#{KEYISH_NAME}|#{CAMEL_SECRET_NAME})/
+    # A name that says its value is a secret whatever the value is: KEY_NAME but a bare `_KEY`, which
+    # needs a credential-looking value (key_credential?). Config values and slices read this one.
+    SECRET_OR_PASSWORD_NAME = /(?>#{SECRET_NAME}|#{PASSWORD_NAME}|#{CAMEL_SECRET_NAME})/
+    QUOTED_SECRET = /#{SECRET_OR_PASSWORD_NAME}#{ASSIGN}["'][^"']*["']/
+    # Stops before a collection: the value pattern ends at the first comma or
+    # bracket, so matching `token: ["a", "b"]` would cut mid-literal and
+    # leave the tail of the credential in place. Collections are handled by
+    # filtering the whole slice instead. Symbols are skipped for the reason
+    # policy_value? skips them - `password: :from_env` names where the value
+    # comes from, it is not the value.
+    BARE_SECRET = /#{SECRET_OR_PASSWORD_NAME}#{ASSIGN}(?!["'\[{:])[^\s,;)\]}]+/
     # A header or an attribute joins its words with dashes (`"X-Api-Key"`, `"x-auth-token"`). Quoted,
     # one with a part a key name reads is taken whole and read with its dashes as underscores (see
     # key_name); one with none (`"Content-Type"`) is not matched, so its literal stays in reach of
@@ -519,7 +522,7 @@ module RailsAiContext
         return true if path.match?(SECRET_PATH)
 
         leaf = path.split(".").last.to_s
-        leaf.match?(WHOLE_SECRET_NAME) && !leaf.match?(DESCRIPTOR_SUFFIX)
+        leaf.match?(WHOLE_SECRET_OR_PASSWORD_NAME) && !leaf.match?(DESCRIPTOR_SUFFIX)
       end
 
       # Redaction and shortening are one operation because their order is the
@@ -736,11 +739,10 @@ module RailsAiContext
       # Compiled once. A pattern built inside a method is compiled again on every call, 23
       # microseconds each, which was most of what a line of many keys or flags cost to filter.
       WHOLE_KEY_NAME = /\A(?:#{KEY_NAME})\z/
-      WHOLE_SECRET_NAME = /\A#{SECRET_NAME}\z/
       WHOLE_PASSWORD_NAME = /\A#{PASSWORD_NAME}\z/
       WHOLE_KEYISH_NAME = /\A(?:#{KEYISH_NAME})\z/
       # A name with a secret word in it, in any spelling: a `_KEY` name with one is no mere key.
-      WHOLE_SECRET_OR_PASSWORD_NAME = /\A(?:#{SECRET_NAME}|#{PASSWORD_NAME}|#{CAMEL_SECRET_NAME})\z/
+      WHOLE_SECRET_OR_PASSWORD_NAME = /\A#{SECRET_OR_PASSWORD_NAME}\z/
       WHOLE_SECRET_WORD = /\A(?:#{SECRET_WORD})\z/
 
       # The name a matched key reads as. A dashed one reads with underscores, so `X-Api-Key` is
