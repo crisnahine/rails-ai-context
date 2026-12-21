@@ -28,7 +28,9 @@ module RailsAiContext
       relative = relative.to_s
       return refuse(:traversal) if traversal?(relative)
       return refuse(:missing) if relative.bytesize > MAX_PATH
-      return refuse(:sensitive) if sensitive?(relative)
+      # Read lexically too, so `config/./database.yml` or `config//database.yml`
+      # is refused before the stat that would tell a present secret from an absent one.
+      return refuse(:sensitive) if sensitive?(relative) || sensitive?(Pathname.new(relative).cleanpath.to_s)
 
       path = File.join(under.to_s, relative)
       real = listed ? real_file(path) : File.realpath(path)

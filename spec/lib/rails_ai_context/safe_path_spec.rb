@@ -54,6 +54,14 @@ RSpec.describe RailsAiContext::SafePath do
       expect(locate("leak.key").refusal).to eq(:sensitive)
     end
 
+    # `config/./database.yml` passed the name check and reached the stat, so
+    # the answer was missing without the file and sensitive with it.
+    it "refuses a sensitive name spelled with a `.` or doubled separator whether or not the file exists" do
+      %w[config/./master.key config//master.key config/./credentials.yml.enc config//credentials.yml.enc ./.env].each do |path|
+        expect(described_class.locate(path, under: @root).refusal).to eq(:sensitive), path
+      end
+    end
+
     it "answers missing for a file that is not there" do
       expect(locate("posts/nope.html.erb").refusal).to eq(:missing)
     end
