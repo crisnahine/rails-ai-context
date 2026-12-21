@@ -131,7 +131,8 @@ module RailsAiContext
           calls: -> { Listeners::GenericMacroListener.new(:attribute, *RESET_HOOKS) }
         })[:calls]
         attributes = calls.select { |call| call[:macro] == :attribute }.flat_map do |call|
-          default = call[:option_nodes][:default]&.slice
+          node = call[:option_nodes][:default]
+          default = node && RailsAiContext::Redaction.source_slice(node.slice)
           call[:args].map { |name| default ? { name: name.to_s, default: default } : { name: name.to_s } }
         end
         { attributes: attributes, hooks: calls.map { |call| call[:macro].to_s }.reject { |m| m == "attribute" }.uniq }

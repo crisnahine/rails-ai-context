@@ -89,6 +89,18 @@ RSpec.describe RailsAiContext::Introspectors::ConfigIntrospector do
           hooks: %w[resets before_reset]
         )
       end
+
+      it "filters a credential written as an attribute default" do
+        File.write(fixture_model, <<~RUBY)
+          class Current < ActiveSupport::CurrentAttributes
+            attribute :stripe_key, default: "sk_live_#{'b' * 24}"
+          end
+        RUBY
+
+        default = result[:current_attribute_details]["Current"][:attributes].first[:default]
+        expect(default).not_to include("sk_live_#{'b' * 24}")
+        expect(default).to include("[FILTERED]")
+      end
     end
 
     context "with a model file that nests the CurrentAttributes class" do
