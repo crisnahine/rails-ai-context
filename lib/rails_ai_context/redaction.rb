@@ -121,6 +121,11 @@ module RailsAiContext
       /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{40,}\b/,
       /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}\b/,
       /(?<![A-Za-z0-9])npm_[A-Za-z0-9]{36,}\b/,
+      /(?<![A-Za-z0-9])AIza[\w-]{35}(?![\w-])/,
+      /(?<![A-Za-z0-9])hf_[A-Za-z0-9]{34,}\b/,
+      # A webhook's address is its credential: whoever holds it may post. ENV_SECRET_SHAPES names the hosts for env values.
+      %r{(?<![A-Za-z0-9])(?:https?://)?hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{20,}},
+      %r{(?<![A-Za-z0-9])(?:https?://)?(?:discord|discordapp)\.com/api/webhooks/\d+/[\w-]{20,}},
       /(?<![A-Za-z0-9])sk-(?:ant-|proj-)?(?=[\w-]{0,255}\d)[\w-]{32,}/
     ].freeze
 

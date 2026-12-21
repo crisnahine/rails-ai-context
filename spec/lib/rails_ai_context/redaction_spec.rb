@@ -849,6 +849,9 @@ RSpec.describe RailsAiContext::Redaction do
       github_fine: %w[github _pat_].join + ("c" * 40), stripe: %w[sk_ live_].join + ("d" * 24),
       stripe_restricted: %w[rk_ live_].join + ("e" * 24), aws: %w[AK IA].join + ("F" * 16),
       aws_session: %w[AS IA].join + ("G" * 16), slack: %w[xo xb-].join + ("1" * 12),
+      google: %w[AI za].join + ("H" * 35), hugging_face: %w[hf _].join + ("i" * 34),
+      slack_webhook: "https://#{%w[hooks.slack .com].join}/services/T0AAAAAAA/B0BBBBBBB/#{'j1' * 12}",
+      discord_webhook: "https://#{%w[discord .com].join}/api/webhooks/123456789012345678/#{'k-2' * 20}",
       jwt: [ %w[eyJ hbGciOiJIUzI1NiJ9].join, %w[eyJ zdWIiOiIxMjM0NTY3ODkwIn0].join, "abc123def456ghi" ].join("."),
       pem: "#{%w[-----BEGIN \ RSA\ PRIVATE\ KEY-----].join}\n#{'M' * 64}\n-----END RSA PRIVATE KEY-----"
     }
@@ -897,8 +900,17 @@ RSpec.describe RailsAiContext::Redaction do
       expect(walked[:other]).to eq([])
     end
 
+    it "filters a Google key, a Hugging Face token and a webhook's address in a log line and a source line" do
+      line = "post #{shapes[:slack_webhook]} key #{shapes[:google]} with #{shapes[:hugging_face]} to #{shapes[:discord_webhook]} ok"
+      expect(described_class.redact_log_line(line)).to eq("post [FILTERED] key [FILTERED] with [FILTERED] to [FILTERED] ok")
+      expect(described_class.redact_source_line(%(HOOK = "#{shapes[:slack_webhook]}"))).to eq(%(HOOK = "[FILTERED]"))
+      expect(described_class.redact_log_line("see https://hooks.slack.com/ and hf_short and AIza in the docs"))
+        .to eq("see https://hooks.slack.com/ and hf_short and AIza in the docs")
+    end
+
     it "reads a long hostile value in linear time" do
-      [ "#{%w[gh p_].join}a" * 25_000, "-----BEGIN PRIVATE KEY-----" * 4_000, "eyJ." * 25_000, "_sk_live_" * 12_000, "xoxb-" * 20_000 ].each do |text|
+      [ "#{%w[gh p_].join}a" * 25_000, "-----BEGIN PRIVATE KEY-----" * 4_000, "eyJ." * 25_000, "_sk_live_" * 12_000, "xoxb-" * 20_000,
+        "AIza" * 25_000, "hf_" * 30_000, "https://hooks.slack.com/services/" * 3_000, "discord.com/api/webhooks/1/" * 4_000 ].each do |text|
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         described_class.payload_tokens([ text ])
         expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1.0
