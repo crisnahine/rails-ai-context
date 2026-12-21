@@ -102,6 +102,27 @@ RSpec.describe "files under sensitive_patterns" do
     end
   end
 
+  it "reads a source file reached through a linked directory as the file it leads to" do
+    FileUtils.mkdir_p(File.join(@dir, "config/vault"))
+    File.write(File.join(@dir, "config/vault/sneaky.rb"), "class Sneaky < ApplicationRecord\n  broadcasts_to :dirlinked_planted_stream\nend\n")
+    File.symlink("../../config/vault", File.join(@dir, "app/models/vaultlink"))
+    app = RailsAiContext::StaticApp.new(@dir)
+    allow(RailsAiContext.configuration).to receive(:sensitive_patterns).and_return(RailsAiContext.configuration.sensitive_patterns + [ "config/vault/*" ])
+    walk = RailsAiContext::RunCache.around_app(app) { RailsAiContext::FileWalk.each_file(File.join(@dir, "app"), root: @dir).to_a }
+
+    expect(walk.grep(/sneaky/)).to eq([])
+  end
+
+  it "keeps out of every tool a source file reached through a linked directory" do
+    FileUtils.mkdir_p(File.join(@dir, "config/vault"))
+    File.write(File.join(@dir, "config/vault/sneaky.rb"), "class Sneaky < ApplicationRecord\n  broadcasts_to :dirlinked_planted_stream\nend\n")
+    File.symlink("../../config/vault", File.join(@dir, "app/models/vaultlink"))
+
+    answers(@dir) { %w[config/vault/*] }.each do |tool, text|
+      expect(text).not_to include("dirlinked_planted", "config/vault/sneaky.rb"), "#{tool} reads a file through a linked directory"
+    end
+  end
+
   def booted_text_under_pattern
     config = RailsAiContext.configuration
     previous = [ RailsAiContext.tier, config.sensitive_patterns ]

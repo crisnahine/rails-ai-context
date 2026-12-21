@@ -405,10 +405,11 @@ module RailsAiContext
       SafePath.sensitive?(path.delete_prefix(prefix)) || linked_to_sensitive?(path, root)
     end
 
-    # A link from a source name is read as the file it leads to, so `app/models/x.rb` linked to
-    # `config/master.key` is that key, as SafePath.locate asks the real path again.
+    # A source name is read as the file it leads to, whether the file or a directory above it is the
+    # link, so `app/models/x.rb` linked to `config/master.key` is that key, as SafePath.locate asks.
     def linked_to_sensitive?(path, root)
-      File.symlink?(path) && SafePath.in_repository_sensitive?(File.realpath(path), root)
+      real = SafePath.real_file(path)
+      real != path && SafePath.in_repository_sensitive?(real, root)
     rescue SystemCallError
       false
     end
