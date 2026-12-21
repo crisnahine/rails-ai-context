@@ -564,6 +564,11 @@ RSpec.describe RailsAiContext::Redaction, "gem server credentials" do
     expect(described_class.redact_source("BUNDLE_LOCALHOST=usr7k:Pw9T4il", path: "deploy.sh")).to eq("BUNDLE_LOCALHOST=[FILTERED]")
     expect(described_class.redact_source("export BUNDLE_LOCALHOST=usr7k:Pw9T4il", path: "bin/setup")).to eq("export BUNDLE_LOCALHOST=[FILTERED]")
     expect(described_class.redact_source("BUNDLE_PATH=vendor/bundle", path: "deploy.sh")).to eq("BUNDLE_PATH=vendor/bundle")
+    expect(described_class.redact_source("bundle config set localhost usr7k:Pw9T4il", path: "bin/setup")).to eq("bundle config set localhost [FILTERED]")
+    expect(described_class.redact_source("bundle config LOCALHOST usr7k:Pw9T4il", path: "bin/setup")).to eq("bundle config LOCALHOST [FILTERED]")
+    expect(described_class.redact_source(%(Bundler.settings.set_local("localhost", "usr7k:Pw9T4il")), path: "lib/setup.rb"))
+      .to eq(%(Bundler.settings.set_local("localhost", "[FILTERED]")))
+    expect(described_class.redact_source("bundle config set localhostname true", path: "bin/setup")).to eq("bundle config set localhostname true")
   end
 
   it "reads an invalid byte, or text in UTF-16, instead of raising" do
