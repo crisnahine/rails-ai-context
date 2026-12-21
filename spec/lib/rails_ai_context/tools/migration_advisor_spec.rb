@@ -194,6 +194,18 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       end
     end
 
+    it "filters a secret on a line that names a column it drops" do
+      Dir.mktmpdir do |dir|
+        FileUtils.mkdir_p(File.join(dir, "config", "initializers"))
+        File.write(File.join(dir, "config", "initializers", "stripe.rb"), "Stripe.api_key = \"sk_live_#{'b' * 24}\"\n")
+        allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(dir))
+
+        text = described_class.call(action: "remove_column", table: "users", column: "api_key").content.first[:text]
+        expect(text).to include("- `config/initializers/stripe.rb:1` Stripe.api_key = \"[FILTERED]\"")
+        expect(text).not_to include("sk_live_")
+      end
+    end
+
     it "names a class macro of the table's model where no line names a column it drops" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "models"))

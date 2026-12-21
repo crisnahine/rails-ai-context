@@ -996,8 +996,12 @@ module RailsAiContext
               source = RailsAiContext::SafeFile.read(path) or next
               next unless source.match?(pattern)
 
-              source.each_line.with_index(1) do |line, number|
-                found << "- `#{path.delete_prefix("#{File.realpath(root)}/")}:#{number}` #{line.strip.truncate(100)}" if line.match?(pattern)
+              # The lines are read off disk, so they pass through Redaction, the file whole so a
+              # key's body is filtered on every line; a name only a filtered value held drops out.
+              relative = path.delete_prefix("#{File.realpath(root)}/")
+              shown = RailsAiContext::Redaction.redact_source_lines(source.scrub.lines.map(&:chomp), path: relative)
+              shown.each.with_index(1) do |line, number|
+                found << "- `#{relative}:#{number}` #{line.strip.truncate(100)}" if line.match?(pattern)
               end
             end
           end
