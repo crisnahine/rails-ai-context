@@ -852,6 +852,9 @@ RSpec.describe RailsAiContext::Redaction do
       google: %w[AI za].join + ("H" * 35), hugging_face: %w[hf _].join + ("i" * 34),
       slack_webhook: "https://#{%w[hooks.slack .com].join}/services/T0AAAAAAA/B0BBBBBBB/#{'j1' * 12}",
       discord_webhook: "https://#{%w[discord .com].join}/api/webhooks/123456789012345678/#{'k-2' * 20}",
+      teams_webhook: "https://shop.#{%w[webhook .office.com].join}/webhookb2/#{'a1b2c3d4-' * 4}@#{'e5f6' * 8}/IncomingWebhook/#{'9f' * 16}/#{'0a1b' * 8}",
+      teams_legacy_webhook: "https://#{%w[outlook .office.com].join}/webhook/#{'a1b2c3d4-' * 4}@#{'e5f6' * 8}/IncomingWebhook/#{'9f' * 16}/#{'0a1b' * 8}",
+      zapier_webhook: "https://#{%w[hooks.zapier .com].join}/hooks/catch/1234567/abc9xyz/",
       jwt: [ %w[eyJ hbGciOiJIUzI1NiJ9].join, %w[eyJ zdWIiOiIxMjM0NTY3ODkwIn0].join, "abc123def456ghi" ].join("."),
       pem: "#{%w[-----BEGIN \ RSA\ PRIVATE\ KEY-----].join}\n#{'M' * 64}\n-----END RSA PRIVATE KEY-----"
     }
@@ -904,13 +907,19 @@ RSpec.describe RailsAiContext::Redaction do
       line = "post #{shapes[:slack_webhook]} key #{shapes[:google]} with #{shapes[:hugging_face]} to #{shapes[:discord_webhook]} ok"
       expect(described_class.redact_log_line(line)).to eq("post [FILTERED] key [FILTERED] with [FILTERED] to [FILTERED] ok")
       expect(described_class.redact_source_line(%(HOOK = "#{shapes[:slack_webhook]}"))).to eq(%(HOOK = "[FILTERED]"))
+      %i[teams_webhook teams_legacy_webhook zapier_webhook].each do |kind|
+        expect(described_class.redact_log_line("post #{shapes[kind]} ok")).to eq("post [FILTERED] ok"), kind.to_s
+        expect(described_class.redact_source_line(%(HOOK = "#{shapes[kind]}"))).to eq(%(HOOK = "[FILTERED]")), kind.to_s
+      end
       expect(described_class.redact_log_line("see https://hooks.slack.com/ and hf_short and AIza in the docs"))
         .to eq("see https://hooks.slack.com/ and hf_short and AIza in the docs")
     end
 
     it "reads a long hostile value in linear time" do
       [ "#{%w[gh p_].join}a" * 25_000, "-----BEGIN PRIVATE KEY-----" * 4_000, "eyJ." * 25_000, "_sk_live_" * 12_000, "xoxb-" * 20_000,
-        "AIza" * 25_000, "hf_" * 30_000, "https://hooks.slack.com/services/" * 3_000, "discord.com/api/webhooks/1/" * 4_000 ].each do |text|
+        "AIza" * 25_000, "hf_" * 30_000, "https://hooks.slack.com/services/" * 3_000, "discord.com/api/webhooks/1/" * 4_000,
+        "a-" * 50_000, "a_" * 50_000, "a." * 50_000, "#{"a" * 62}." * 2_000, "https://a.webhook.office.com/webhookb2/" * 3_000, "outlook.office.com/webhook/" * 4_000,
+        "hooks.zapier.com/hooks/catch/1/" * 4_000 ].each do |text|
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         described_class.payload_tokens([ text ])
         expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1.0

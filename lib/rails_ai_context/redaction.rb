@@ -74,7 +74,7 @@ module RailsAiContext
     # Shapes an environment value carries a secret in where no name says so: a webhook's address, a
     # token in a query, and the runs secret_shaped? reads.
     ENV_SECRET_SHAPES = [
-      %r{\b(?:hooks\.slack(?:-gov)?\.com|(?:discord|discordapp)\.com/api/webhooks|webhook\.office\.com|outlook\.office\.com/webhook|hooks\.zapier\.com)\b}i,
+      %r{\b(?:hooks\.slack(?:-gov)?\.com|(?:discord|discordapp)\.com/api/webhooks|webhook\.office\.com|outlook\.office(?:365)?\.com/webhook|hooks\.zapier\.com)\b}i,
       %r{/(?:web)?hooks?/[A-Za-z0-9]{16,}}i,
       /[?&][\w.-]*(?:token|key|secret|signature|sig|password|passwd|pwd|auth|authorization|credential)=/i
     ].freeze
@@ -126,6 +126,10 @@ module RailsAiContext
       # A webhook's address is its credential: whoever holds it may post. ENV_SECRET_SHAPES names the hosts for env values.
       %r{(?<![A-Za-z0-9])(?:https?://)?hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{20,}},
       %r{(?<![A-Za-z0-9])(?:https?://)?(?:discord|discordapp)\.com/api/webhooks/\d+/[\w-]{20,}},
+      # A tenant's subdomain is bounded so a long run of labels costs its length, not its square.
+      %r{(?<![A-Za-z0-9.-])(?:https?://)?(?:[\w-]{1,63}\.){0,4}webhook\.office\.com/webhookb2/[\w@/-]{20,}},
+      %r{(?<![A-Za-z0-9.-])(?:https?://)?outlook\.office(?:365)?\.com/webhook/[\w@/-]{20,}},
+      %r{(?<![A-Za-z0-9])(?:https?://)?hooks\.zapier\.com/hooks/(?:catch|standard)/\d+/[A-Za-z0-9]+/?},
       /(?<![A-Za-z0-9])sk-(?:ant-|proj-)?(?=[\w-]{0,255}\d)[\w-]{32,}/
     ].freeze
 
