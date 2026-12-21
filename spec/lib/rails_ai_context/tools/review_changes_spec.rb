@@ -925,7 +925,7 @@ RSpec.describe RailsAiContext::Tools::ReviewChanges do
     end
 
     def with_git_env(vars)
-      previous = ENV.to_h.slice(*vars.keys)
+      previous = vars.keys.to_h { |key| [ key, ENV.fetch(key, nil) ] }
       vars.each { |key, value| ENV[key] = value }
       yield
     ensure

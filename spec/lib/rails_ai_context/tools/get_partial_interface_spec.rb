@@ -314,7 +314,7 @@ RSpec.describe RailsAiContext::Tools::GetPartialInterface do
       File.write(File.join(@root, "config/environments/production.rb"),
                  "Rails.application.configure do\n  config.action_view.prefix_partial_path_with_controller_namespace = false\nend\n")
       allow(RailsAiContext).to receive(:static_tier?).and_return(true)
-      saved = ENV.to_h.slice("RAILS_ENV", "RACK_ENV")
+      saved = %w[RAILS_ENV RACK_ENV].to_h { |key| [ key, ENV.fetch(key, nil) ] }.compact
       begin
         ENV.delete("RAILS_ENV")
         ENV["RACK_ENV"] = "production"

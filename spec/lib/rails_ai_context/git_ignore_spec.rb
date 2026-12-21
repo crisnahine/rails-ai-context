@@ -51,7 +51,7 @@ RSpec.describe RailsAiContext::GitIgnore do
         @global = File.join(@home, ".gitconfig")
         File.write(@global, "")
         keys = %w[HOME GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM XDG_CONFIG_HOME]
-        previous = ENV.to_h.slice(*keys)
+        previous = keys.to_h { |key| [ key, ENV.fetch(key, nil) ] }
         ENV["HOME"] = @home
         ENV["GIT_CONFIG_GLOBAL"] = @global
         ENV["GIT_CONFIG_NOSYSTEM"] = "1"
