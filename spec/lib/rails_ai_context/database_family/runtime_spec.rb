@@ -238,6 +238,14 @@ RSpec.describe RailsAiContext::DatabaseFamily do
     expect(described_class::MYSQL.table_sizes(conn)).to eq([ { name: "products", bytes: 1024 } ])
   end
 
+  it "reads a MySQL view the account may not SHOW as unreadable, also beside a readable view of its name" do
+    conn = double("connection", quote: "'b'")
+    allow(conn).to receive(:select_rows).with(a_string_matching(/information_schema\.VIEWS/))
+      .and_return([ [ "hidden", "" ], [ "v", "" ], [ "v", "SELECT id FROM users" ] ])
+
+    expect(described_class::MYSQL.view_definitions(conn, [ "b" ])).to eq("hidden" => nil, "v" => nil)
+  end
+
   describe "MariaDB" do
     let(:conn) { mysql_class.new(true) }
 

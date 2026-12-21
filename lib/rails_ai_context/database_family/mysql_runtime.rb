@@ -140,11 +140,12 @@ module RailsAiContext
         )).transform_values(&:flatten)
       end
 
-      # The definition is empty for a view the account may not SHOW.
+      # The definition is empty for a view the account may not SHOW. It is read as nil, so a view of that name in
+      # another schema does not lend it its text.
       def view_definitions(conn, schemas = [])
         DatabaseFamily.by_view(conn.select_rows(
           "SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE #{in_schemas(conn, "TABLE_SCHEMA", schemas)}"
-        ))
+        ).map { |view, definition| [ view, definition.presence ] })
       end
 
       def traced_views(_conn, _schemas = [])
