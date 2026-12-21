@@ -211,7 +211,7 @@ module RailsAiContext
           when :word then continue_word(line, path, placeholder)
           when :cfg then continue_header(line, arg, path, placeholder)
           when :explicit then continue_explicit(line, path, placeholder)
-          when :nextval then continue_nextval(line, arg, path, placeholder)
+          when :nextval then continue_nextval(line, arg, path, placeholder, carry[2])
           when :heredoc then continue_heredoc(line, arg, carry)
           when :block then continue_block(line, arg, carry)
           when :stmt then continue_statement(line, carry, path)
@@ -976,7 +976,12 @@ module RailsAiContext
 
         # The value of a credential's name written on the lines under it: a scalar, a list, or a mapping whose
         # keys other than the descriptive ones may hold it. YAML lets the list sit at the name's own indent.
-        def continue_nextval(line, column, path, placeholder)
+        # A quote left open by an item is carried inside, so the value goes on once the quote closes.
+        def continue_nextval(line, column, path, placeholder, inner = nil)
+          if inner
+            shown, rest = continue(line, inner, path: path, &placeholder)
+            return [ shown, [ :nextval, column, rest ].compact ]
+          end
           return [ line, [ :nextval, column ] ] if line.strip.empty?
 
           indent = line[/\A[ \t]*/].size
@@ -998,6 +1003,8 @@ module RailsAiContext
           # it, are read here again.
           shown, carry = redact_value(line, at, path: path, column: column, &placeholder)
           carry = nil if carry&.first == :block && lead.include?("-")
+          return [ shown, [ :nextval, column, carry ] ] if carry&.first == :quote
+
           [ shown, carry || [ :nextval, column ] ]
         end
 

@@ -372,6 +372,8 @@ module BundlerCredentialRows
         "BUNDLE_GEMS__EXAMPLE__COM:\n- [FILTERED]\nOTHER: 1" ],
       [ "yaml-list-at-name-indent-nested", "docker-compose.yml", "  environment:\n    BUNDLE_GEMS__EXAMPLE__COM:\n    - usr7k:Pw9T4il\n    - other\n    BUNDLE_JOBS: 4",
         "  environment:\n    BUNDLE_GEMS__EXAMPLE__COM:\n    - [FILTERED]\n    - [FILTERED]\n    BUNDLE_JOBS: 4" ],
+      [ "yaml-list-item-dq-two-lines", "config/ci.yml", "BUNDLE_GEMS__EXAMPLE__COM:\n  - \"usr7k:Pw9\n    T4il\"\n  - usr8k:Qx7Z2mn\nOTHER: 1",
+        "BUNDLE_GEMS__EXAMPLE__COM:\n  - \"[FILTERED]\n    [FILTERED]\"\n  - [FILTERED]\nOTHER: 1" ],
       [ "yaml-sq-two-lines", "docker-compose.yml", "    BUNDLE_GEMS__EXAMPLE__COM: 'usr7k:Pw9\n      T4il'\n    OTHER: 1",
         "    BUNDLE_GEMS__EXAMPLE__COM: '[FILTERED]\n      [FILTERED]'\n    OTHER: 1" ],
       [ "ruby-continuation", "config/boot.rb", "ENV[\"BUNDLE_GEMS__EXAMPLE__COM\"] = \"usr7k:Pw9 T4il\"\\\nnext",
