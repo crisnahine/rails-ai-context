@@ -500,7 +500,7 @@ module RailsAiContext
           last = operands[:last]
           stop = operands[:stop]
           if last && !last.closed && !last.open.empty? && stop >= text.bytesize && !context.host
-            [ :quote, last.open, CARRY_LINES ]
+            [ :quote, last.open, CARRY_LINES, last.open.start_with?("%") ? percent_closing(last.body, last.open[-1], 1)[1] : nil ]
           elsif line_continues?(text, stop)
             [ :word ]
           elsif context.kind.yaml && context.spacey && operands[:first_open].empty? && column
@@ -1011,12 +1011,12 @@ module RailsAiContext
         end
 
         def continue_quote(line, carry, path)
-          _, open, left = carry
+          _, open, left, depth = carry
           kind = kind_of(path)
           return [ line, nil ] if left <= 0 || (!kind.yaml && !kind.ruby && line.match?(/\A[ \t]*[A-Z_][A-Z0-9_]*=/))
 
-          closing = closing_index(line, open, kind)
-          return [ filter_line(line), [ :quote, open, left - 1 ] ] unless closing
+          closing, depth = open.start_with?("%") ? percent_closing(line, open[-1], depth || 1) : closing_index(line, open, kind)
+          return [ filter_line(line), [ :quote, open, left - 1, depth ] ] unless closing
 
           lead = line[/\A[ \t]*/]
           [ closing > lead.size ? lead + filter_segments(line[lead.size...closing]) + line[closing..] : line, nil ]
@@ -1024,7 +1024,9 @@ module RailsAiContext
 
         # Where the quote opened by `open` closes on this line (character index), or nil.
         def closing_index(line, open, kind)
-          closer = open.start_with?("%") ? PERCENT_CLOSE[open[-1]] : open[-1]
+          return line.index(open) if open.start_with?("&")
+
+          closer = open[-1]
           body = case open
           when '"' then kind.ruby ? RUBY_DQ_BODY : DQ_BODY
           when "'" then kind.yaml ? /(?:[^']|'')*+/ : (kind.ruby ? ESCAPING_SQ_BODY : SQ_BODY)
@@ -1035,6 +1037,24 @@ module RailsAiContext
           end
           edge = line.match(/\A#{body}/).end(0)
           edge < line.length ? edge : nil
+        end
+
+        # Where a percent literal `depth` levels deep closes on this line, or nil; and the depth still open after it.
+        def percent_closing(line, open, depth)
+          close = PERCENT_CLOSE[open]
+          scan = 0
+          while (edge = line.index(PERCENT_SCAN[open], scan))
+            char = line[edge]
+            if char == "\\" then scan = edge + 2
+            else
+              depth += 1 if char == open && open != close
+              depth -= 1 if char == close
+              return [ edge, 0 ] if depth.zero?
+
+              scan = edge + 1
+            end
+          end
+          [ nil, depth ]
         end
 
         def filter_line(line)
