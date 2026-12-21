@@ -821,6 +821,43 @@ RSpec.describe RailsAiContext::Redaction do
   end
 
   # A tool shows a method body or a template as one string.
+  describe ".matching_source_lines" do
+    source = <<~'RUBY'.lines.map(&:chomp)
+      class Vault
+        KEY = <<~PEM
+          -----BEGIN RSA PRIVATE KEY-----
+          MIIEpAIBAAKCAQEAlegacyXyz0123456789abcdefABCDEF
+          -----END RSA PRIVATE KEY-----
+        PEM
+        ENV["BUNDLE_GEMS__EXAMPLE__COM"] = <<~CRED
+          legacy:Zx9kQ2mP7vLrT4wN
+        CRED
+        configure(
+          BUNDLE_GEMS__EXAMPLE__COM, "legacy:Qw8eRt6yUi4oP2aS"
+        )
+        self.password = "legacy.Zx9kQ2mP7vLrT4wN"
+        def legacy = 1
+      end
+    RUBY
+
+    it "gives each line a pattern matches once filtered, as the whole file filters it" do
+      [ /\blegacy\b/, /MIIEpAIBAAKCAQEA/, /Zx9kQ2mP7vLrT4wN/, /Qw8eRt6yUi4oP2aS/, /\bdef\b/ ].each do |pattern|
+        whole = described_class.redact_source_lines(source, path: "app/models/vault.rb")
+          .each.with_index(1).filter_map { |line, number| [ number, line ] if line.match?(pattern) }
+        expect(described_class.matching_source_lines(source, pattern, path: "app/models/vault.rb")).to eq(whole), pattern.source
+      end
+      expect(described_class.matching_source_lines(source, /\blegacy\b/, path: "app/models/vault.rb")).to eq([ [ 14, "  def legacy = 1" ] ])
+    end
+
+    it "filters only the lines that match or that state crosses" do
+      lines = Array.new(200) { |i| "  step_#{i} = #{i}" } + [ "  token = \"Zx9kQ2mP7vLrT4wN\" # legacy" ]
+      allow(described_class).to receive(:source_line).and_call_original
+
+      expect(described_class.matching_source_lines(lines, /\blegacy\b/, path: "app/models/step.rb")).to eq([ [ 201, "  token = \"[FILTERED]\" # legacy" ] ])
+      expect(described_class).to have_received(:source_line).once
+    end
+  end
+
   describe ".redact_source" do
     it "filters each line and keeps the text's shape" do
       text = "def charge\n  stripe_api_key = \"sk_live_#{'b' * 24}\"\n  head :ok\nend\n"

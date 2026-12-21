@@ -986,7 +986,6 @@ module RailsAiContext
           root = rails_app.root.to_s
           pattern = /\b#{Regexp.escape(column)}\b/
           found = []
-          unshown = 0
           %w[app lib config].each do |dir|
             base = File.join(root, dir)
             next unless Dir.exist?(base)
@@ -997,17 +996,10 @@ module RailsAiContext
               source = RailsAiContext::SafeFile.read(path) or next
               next unless source.match?(pattern)
 
-              # A file past the shown lines is only counted: filtering a file whole costs far more than matching it.
-              if found.size >= MENTION_CAP
-                unshown += source.scrub.each_line.count { |line| line.match?(pattern) }
-                next
-              end
-
-              # The file whole, so a key's body is filtered on every line; a name only a filtered value held drops out.
+              # Counted and listed once filtered, so a name only a secret's value holds is neither.
               relative = path.delete_prefix("#{File.realpath(root)}/")
-              shown = RailsAiContext::Redaction.redact_source_lines(source.scrub.lines.map(&:chomp), path: relative)
-              shown.each.with_index(1) do |line, number|
-                found << "- `#{relative}:#{number}` #{line.strip.truncate(100)}" if line.match?(pattern)
+              RailsAiContext::Redaction.matching_source_lines(source.scrub.lines.map(&:chomp), pattern, path: relative).each do |number, line|
+                found << "- `#{relative}:#{number}` #{line.strip.truncate(100)}"
               end
             end
           end
@@ -1018,12 +1010,11 @@ module RailsAiContext
             return [ "", "## Code that names `#{column}`", "", "_No line in app/, lib/ or config/ names it#{NegativeClaim.clause(macros, "a macro may need the column")}._" ]
           end
 
-          total = found.size + unshown
           search = pointer("rails_search_code", %(pattern:"#{column}", exact_match:true), "lists them all")
-          more = total > MENTION_CAP ? [ "- _...and #{total - MENTION_CAP} more#{"; #{search}" if search}_" ] : []
+          more = found.size > MENTION_CAP ? [ "- _...and #{found.size - MENTION_CAP} more#{"; #{search}" if search}_" ] : []
           macros = owned.flat_map { |name, data| Serializers::SectionFacts.model_macros(data).map { |text| "#{name} `#{text}`" } }
           macro_note = macros.any? ? [ "", "_Class macros not read here may also need the column: #{macros.join(', ')}._" ] : []
-          [ "", "## Code that names `#{column}` (#{count_phrase(total, "line")})", "" ] + found.first(MENTION_CAP) + more + macro_note
+          [ "", "## Code that names `#{column}` (#{count_phrase(found.size, "line")})", "" ] + found.first(MENTION_CAP) + more + macro_note
         rescue => e
           RailsAiContext.debug_fail(e, [], label: "column_mention_lines")
         end

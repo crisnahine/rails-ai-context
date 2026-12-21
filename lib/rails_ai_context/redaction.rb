@@ -390,6 +390,26 @@ module RailsAiContext
         BundlerCredentials.name_value_pairs(pairs, path) { |literal| placeholder?(literal) }
       end
 
+      # [line number, line as redact_source_lines shows it] for each line `pattern` matches once filtered.
+      # A line that takes no state from the line before and hands none on is filtered only when it
+      # matches, so a scan of many files filters few lines; a key body or a gem server credential's
+      # value across lines is filtered as the whole file filters it.
+      def matching_source_lines(lines, pattern, path: nil)
+        lines = lines.map { |line| readable(line) }
+        if path.to_s.match?(STRUCTURED_FILE)
+          shown = redact_source_lines(lines, path: path)
+        else
+          carry = nil
+          shown = outside_key_bodies(lines) do |line, index|
+            next if carry.nil? && !line.match?(pattern) && !BundlerCredentials.hinted?(line) && !BundlerCredentials.hinted?(lines[index + 1].to_s)
+
+            filtered, carry = source_line(line, path, carry)
+            filtered
+          end
+        end
+        shown.each.with_index(1).filter_map { |line, number| [ number, line ] if line&.match?(pattern) }
+      end
+
       # A slice of the app's source - a method body, a template - as a tool
       # prints it: the same lines, each secret filtered.
       def redact_source(text, path: nil)
@@ -875,7 +895,7 @@ module RailsAiContext
       # A key body line is filtered whole; every other line goes to the block.
       def outside_key_bodies(lines)
         inside = false
-        lines.map do |line|
+        lines.each_with_index.map do |line, index|
           if inside && line.match?(PEM_END)
             inside = false
             next line
@@ -884,7 +904,7 @@ module RailsAiContext
           next line.sub(/\S.*/, FILTERED) if inside
 
           inside = line.match?(PEM_OPENS) && !line.match?(PEM_END)
-          yield line
+          yield line, index
         end
       end
 

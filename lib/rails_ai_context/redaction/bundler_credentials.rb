@@ -138,12 +138,21 @@ module RailsAiContext
           SETTING_PREFIXES.none? { |prefix| upper.start_with?(prefix) }
         end
 
+        # Whether a line can hold a gem server credential, and so hand its value on to the lines after it.
+        def hinted?(line)
+          plain_hint?(line) || !spelled_names(line).nil?
+        end
+
+        def plain_hint?(line)
+          line.include?("BUNDLE_") || line.include?("bundle") || line.include?("Bundler") || host_key_hint?(line)
+        end
+
         # The line with every gem server credential's value filtered, and what the next line still belongs to.
         # The block says whether a value is no secret; `path` says which formats keep a space in an unquoted value.
         # `opener` says the line before ended in an open call, so a name followed by a comma is an argument.
         def redact(line, path: nil, opener: false, &placeholder)
           text, spans = spelled_names(line)
-          unless spans || line.include?("BUNDLE_") || line.include?("bundle") || line.include?("Bundler") || host_key_hint?(line)
+          unless spans || plain_hint?(line)
             return [ line, path.to_s.match?(RUBY_FILE) && line.sub(/[ \t]+#.*\z/, "").rstrip.end_with?("(") ? [ :opener ] : nil ]
           end
 

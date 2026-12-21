@@ -206,16 +206,16 @@ RSpec.describe RailsAiContext::Tools::MigrationAdvisor do
       end
     end
 
-    it "filters only the files whose lines it shows and counts the rest" do
+    it "counts no line where only a secret's value names the column" do
       Dir.mktmpdir do |dir|
         FileUtils.mkdir_p(File.join(dir, "app", "services"))
         20.times { |i| File.write(File.join(dir, "app", "services", format("step%02d.rb", i)), "class Step#{i}\n  def run = legacy_code\nend\n") }
+        File.write(File.join(dir, "app", "services", "zz_vault.rb"), "class ZzVault\n  self.password = \"legacy_code.Zx9kQ2mP7vLrT4wN\"\nend\n")
         allow(described_class).to receive(:rails_app).and_return(RailsAiContext::StaticApp.new(dir))
-        allow(RailsAiContext::Redaction).to receive(:redact_source_lines).and_call_original
 
         text = described_class.call(action: "remove_column", table: "users", column: "legacy_code").content.first[:text]
         expect(text).to include("(20 lines)", "...and 5 more")
-        expect(RailsAiContext::Redaction).to have_received(:redact_source_lines).exactly(15).times
+        expect(text).not_to include("Zx9kQ2mP7vLrT4wN", "zz_vault")
       end
     end
 
