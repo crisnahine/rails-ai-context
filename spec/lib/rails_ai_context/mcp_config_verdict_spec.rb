@@ -103,6 +103,9 @@ RSpec.describe "McpConfigGenerator#verdict" do
   it "keeps how it names a file's entries to itself" do
     expect(RailsAiContext::McpConfigGenerator).not_to respond_to(:json_named)
     expect(RailsAiContext::McpConfigGenerator).not_to respond_to(:toml_named)
-    expect { RailsAiContext::McpConfigGenerator::Named }.to raise_error(NameError, /private constant/)
+    # Listed, not read: on Ruby 3.1 and 3.2 a refused read renames the next missing constant's NameError.
+    expect(RailsAiContext::McpConfigGenerator.constants(false)).to include(:Server)
+    expect(RailsAiContext::McpConfigGenerator.constants(false)).not_to include(:Named)
+    expect(RailsAiContext::McpConfigGenerator.const_defined?(:Named, false)).to be(true)
   end
 end
